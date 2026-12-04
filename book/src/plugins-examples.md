@@ -1,6 +1,6 @@
 # Example Plugins
 
-The `plugin-examples/` directory contains two working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm` and `plugin-maintenance.wasm`) are also attached to GitHub Releases.
+The `plugin-examples/` directory contains three working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm` and `plugin-announcer.wasm`) are also attached to GitHub Releases.
 
 ## Welcome (`plugin-examples/welcome`)
 
@@ -20,6 +20,16 @@ Implements persistent network maintenance mode.
 - Stores the enabled state under key `"enabled"` via `sweep_pdk::data_get` and `sweep_pdk::data_set` (persisted in `plugins/maintenance.data.json`).
 - Supports `/maintenance` (shows current status), `/maintenance on`, and `/maintenance off`, with tab completion for `on` and `off`.
 - On `Event::Login`, denies joining players with `&cThe network is in maintenance. Try again later.` unless `sweep_pdk::has_permission(&player.name, "maintenance.bypass")` returns `true`.
+
+## Announcer (`plugin-examples/announcer`)
+
+Broadcasts a rotating list of announcements to every player on a timer (plugin API 1.1).
+
+- Subscribes to `Connected`, `Timer`, `Command`, and `TabComplete`.
+- Starts its repeating timer with the `schedule` operation when the first player connects.
+- On each `Event::Timer`, sends the next message to everyone (`"player": "*"`).
+- `/announcer list`, `/announcer add <text>`, `/announcer remove <n>` and `/announcer interval <seconds>` manage the messages, stored with `data_set`.
+- `/announcer` requires the permission `announcer.admin`.
 
 ## Building the Examples
 

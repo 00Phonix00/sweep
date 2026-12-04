@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use sweep::codec::Conn;
 use sweep::protocol::{Packet, Writer};
 use tokio::net::TcpStream;
@@ -100,13 +100,22 @@ async fn main() -> Result<()> {
     log("login ok, entering configuration".into());
 
     let mut w = Writer::new();
-    w.string("en_us").bytes(&[2]).varint(0).bytes(&[1, 0x7f]).varint(1).bytes(&[0, 1]).varint(0);
+    w.string("en_us")
+        .bytes(&[2])
+        .varint(0)
+        .bytes(&[1, 0x7f])
+        .varint(1)
+        .bytes(&[0, 1])
+        .varint(0);
     c.send(&w.packet(id::CFG_SB_CLIENT_INFO)).await?;
     let mut w = Writer::new();
     w.string("minecraft:brand").string("sweepbot");
     c.send(&w.packet(id::CFG_SB_PLUGIN)).await?;
 
-    let Conn { mut reader, mut writer } = c;
+    let Conn {
+        mut reader,
+        mut writer,
+    } = c;
     let (tx, mut rx) = mpsc::channel::<Packet>(1024);
     tokio::spawn(async move {
         while let Ok(Some(p)) = reader.read().await {
@@ -119,7 +128,8 @@ async fn main() -> Result<()> {
     let mut play = false;
     let mut joins = 0;
     let mut my_id: Option<i32> = None;
-    let (mut chunks, mut unloads, mut destroys, mut self_status, mut other_status) = (0, 0, 0, 0, 0);
+    let (mut chunks, mut unloads, mut destroys, mut self_status, mut other_status) =
+        (0, 0, 0, 0, 0);
     let mut step = 0;
     let mut next = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {

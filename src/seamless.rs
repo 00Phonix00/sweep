@@ -9,10 +9,10 @@
 
 use std::collections::HashSet;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 use crate::packets::{Layout, PlayPackets};
-use crate::protocol::{write_varint, Packet, Reader, Writer};
+use crate::protocol::{Packet, Reader, Writer, write_varint};
 use crate::versions::p;
 
 /// Swaps the client's own entity id with the one the current server uses.
@@ -26,7 +26,10 @@ pub struct EntityMap {
 
 impl EntityMap {
     pub fn identity(id: i32) -> Self {
-        Self { client: id, server: id }
+        Self {
+            client: id,
+            server: id,
+        }
     }
 
     pub fn is_identity(&self) -> bool {
@@ -63,7 +66,11 @@ impl LayoutTable {
     }
 
     pub fn get(&self, id: i32) -> Option<Layout> {
-        if (0..256).contains(&id) { self.0[id as usize] } else { None }
+        if (0..256).contains(&id) {
+            self.0[id as usize]
+        } else {
+            None
+        }
     }
 }
 
@@ -88,13 +95,14 @@ fn rewritten(data: &[u8], layout: Layout, m: &EntityMap) -> Result<Option<Vec<u8
     let mut r = Reader::new(data);
     let mut out = Vec::with_capacity(data.len() + 4);
     let mut changed = false;
-    let mut varint = |r: &mut Reader<'_>, out: &mut Vec<u8>, map: &dyn Fn(i32) -> i32| -> Result<()> {
-        let v = r.varint()?;
-        let n = map(v);
-        changed |= n != v;
-        out.extend_from_slice(&varint_bytes(n));
-        Ok(())
-    };
+    let mut varint =
+        |r: &mut Reader<'_>, out: &mut Vec<u8>, map: &dyn Fn(i32) -> i32| -> Result<()> {
+            let v = r.varint()?;
+            let n = map(v);
+            changed |= n != v;
+            out.extend_from_slice(&varint_bytes(n));
+            Ok(())
+        };
     let id = |v: i32| m.map(v);
     let keep = |v: i32| v;
     match layout {
@@ -209,7 +217,10 @@ fn read_dimension(r: &mut Reader<'_>, protocol: i32) -> Result<Dimension> {
         r.string(32767)?;
     }
     let kind = start[..start.len() - r.remaining().len()].to_vec();
-    Ok(Dimension { kind, name: r.string(32767)? })
+    Ok(Dimension {
+        kind,
+        name: r.string(32767)?,
+    })
 }
 
 pub fn parse_login(data: &[u8], protocol: i32) -> Result<LoginInfo> {
@@ -263,7 +274,13 @@ impl WorldTracker {
         }
     }
 
-    fn observe_inner(&mut self, pp: &PlayPackets, protocol: i32, client_id: i32, pk: &Packet) -> Result<()> {
+    fn observe_inner(
+        &mut self,
+        pp: &PlayPackets,
+        protocol: i32,
+        client_id: i32,
+        pk: &Packet,
+    ) -> Result<()> {
         let id = Some(pk.id);
         let mut r = pk.reader();
         if id == pp.cb_spawn_entity || id == pp.cb_spawn_entity_experience_orb {
@@ -303,7 +320,10 @@ impl WorldTracker {
         } else if id == pp.cb_login {
             // A real Login: the client rebuilds everything.
             let dimension = parse_login(&pk.data, protocol)?.dimension;
-            *self = Self { dimension: Some(dimension), ..Self::default() };
+            *self = Self {
+                dimension: Some(dimension),
+                ..Self::default()
+            };
         } else if id == pp.cb_respawn {
             let dimension = parse_respawn_dimension(&pk.data, protocol)?;
             if self.dimension.as_ref() != Some(&dimension) {
@@ -323,8 +343,22 @@ impl WorldTracker {
 
     /// Packets that turn the old server's world into an empty one the new server can fill,
     /// and apply the new server's Login settings. Clears what was tracked.
-    pub fn swap_packets(&mut self, pp: &PlayPackets, protocol: i32, client_id: i32, login: &LoginInfo) -> Result<Vec<Packet>> {
-        let (Some(destroy), Some(unload), Some(remove_effect), Some(game_event), Some(status), Some(view), Some(sim)) = (
+    pub fn swap_packets(
+        &mut self,
+        pp: &PlayPackets,
+        protocol: i32,
+        client_id: i32,
+        login: &LoginInfo,
+    ) -> Result<Vec<Packet>> {
+        let (
+            Some(destroy),
+            Some(unload),
+            Some(remove_effect),
+            Some(game_event),
+            Some(status),
+            Some(view),
+            Some(sim),
+        ) = (
             pp.cb_entity_destroy,
             pp.cb_unload_chunk,
             pp.cb_remove_entity_effect,
@@ -332,7 +366,8 @@ impl WorldTracker {
             pp.cb_entity_status,
             pp.cb_update_view_distance,
             pp.cb_simulation_distance,
-        ) else {
+        )
+        else {
             bail!("packet table incomplete for protocol {protocol}");
         };
         let mut out = Vec::new();
@@ -384,7 +419,8 @@ impl WorldTracker {
             out.push(event(12, if login.limited_crafting { 1.0 } else { 0.0 }));
         }
         let mut w = Writer::new();
-        w.bytes(&client_id.to_be_bytes()).bytes(&[if login.reduced_debug { 22 } else { 23 }]);
+        w.bytes(&client_id.to_be_bytes())
+            .bytes(&[if login.reduced_debug { 22 } else { 23 }]);
         out.push(w.packet(status));
         let mut w = Writer::new();
         w.varint(login.view_distance);
@@ -394,7 +430,10 @@ impl WorldTracker {
         out.push(w.packet(sim));
 
         let dimension = self.dimension.take();
-        *self = Self { dimension, ..Self::default() };
+        *self = Self {
+            dimension,
+            ..Self::default()
+        };
         Ok(out)
     }
 }
@@ -407,7 +446,10 @@ mod tests {
         Packet::new(0, data)
     }
 
-    const M: EntityMap = EntityMap { client: 5, server: 300 };
+    const M: EntityMap = EntityMap {
+        client: 5,
+        server: 300,
+    };
 
     #[test]
     fn swaps_varint_ids_both_ways() {
@@ -461,7 +503,12 @@ mod tests {
 
         // entity sound with an inline sound event
         let mut w = Writer::new();
-        w.varint(0).string("minecraft:x").bytes(&[1, 0, 0, 0, 0]).varint(3).varint(300).bytes(&[9; 16]);
+        w.varint(0)
+            .string("minecraft:x")
+            .bytes(&[1, 0, 0, 0, 0])
+            .varint(3)
+            .varint(300)
+            .bytes(&[9; 16]);
         let mut d = pk(w.0);
         rewrite(&mut d, Layout::SoundEntity, &M);
         let mut r = d.reader();
@@ -476,14 +523,31 @@ mod tests {
     #[test]
     fn parses_login() {
         let mut w = Writer::new();
-        w.bytes(&77i32.to_be_bytes()).bool(false).varint(1).string("minecraft:overworld");
-        w.varint(20).varint(10).varint(8).bool(false).bool(true).bool(false);
-        w.varint(0).string("minecraft:overworld").bytes(&[0; 8]).bytes(&[1, 255]);
+        w.bytes(&77i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:overworld");
+        w.varint(20)
+            .varint(10)
+            .varint(8)
+            .bool(false)
+            .bool(true)
+            .bool(false);
+        w.varint(0)
+            .string("minecraft:overworld")
+            .bytes(&[0; 8])
+            .bytes(&[1, 255]);
         let l = parse_login(&w.0, 774).unwrap();
         assert_eq!(l.entity_id, 77);
         assert_eq!((l.view_distance, l.simulation_distance), (10, 8));
         assert!(l.respawn_screen);
-        assert_eq!(l.dimension, Dimension { kind: vec![0], name: "minecraft:overworld".into() });
+        assert_eq!(
+            l.dimension,
+            Dimension {
+                kind: vec![0],
+                name: "minecraft:overworld".into()
+            }
+        );
         assert_eq!(l.game_mode, 1);
     }
 }

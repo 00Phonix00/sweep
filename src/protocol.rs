@@ -1,6 +1,6 @@
 //! Minecraft wire primitives: VarInts, strings, UUIDs and packet buffers.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 use uuid::Uuid;
 
 /// A decoded (decompressed, decrypted) packet: its id and the payload after the id.
@@ -37,7 +37,9 @@ pub fn write_varint(buf: &mut Vec<u8>, value: i32) {
 pub fn peek_varint(buf: &[u8]) -> Result<Option<(i32, usize)>> {
     let mut value: u32 = 0;
     for i in 0..5 {
-        let Some(&b) = buf.get(i) else { return Ok(None) };
+        let Some(&b) = buf.get(i) else {
+            return Ok(None);
+        };
         value |= ((b & 0x7F) as u32) << (7 * i);
         if b & 0x80 == 0 {
             return Ok(Some((value as i32, i + 1)));
@@ -100,7 +102,10 @@ impl<'a> Reader<'a> {
 
     pub fn string(&mut self, max_chars: usize) -> Result<String> {
         let len = self.varint()?;
-        ensure!(len >= 0 && (len as usize) <= max_chars * 4, "string too long");
+        ensure!(
+            len >= 0 && (len as usize) <= max_chars * 4,
+            "string too long"
+        );
         let s = std::str::from_utf8(self.bytes(len as usize)?)?.to_owned();
         ensure!(s.chars().count() <= max_chars, "string too long");
         Ok(s)

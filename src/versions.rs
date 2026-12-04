@@ -89,7 +89,12 @@ pub struct Ids {
 
 /// Picks the id of the last entry whose version is <= `protocol`.
 fn pick(protocol: i32, table: &[(i32, i32)]) -> i32 {
-    table.iter().rev().find(|(v, _)| protocol >= *v).map(|(_, id)| *id).unwrap()
+    table
+        .iter()
+        .rev()
+        .find(|(v, _)| protocol >= *v)
+        .map(|(_, id)| *id)
+        .unwrap()
 }
 
 pub fn ids(protocol: i32) -> Option<Ids> {
@@ -104,22 +109,65 @@ pub fn ids(protocol: i32) -> Option<Ids> {
         cfg_sb_finish_ack: pick(pr, &[(V1_20_2, 0x02), (V1_20_5, 0x03)]),
         cfg_cb_disconnect: pick(pr, &[(V1_20_2, 0x01), (V1_20_5, 0x02)]),
 
-        play_sb_chat_ack: pick(pr, &[(V1_20_2, 0x03), (V1_21_2, 0x04), (V1_21_6, 0x05), (V26_1, 0x06)]),
+        play_sb_chat_ack: pick(
+            pr,
+            &[
+                (V1_20_2, 0x03),
+                (V1_21_2, 0x04),
+                (V1_21_6, 0x05),
+                (V26_1, 0x06),
+            ],
+        ),
         play_sb_signed_command: pick(
             pr,
-            &[(V1_20_2, 0x04), (V1_20_5, 0x05), (V1_21_2, 0x06), (V1_21_6, 0x07), (V26_1, 0x08)],
+            &[
+                (V1_20_2, 0x04),
+                (V1_20_5, 0x05),
+                (V1_21_2, 0x06),
+                (V1_21_6, 0x07),
+                (V26_1, 0x08),
+            ],
         ),
-        play_sb_unsigned_command: (pr >= V1_20_5)
-            .then(|| pick(pr, &[(V1_20_5, 0x04), (V1_21_2, 0x05), (V1_21_6, 0x06), (V26_1, 0x07)])),
+        play_sb_unsigned_command: (pr >= V1_20_5).then(|| {
+            pick(
+                pr,
+                &[
+                    (V1_20_5, 0x04),
+                    (V1_21_2, 0x05),
+                    (V1_21_6, 0x06),
+                    (V26_1, 0x07),
+                ],
+            )
+        }),
         play_sb_client_info: pick(
             pr,
-            &[(V1_20_2, 0x09), (V1_20_5, 0x0A), (V1_21_2, 0x0C), (V1_21_6, 0x0D), (V26_1, 0x0E)],
+            &[
+                (V1_20_2, 0x09),
+                (V1_20_5, 0x0A),
+                (V1_21_2, 0x0C),
+                (V1_21_6, 0x0D),
+                (V26_1, 0x0E),
+            ],
         ),
         play_sb_config_ack: pick(
             pr,
-            &[(V1_20_2, 0x0B), (V1_20_5, 0x0C), (V1_21_2, 0x0E), (V1_21_6, 0x0F), (V26_1, 0x10)],
+            &[
+                (V1_20_2, 0x0B),
+                (V1_20_5, 0x0C),
+                (V1_21_2, 0x0E),
+                (V1_21_6, 0x0F),
+                (V26_1, 0x10),
+            ],
         ),
-        play_cb_disconnect: pick(pr, &[(V1_20_2, 0x1B), (V1_20_5, 0x1D), (V1_21_5, 0x1C), (V1_21_9, 0x20)]),
+        play_cb_disconnect: pick(
+            pr,
+            &[
+                (V1_20_2, 0x1B),
+                (V1_20_5, 0x1D),
+                (V1_21_5, 0x1C),
+                (V1_21_9, 0x20),
+            ],
+        ),
         play_cb_system_chat: pick(
             pr,
             &[
@@ -148,7 +196,13 @@ pub fn ids(protocol: i32) -> Option<Ids> {
         play_cb_suggestions: pick(pr, &[(V1_20_2, 0x10), (V1_21_5, 0x0F)]),
         play_sb_suggestions_request: pick(
             pr,
-            &[(V1_20_2, 0x0A), (V1_20_5, 0x0B), (V1_21_2, 0x0D), (V1_21_6, 0x0E), (V26_1, 0x0F)],
+            &[
+                (V1_20_2, 0x0A),
+                (V1_20_5, 0x0B),
+                (V1_21_2, 0x0D),
+                (V1_21_6, 0x0E),
+                (V26_1, 0x0F),
+            ],
         ),
 
         cfg_cb_cookie_request: (pr >= V1_20_5).then_some(0x00),
@@ -169,11 +223,25 @@ pub fn ids(protocol: i32) -> Option<Ids> {
 
         play_cb_player_info_update: pick(
             pr,
-            &[(V1_20_2, 0x3C), (V1_20_5, 0x3E), (V1_21_2, 0x40), (V1_21_5, 0x3F), (V1_21_9, 0x44), (V26_1, 0x46)],
+            &[
+                (V1_20_2, 0x3C),
+                (V1_20_5, 0x3E),
+                (V1_21_2, 0x40),
+                (V1_21_5, 0x3F),
+                (V1_21_9, 0x44),
+                (V26_1, 0x46),
+            ],
         ),
         play_cb_player_info_remove: pick(
             pr,
-            &[(V1_20_2, 0x3B), (V1_20_5, 0x3D), (V1_21_2, 0x3F), (V1_21_5, 0x3E), (V1_21_9, 0x43), (V26_1, 0x45)],
+            &[
+                (V1_20_2, 0x3B),
+                (V1_20_5, 0x3D),
+                (V1_21_2, 0x3F),
+                (V1_21_5, 0x3E),
+                (V1_21_9, 0x43),
+                (V26_1, 0x45),
+            ],
         ),
         play_cb_boss_bar: pick(pr, &[(V1_20_2, 0x0A), (V1_21_5, 0x09)]),
         play_cb_title_clear: pick(pr, &[(V1_20_2, 0x0F), (V1_21_5, 0x0E)]),

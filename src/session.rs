@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -21,12 +21,12 @@ use crate::backend::{self, Player};
 use crate::codec::{Conn, PacketReader, PacketWriter};
 use crate::commands;
 use crate::component::Text;
-use crate::messages;
 use crate::config::Config;
-use crate::protocol::{Packet, Reader, Writer};
-use crate::versions::{self, p, Ids};
+use crate::messages;
 use crate::packets::{self, PlayPackets};
+use crate::protocol::{Packet, Reader, Writer};
 use crate::seamless::{self as swap, EntityMap, LayoutTable, WorldTracker};
+use crate::versions::{self, Ids, p};
 use crate::world::Leftovers;
 
 pub struct Proxy {
@@ -44,13 +44,18 @@ impl Proxy {
         let favicon = match &cfg.favicon {
             Some(path) => {
                 let png = std::fs::read(path).with_context(|| format!("reading favicon {path}"))?;
-                Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)))
+                Some(format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png)
+                ))
             }
             None => None,
         };
         Ok(Self {
             keys: KeyPair::generate()?,
-            http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()?,
             favicon,
             session_id: Uuid::new_v4(),
             players: Mutex::new(HashSet::new()),
@@ -74,7 +79,9 @@ impl Drop for OnlineGuard<'_> {
 
 pub async fn handle(proxy: Arc<Proxy>, stream: TcpStream, addr: SocketAddr) -> Result<()> {
     let mut conn = Conn::new(stream);
-    let hs = timeout(Duration::from_secs(10), conn.read()).await.context("handshake timeout")??;
+    let hs = timeout(Duration::from_secs(10), conn.read())
+        .await
+        .context("handshake timeout")??;
     if hs.id != 0x00 {
         bail!("expected handshake");
     }
@@ -150,7 +157,11 @@ async fn login(proxy: &Proxy, mut conn: Conn, protocol: i32, addr: SocketAddr) -
             }
         }
     } else {
-        Profile { uuid: auth::offline_uuid(&name), name: name.clone(), properties: vec![] }
+        Profile {
+            uuid: auth::offline_uuid(&name),
+            name: name.clone(),
+            properties: vec![],
+        }
     };
 
     if !proxy.players.lock().unwrap().insert(profile.uuid) {
@@ -167,7 +178,9 @@ async fn login(proxy: &Proxy, mut conn: Conn, protocol: i32, addr: SocketAddr) -
     }
 
     let mut w = Writer::new();
-    w.uuid(&profile.uuid).string(&profile.name).varint(profile.properties.len() as i32);
+    w.uuid(&profile.uuid)
+        .string(&profile.name)
+        .varint(profile.properties.len() as i32);
     for prop in &profile.properties {
         w.string(&prop.name).string(&prop.value);
         match &prop.signature {
@@ -190,8 +203,17 @@ async fn login(proxy: &Proxy, mut conn: Conn, protocol: i32, addr: SocketAddr) -
         }
     }
 
-    tracing::info!("{} ({}, {}) connected", profile.name, addr, versions::name(protocol));
-    let player = Player { profile, addr, protocol };
+    tracing::info!(
+        "{} ({}, {}) connected",
+        profile.name,
+        addr,
+        versions::name(protocol)
+    );
+    let player = Player {
+        profile,
+        addr,
+        protocol,
+    };
     let Conn { reader, writer } = conn;
     let (client_task, client_rx) = spawn_reader(reader);
 
@@ -228,11 +250,18 @@ async fn login(proxy: &Proxy, mut conn: Conn, protocol: i32, addr: SocketAddr) -
     result
 }
 
-async fn authenticate(proxy: &Proxy, conn: &mut Conn, name: &str, protocol: i32) -> Result<Profile> {
+async fn authenticate(
+    proxy: &Proxy,
+    conn: &mut Conn,
+    name: &str,
+    protocol: i32,
+) -> Result<Profile> {
     let mut token = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut token);
     let mut w = Writer::new();
-    w.string("").byte_array(&proxy.keys.public_der).byte_array(&token);
+    w.string("")
+        .byte_array(&proxy.keys.public_der)
+        .byte_array(&token);
     if protocol >= p::V1_20_5 {
         w.bool(true); // should authenticate
     }
@@ -447,11 +476,18 @@ impl Session<'_> {
             self.disconnect(&msg).await?;
             return Ok(());
         }
-        let first = self.backend.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+        let first = self
+            .backend
+            .as_ref()
+            .map(|b| b.name.clone())
+            .unwrap_or_default();
         tracing::info!("{} -> {}", self.player.profile.name, first);
 
         loop {
-            let backend = self.backend.as_mut().expect("backend present while running");
+            let backend = self
+                .backend
+                .as_mut()
+                .expect("backend present while running");
             let switching = self.state == State::Switching;
             let flow = tokio::select! {
                 p = self.client_rx.recv() => match p {
@@ -489,17 +525,18 @@ impl Session<'_> {
                     }
                 } else if p.id == ids.cfg_sb_finish_ack {
                     self.state = State::Play;
-                    self.client_registries = Some(std::mem::take(&mut self.config_hash).finalize().into());
+                    self.client_registries =
+                        Some(std::mem::take(&mut self.config_hash).finalize().into());
                 }
             }
             State::Play => {
-                if let Some(t) = &self.play {
-                    if let Some(layout) = t.sb.get(p.id) {
-                        let mut p = p;
-                        swap::rewrite(&mut p, layout, &self.entity_map);
-                        self.send_backend(&p).await?;
-                        return Ok(Flow::Continue);
-                    }
+                if let Some(t) = &self.play
+                    && let Some(layout) = t.sb.get(p.id)
+                {
+                    let mut p = p;
+                    swap::rewrite(&mut p, layout, &self.entity_map);
+                    self.send_backend(&p).await?;
+                    return Ok(Flow::Continue);
                 }
                 if p.id == ids.play_sb_config_ack {
                     self.state = State::Config;
@@ -507,14 +544,14 @@ impl Session<'_> {
                     self.world.reset();
                 } else if p.id == ids.play_sb_client_info {
                     self.client_info = Some(p.data.clone());
-                } else if p.id == ids.play_sb_signed_command || Some(p.id) == ids.play_sb_unsigned_command {
+                } else if p.id == ids.play_sb_signed_command
+                    || Some(p.id) == ids.play_sb_unsigned_command
+                {
                     if self.try_proxy_command(&p).await? {
                         return Ok(Flow::Continue);
                     }
-                } else if p.id == ids.play_sb_suggestions_request {
-                    if self.try_suggest(&p).await? {
-                        return Ok(Flow::Continue);
-                    }
+                } else if p.id == ids.play_sb_suggestions_request && self.try_suggest(&p).await? {
+                    return Ok(Flow::Continue);
                 }
             }
             State::Switching => {
@@ -548,10 +585,12 @@ impl Session<'_> {
 
     async fn replay_client_settings(&mut self) -> Result<()> {
         if let Some(info) = self.client_info.clone() {
-            self.send_backend(&Packet::new(self.ids.cfg_sb_client_info, info)).await?;
+            self.send_backend(&Packet::new(self.ids.cfg_sb_client_info, info))
+                .await?;
         }
         if let Some(brand) = self.brand.clone() {
-            self.send_backend(&Packet::new(self.ids.cfg_sb_plugin, brand)).await?;
+            self.send_backend(&Packet::new(self.ids.cfg_sb_plugin, brand))
+                .await?;
         }
         Ok(())
     }
@@ -572,12 +611,17 @@ impl Session<'_> {
         if self.state == State::Play && p.id == self.ids.play_cb_disconnect {
             // Kicked: try to move the player to a fallback server instead.
             let reason = p.data.clone();
-            let from = self.backend.as_ref().map(|b| b.name.clone()).unwrap_or_default();
+            let from = self
+                .backend
+                .as_ref()
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
             let tries = self.proxy.cfg.try_servers.clone();
             tracing::info!("{} was kicked from {from}", self.player.profile.name);
             if self.connect_first(&tries, Some(&from)).await? {
                 let to = self.current();
-                self.message(&messages::kicked(&from, &reason, self.player.protocol, &to)).await?;
+                self.message(&messages::kicked(&from, &reason, self.player.protocol, &to))
+                    .await?;
                 self.switch_client().await?;
                 return Ok(Flow::Continue);
             }
@@ -590,10 +634,11 @@ impl Session<'_> {
                 return Ok(Flow::Continue);
             }
             tracing::debug!("unexpected command tree shape; /server will not tab-complete");
-        } else if self.state == State::Config && p.id == self.ids.cfg_cb_disconnect {
-            if let Some(b) = &mut self.backend {
-                b.kicked = true;
-            }
+        } else if self.state == State::Config
+            && p.id == self.ids.cfg_cb_disconnect
+            && let Some(b) = &mut self.backend
+        {
+            b.kicked = true;
         }
         self.client.write(&p).await?;
         Ok(Flow::Continue)
@@ -602,7 +647,9 @@ impl Session<'_> {
     /// Entity id rewriting and world tracking for a clientbound play packet.
     /// Returns true if the packet was consumed (a Login turned into a world swap).
     async fn play_packet_from_backend(&mut self, p: &mut Packet) -> Result<bool> {
-        let Some(t) = &self.play else { return Ok(false) };
+        let Some(t) = &self.play else {
+            return Ok(false);
+        };
         let pp = t.pp;
         let protocol = self.player.protocol;
         if Some(p.id) == pp.cb_login {
@@ -614,11 +661,19 @@ impl Session<'_> {
                 for out in self.world.swap_packets(pp, protocol, client_id, &login)? {
                     self.client.write(&out).await?;
                 }
-                self.entity_map = EntityMap { client: client_id, server: login.entity_id };
+                self.entity_map = EntityMap {
+                    client: client_id,
+                    server: login.entity_id,
+                };
                 if let Some(loaded) = pp.sb_player_loaded {
                     self.send_backend(&Packet::new(loaded, vec![])).await?;
                 }
-                tracing::debug!("{}: screen-free switch, entity id {} -> {}", self.player.profile.name, login.entity_id, client_id);
+                tracing::debug!(
+                    "{}: screen-free switch, entity id {} -> {}",
+                    self.player.profile.name,
+                    login.entity_id,
+                    client_id
+                );
                 return Ok(true);
             }
             // A real Login reaches the client: it now uses the server's id.
@@ -635,17 +690,23 @@ impl Session<'_> {
         if backend.kicked {
             return Ok(Flow::Stop); // the kick was forwarded to the client
         }
-        tracing::info!("{} lost connection to {}", self.player.profile.name, backend.name);
+        tracing::info!(
+            "{} lost connection to {}",
+            self.player.profile.name,
+            backend.name
+        );
         if self.state == State::Play {
             let tries = self.proxy.cfg.try_servers.clone();
             if self.connect_first(&tries, Some(&backend.name)).await? {
                 let to = self.current();
-                self.message(&messages::went_down(&backend.name, &to)).await?;
+                self.message(&messages::went_down(&backend.name, &to))
+                    .await?;
                 self.switch_client().await?;
                 return Ok(Flow::Continue);
             }
         }
-        self.disconnect(&messages::lost_connection(&backend.name)).await?;
+        self.disconnect(&messages::lost_connection(&backend.name))
+            .await?;
         Ok(Flow::Stop)
     }
 
@@ -662,7 +723,10 @@ impl Session<'_> {
                     return Ok(true);
                 }
                 Err(e) => {
-                    tracing::warn!("{} could not connect to {name}: {e:#}", self.player.profile.name);
+                    tracing::warn!(
+                        "{} could not connect to {name}: {e:#}",
+                        self.player.profile.name
+                    );
                     self.errors.push(format!("{name}: {e:#}"));
                 }
             }
@@ -675,7 +739,13 @@ impl Session<'_> {
         let conn = backend::connect(&self.proxy.cfg, addr, &self.player).await?;
         let Conn { reader, writer } = conn;
         let (task, rx) = spawn_reader(reader);
-        Ok(Backend { name: name.to_owned(), writer, rx, _task: task, kicked: false })
+        Ok(Backend {
+            name: name.to_owned(),
+            writer,
+            rx,
+            _task: task,
+            kicked: false,
+        })
     }
 
     /// The new backend is in place (logged in, in configuration): move the client to it.
@@ -691,14 +761,21 @@ impl Session<'_> {
                     return Ok(());
                 }
                 Seamless::Fallback(packets) => {
-                    tracing::info!("{}: seamless switch not possible, reconfiguring", self.player.profile.name);
+                    tracing::info!(
+                        "{}: seamless switch not possible, reconfiguring",
+                        self.player.profile.name
+                    );
                     self.settings_sent = true;
-                    self.swallow_known_packs = packets.iter().any(|p| Some(p.id) == self.ids.cfg_cb_known_packs);
+                    self.swallow_known_packs = packets
+                        .iter()
+                        .any(|p| Some(p.id) == self.ids.cfg_cb_known_packs);
                     self.pending_to_client = packets;
                 }
             }
         }
-        self.client.write(&Packet::new(self.ids.play_cb_start_config, vec![])).await?;
+        self.client
+            .write(&Packet::new(self.ids.play_cb_start_config, vec![]))
+            .await?;
         self.state = State::Switching;
         self.swap_pending = false;
         Ok(())
@@ -734,7 +811,9 @@ impl Session<'_> {
                 let _ = w.write(&Packet::new(ids.cfg_sb_pong, p.data)).await;
             } else if Some(p.id) == ids.cfg_cb_known_packs {
                 let answer = known_packs.clone().unwrap_or_else(|| p.data.clone());
-                let _ = w.write(&Packet::new(ids.cfg_sb_known_packs.unwrap(), answer)).await;
+                let _ = w
+                    .write(&Packet::new(ids.cfg_sb_known_packs.unwrap(), answer))
+                    .await;
                 // Kept in case we fall back: the client must see the request too, since the
                 // registry data that follows depends on it. Its answer is then swallowed.
                 buffered.push(p);
@@ -742,15 +821,23 @@ impl Session<'_> {
                 let key = p.reader().string(32767)?;
                 let mut resp = Writer::new();
                 resp.string(&key).bool(false);
-                let _ = w.write(&resp.packet(ids.cfg_sb_cookie_response.unwrap())).await;
+                let _ = w
+                    .write(&resp.packet(ids.cfg_sb_cookie_response.unwrap()))
+                    .await;
             } else if p.id == ids.cfg_cb_finish {
                 let got: [u8; 32] = hash.finalize().into();
                 if got == expected {
                     let _ = w.write(&Packet::new(ids.cfg_sb_finish_ack, vec![])).await;
                     return Ok(Seamless::Done);
                 }
-                let ids_seen: Vec<String> = buffered.iter().map(|p| format!("0x{:02X}({})", p.id, p.data.len())).collect();
-                tracing::debug!("seamless: registries differ; backend sent {}", ids_seen.join(" "));
+                let ids_seen: Vec<String> = buffered
+                    .iter()
+                    .map(|p| format!("0x{:02X}({})", p.id, p.data.len()))
+                    .collect();
+                tracing::debug!(
+                    "seamless: registries differ; backend sent {}",
+                    ids_seen.join(" ")
+                );
                 buffered.push(p);
                 return Ok(Seamless::Fallback(buffered));
             } else if p.id == ids.cfg_cb_disconnect {
@@ -783,12 +870,16 @@ impl Session<'_> {
         self.message(&messages::connecting(target)).await?;
         match self.open_backend(target).await {
             Ok(b) => {
-                tracing::info!("{} switched {current} -> {target}", self.player.profile.name);
+                tracing::info!(
+                    "{} switched {current} -> {target}",
+                    self.player.profile.name
+                );
                 self.backend = Some(b); // drops (disconnects) the old backend
                 self.switch_client().await
             }
             Err(e) => {
-                self.message(&messages::connect_failed(target, &format!("{e:#}"))).await
+                self.message(&messages::connect_failed(target, &format!("{e:#}")))
+                    .await
             }
         }
     }
@@ -830,20 +921,34 @@ impl Session<'_> {
             vec![]
         } else {
             let arg = arg.to_lowercase();
-            self.proxy.cfg.servers.keys().filter(|n| n.to_lowercase().starts_with(&arg)).collect()
+            self.proxy
+                .cfg
+                .servers
+                .keys()
+                .filter(|n| n.to_lowercase().starts_with(&arg))
+                .collect()
         };
         let mut w = Writer::new();
-        w.varint(transaction).varint(start as i32).varint(arg.len() as i32).varint(matches.len() as i32);
+        w.varint(transaction)
+            .varint(start as i32)
+            .varint(arg.len() as i32)
+            .varint(matches.len() as i32);
         for name in matches {
-            let tooltip = messages::suggestion_tooltip(*name == current).encode(self.player.protocol);
+            let tooltip =
+                messages::suggestion_tooltip(*name == current).encode(self.player.protocol);
             w.string(name).bool(true).bytes(&tooltip);
         }
-        self.client.write(&w.packet(self.ids.play_cb_suggestions)).await?;
+        self.client
+            .write(&w.packet(self.ids.play_cb_suggestions))
+            .await?;
         Ok(true)
     }
 
     fn current(&self) -> String {
-        self.backend.as_ref().map(|b| b.name.clone()).unwrap_or_default()
+        self.backend
+            .as_ref()
+            .map(|b| b.name.clone())
+            .unwrap_or_default()
     }
 
     /// The backend tracks which chat messages the client has seen; when we swallow a
@@ -860,7 +965,8 @@ impl Session<'_> {
         if offset > 0 {
             let mut w = Writer::new();
             w.varint(offset);
-            self.send_backend(&w.packet(self.ids.play_sb_chat_ack)).await?;
+            self.send_backend(&w.packet(self.ids.play_sb_chat_ack))
+                .await?;
         }
         Ok(())
     }
@@ -872,7 +978,9 @@ impl Session<'_> {
             return Ok(());
         }
         let data = with_overlay(text.encode(self.player.protocol));
-        self.client.write(&Packet::new(self.ids.play_cb_system_chat, data)).await
+        self.client
+            .write(&Packet::new(self.ids.play_cb_system_chat, data))
+            .await
     }
 
     async fn disconnect(&mut self, text: &Text) -> Result<()> {
@@ -880,7 +988,10 @@ impl Session<'_> {
             State::Config => self.ids.cfg_cb_disconnect,
             State::Play | State::Switching => self.ids.play_cb_disconnect,
         };
-        let _ = self.client.write(&Packet::new(id, text.encode(self.player.protocol))).await;
+        let _ = self
+            .client
+            .write(&Packet::new(id, text.encode(self.player.protocol)))
+            .await;
         Ok(())
     }
 }

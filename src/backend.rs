@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::net::TcpStream;
@@ -33,7 +33,9 @@ pub async fn connect(cfg: &Config, addr: &str, player: &Player) -> Result<Conn> 
 }
 
 async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn> {
-    let stream = TcpStream::connect(addr).await.context("connection refused")?;
+    let stream = TcpStream::connect(addr)
+        .await
+        .context("connection refused")?;
     let mut conn = Conn::new(stream);
 
     let (host, port) = addr.rsplit_once(':').context("bad address")?;
@@ -43,11 +45,16 @@ async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn
     };
 
     let mut hs = Writer::new();
-    hs.varint(player.protocol).string(&host_field).u16(port.parse()?).varint(2);
+    hs.varint(player.protocol)
+        .string(&host_field)
+        .u16(port.parse()?)
+        .varint(2);
     conn.send(&hs.packet(0x00)).await?;
 
     let mut start = Writer::new();
-    start.string(&player.profile.name).uuid(&player.profile.uuid);
+    start
+        .string(&player.profile.name)
+        .uuid(&player.profile.uuid);
     conn.send(&start.packet(0x00)).await?;
 
     loop {
@@ -68,7 +75,8 @@ async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn
                 resp.varint(message_id);
                 if channel == VELOCITY_CHANNEL && cfg.forwarding == Forwarding::Modern {
                     let requested = r.remaining().first().copied().unwrap_or(1);
-                    resp.bool(true).bytes(&modern_payload(cfg, player, requested));
+                    resp.bool(true)
+                        .bytes(&modern_payload(cfg, player, requested));
                 } else {
                     resp.bool(false);
                 }
@@ -108,7 +116,11 @@ fn legacy_host(host: &str, player: &Player) -> String {
 /// Velocity modern forwarding: HMAC-SHA256(secret, payload) followed by the payload.
 fn modern_payload(cfg: &Config, player: &Player, requested: u8) -> Vec<u8> {
     // Versions 2 and 3 carry 1.19-era chat keys that don't exist for 1.20.2+ clients.
-    let version = if requested >= MODERN_MAX_VERSION { MODERN_MAX_VERSION } else { 1 };
+    let version = if requested >= MODERN_MAX_VERSION {
+        MODERN_MAX_VERSION
+    } else {
+        1
+    };
     let mut w = Writer::new();
     w.varint(version as i32)
         .string(&player.addr.ip().to_string())
@@ -122,7 +134,8 @@ fn modern_payload(cfg: &Config, player: &Player, requested: u8) -> Vec<u8> {
             None => w.bool(false),
         };
     }
-    let mut mac = Hmac::<Sha256>::new_from_slice(cfg.forwarding_secret.as_bytes()).expect("any key length");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(cfg.forwarding_secret.as_bytes()).expect("any key length");
     mac.update(&w.0);
     let mut out = mac.finalize().into_bytes().to_vec();
     out.extend_from_slice(&w.0);

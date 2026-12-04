@@ -52,7 +52,13 @@ impl Text {
     }
 
     /// Text that runs `command` when clicked and shows `hover` when hovered.
-    pub fn link(self, s: impl Into<String>, color: &'static str, command: String, hover: Text) -> Self {
+    pub fn link(
+        self,
+        s: impl Into<String>,
+        color: &'static str,
+        command: String,
+        hover: Text,
+    ) -> Self {
         self.span(s, color, |sp| {
             sp.run_command = Some(command);
             sp.hover = Some(hover);
@@ -63,8 +69,19 @@ impl Text {
         self.span(s, color, |sp| sp.hover = Some(hover))
     }
 
-    fn span(mut self, s: impl Into<String>, color: &'static str, f: impl FnOnce(&mut Span)) -> Self {
-        let mut span = Span { text: s.into(), color, bold: false, run_command: None, hover: None };
+    fn span(
+        mut self,
+        s: impl Into<String>,
+        color: &'static str,
+        f: impl FnOnce(&mut Span),
+    ) -> Self {
+        let mut span = Span {
+            text: s.into(),
+            color,
+            bold: false,
+            run_command: None,
+            hover: None,
+        };
         f(&mut span);
         self.0.push(Part::Span(span));
         self
@@ -128,20 +145,40 @@ fn part_tag(part: &Part, protocol: i32) -> Tag {
         Part::Json(v) => Tag::Json(v.clone()),
         Part::NbtCompound(b) => Tag::RawCompound(b.clone()),
         Part::Span(s) => {
-            let mut c = vec![("text", Tag::Str(s.text.clone())), ("color", Tag::Str(s.color.into()))];
+            let mut c = vec![
+                ("text", Tag::Str(s.text.clone())),
+                ("color", Tag::Str(s.color.into())),
+            ];
             if s.bold {
                 c.push(("bold", Tag::Bool(true)));
             }
             if let Some(cmd) = &s.run_command {
-                let (key, field) = if modern { ("click_event", "command") } else { ("clickEvent", "value") };
+                let (key, field) = if modern {
+                    ("click_event", "command")
+                } else {
+                    ("clickEvent", "value")
+                };
                 c.push((
                     key,
-                    Tag::Compound(vec![("action", Tag::Str("run_command".into())), (field, Tag::Str(cmd.clone()))]),
+                    Tag::Compound(vec![
+                        ("action", Tag::Str("run_command".into())),
+                        (field, Tag::Str(cmd.clone())),
+                    ]),
                 ));
             }
             if let Some(h) = &s.hover {
-                let (key, field) = if modern { ("hover_event", "value") } else { ("hoverEvent", "contents") };
-                c.push((key, Tag::Compound(vec![("action", Tag::Str("show_text".into())), (field, h.to_tag(protocol))])));
+                let (key, field) = if modern {
+                    ("hover_event", "value")
+                } else {
+                    ("hoverEvent", "contents")
+                };
+                c.push((
+                    key,
+                    Tag::Compound(vec![
+                        ("action", Tag::Str("show_text".into())),
+                        (field, h.to_tag(protocol)),
+                    ]),
+                ));
             }
             Tag::Compound(c)
         }
@@ -164,7 +201,12 @@ fn to_json(tag: &Tag) -> serde_json::Value {
     match tag {
         Tag::Str(s) => Value::String(s.clone()),
         Tag::Bool(b) => Value::Bool(*b),
-        Tag::Compound(entries) => Value::Object(entries.iter().map(|(k, v)| (k.to_string(), to_json(v))).collect()),
+        Tag::Compound(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), to_json(v)))
+                .collect(),
+        ),
         Tag::List(items) => Value::Array(items.iter().map(to_json).collect()),
         Tag::Json(v) => v.clone(),
         Tag::RawCompound(_) => Value::String(String::new()), // never mixed with JSON output
@@ -213,7 +255,9 @@ fn write_compound_payload(b: &mut Vec<u8>, tag: &Tag) {
             b.push(0x00);
         }
         // A bare string/JSON where a compound is expected: wrap it as {text: ...}.
-        Tag::Str(s) => write_compound_payload(b, &Tag::Compound(vec![("text", Tag::Str(s.clone()))])),
+        Tag::Str(s) => {
+            write_compound_payload(b, &Tag::Compound(vec![("text", Tag::Str(s.clone()))]))
+        }
         _ => b.push(0x00),
     }
 }
@@ -252,7 +296,12 @@ mod tests {
     use super::*;
 
     fn sample() -> Text {
-        Text::new().push("x", color::TEXT).link("lobby", color::ACCENT, "/server lobby".into(), Text::new().push("Click", color::TEXT))
+        Text::new().push("x", color::TEXT).link(
+            "lobby",
+            color::ACCENT,
+            "/server lobby".into(),
+            Text::new().push("Click", color::TEXT),
+        )
     }
 
     #[test]
@@ -277,7 +326,10 @@ mod tests {
     #[test]
     fn raw_nbt_reason_is_embedded() {
         let reason = Text::new().push("bye", color::WHITE).encode(p::V1_21);
-        let wrapped = Text::new().push("Kicked: ", color::ERROR).raw(&reason, p::V1_21).encode(p::V1_21);
+        let wrapped = Text::new()
+            .push("Kicked: ", color::ERROR)
+            .raw(&reason, p::V1_21)
+            .encode(p::V1_21);
         // root compound, and the original payload appears verbatim inside the extra list
         assert_eq!(wrapped[0], 0x0A);
         assert!(wrapped.windows(reason.len() - 1).any(|w| w == &reason[1..]));

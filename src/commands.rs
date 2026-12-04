@@ -51,7 +51,10 @@ pub fn inject_server_command(data: &[u8]) -> Option<Vec<u8>> {
     // every other node, untouched
     w.bytes(other_nodes);
     // /server
-    w.bytes(&[TYPE_LITERAL | EXECUTABLE]).varint(1).varint(argument).string("server");
+    w.bytes(&[TYPE_LITERAL | EXECUTABLE])
+        .varint(1)
+        .varint(argument)
+        .string("server");
     // /server <server>
     w.bytes(&[TYPE_ARGUMENT | EXECUTABLE | HAS_SUGGESTIONS])
         .varint(0)
@@ -73,7 +76,9 @@ mod tests {
         let mut w = Writer::new();
         w.varint(2);
         w.bytes(&[0x00]).varint(1).varint(1);
-        w.bytes(&[TYPE_LITERAL | EXECUTABLE]).varint(0).string("spawn");
+        w.bytes(&[TYPE_LITERAL | EXECUTABLE])
+            .varint(0)
+            .string("spawn");
         w.varint(0);
         w.0
     }

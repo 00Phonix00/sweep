@@ -4,14 +4,14 @@ use std::io::{Read, Write};
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Block};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::BytesMut;
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
-use crate::protocol::{peek_varint, write_varint, Packet, Reader};
+use crate::protocol::{Packet, Reader, peek_varint, write_varint};
 
 /// Largest frame the protocol allows (3-byte VarInt length).
 const MAX_FRAME: usize = 2_097_151;
@@ -26,7 +26,10 @@ pub struct Cfb8 {
 
 impl Cfb8 {
     pub fn new(key: &[u8; 16]) -> Self {
-        Self { cipher: Aes128::new(key.into()), iv: *key }
+        Self {
+            cipher: Aes128::new(key.into()),
+            iv: *key,
+        }
     }
 
     fn keystream_byte(&self) -> u8 {
@@ -69,7 +72,10 @@ impl PacketReader {
     pub async fn read(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some((len, n)) = peek_varint(&self.buf)? {
-                ensure!(len >= 0 && (len as usize) <= MAX_FRAME, "bad frame length {len}");
+                ensure!(
+                    len >= 0 && (len as usize) <= MAX_FRAME,
+                    "bad frame length {len}"
+                );
                 let total = n + len as usize;
                 if self.buf.len() >= total {
                     let frame = self.buf.split_to(total);
@@ -104,7 +110,10 @@ impl PacketReader {
                     .take(MAX_UNCOMPRESSED as u64 + 1)
                     .read_to_end(&mut out)
                     .context("zlib")?;
-                ensure!(out.len() == data_len as usize, "uncompressed length mismatch");
+                ensure!(
+                    out.len() == data_len as usize,
+                    "uncompressed length mismatch"
+                );
                 decompressed = out;
                 &decompressed[..]
             }
@@ -155,7 +164,11 @@ impl PacketWriter {
             None => body,
         };
         if inner.len() > MAX_FRAME {
-            bail!("packet 0x{:02X} too large ({} bytes)", packet.id, inner.len());
+            bail!(
+                "packet 0x{:02X} too large ({} bytes)",
+                packet.id,
+                inner.len()
+            );
         }
         let mut frame = Vec::with_capacity(inner.len() + 3);
         write_varint(&mut frame, inner.len() as i32);
@@ -175,8 +188,17 @@ impl Conn {
         let _ = stream.set_nodelay(true);
         let (r, w) = stream.into_split();
         Self {
-            reader: PacketReader { inner: r, buf: BytesMut::new(), cipher: None, compression: false },
-            writer: PacketWriter { inner: w, cipher: None, threshold: None },
+            reader: PacketReader {
+                inner: r,
+                buf: BytesMut::new(),
+                cipher: None,
+                compression: false,
+            },
+            writer: PacketWriter {
+                inner: w,
+                cipher: None,
+                threshold: None,
+            },
         }
     }
 

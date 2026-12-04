@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
-use rand::{distributions::Alphanumeric, Rng};
+use anyhow::{Context, Result, bail};
+use rand::{Rng, distributions::Alphanumeric};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -40,7 +40,11 @@ pub struct Config {
 }
 
 fn template() -> String {
-    let secret: String = rand::thread_rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect();
+    let secret: String = rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(24)
+        .map(char::from)
+        .collect();
     format!(
         r#"# Sweep proxy configuration
 
@@ -87,11 +91,14 @@ impl Config {
     /// Loads the config, writing the default one first if the file does not exist.
     pub fn load_or_create(path: &Path) -> Result<Self> {
         if !path.exists() {
-            std::fs::write(path, template()).with_context(|| format!("writing {}", path.display()))?;
+            std::fs::write(path, template())
+                .with_context(|| format!("writing {}", path.display()))?;
             tracing::info!("created default config at {}", path.display());
         }
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let cfg: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -109,7 +116,11 @@ impl Config {
             }
         }
         for (name, addr) in &self.servers {
-            if addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).is_none() {
+            if addr
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .is_none()
+            {
                 bail!("server '{name}' address '{addr}' must be host:port");
             }
         }

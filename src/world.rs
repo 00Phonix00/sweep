@@ -3,12 +3,12 @@
 
 use std::collections::HashSet;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use uuid::Uuid;
 
 use crate::component::Text;
 use crate::protocol::{Packet, Reader, Writer};
-use crate::versions::{p, Ids};
+use crate::versions::{Ids, p};
 
 #[derive(Default)]
 pub struct Leftovers {
@@ -297,9 +297,14 @@ mod tests {
         // ADD_PLAYER | UPDATE_LISTED | UPDATE_DISPLAY_NAME, one entry
         let mut w = Writer::new();
         w.bytes(&[0b0010_1001]).varint(1).uuid(&a);
-        w.string("Steve").varint(1).string("textures").string("abc").bool(false);
+        w.string("Steve")
+            .varint(1)
+            .string("textures")
+            .string("abc")
+            .bool(false);
         w.bool(true);
-        w.bool(true).bytes(&Text::new().push("Steve", "gold").encode(pr));
+        w.bool(true)
+            .bytes(&Text::new().push("Steve", "gold").encode(pr));
         l.observe(&ids, pr, &w.packet(ids.play_cb_player_info_update));
         assert!(l.tab.contains(&a));
 
@@ -310,7 +315,14 @@ mod tests {
 
         let out = l.cleanup(&ids, pr);
         let id_list: Vec<i32> = out.iter().map(|p| p.id).collect();
-        assert_eq!(id_list, vec![ids.play_cb_player_info_remove, ids.play_cb_boss_bar, ids.play_cb_title_clear]);
+        assert_eq!(
+            id_list,
+            vec![
+                ids.play_cb_player_info_remove,
+                ids.play_cb_boss_bar,
+                ids.play_cb_title_clear
+            ]
+        );
         assert!(l.tab.is_empty() && l.boss_bars.is_empty());
     }
 }

@@ -1,9 +1,10 @@
 pub mod auth;
 pub mod backend;
-pub mod commands;
 pub mod codec;
+pub mod commands;
 pub mod component;
 pub mod config;
+#[rustfmt::skip]
 pub mod packets;
 pub mod messages;
 pub mod protocol;

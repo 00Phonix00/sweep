@@ -1,6 +1,6 @@
 //! Player profiles, Mojang session authentication and offline UUIDs.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use md5::{Digest as _, Md5};
 use num_bigint::BigInt;
 use rsa::pkcs8::EncodePublicKey;
@@ -39,8 +39,15 @@ pub struct KeyPair {
 impl KeyPair {
     pub fn generate() -> Result<Self> {
         let private = RsaPrivateKey::new(&mut rand::thread_rng(), 1024)?;
-        let public_der = private.to_public_key().to_public_key_der()?.as_bytes().to_vec();
-        Ok(Self { private, public_der })
+        let public_der = private
+            .to_public_key()
+            .to_public_key_der()?
+            .as_bytes()
+            .to_vec();
+        Ok(Self {
+            private,
+            public_der,
+        })
     }
 
     pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
@@ -62,7 +69,11 @@ pub async fn has_joined(http: &reqwest::Client, username: &str, hash: &str) -> R
     let url = format!(
         "https://sessionserver.mojang.com/session/minecraft/hasJoined?username={username}&serverId={hash}"
     );
-    let resp = http.get(url).send().await.context("contacting Mojang session server")?;
+    let resp = http
+        .get(url)
+        .send()
+        .await
+        .context("contacting Mojang session server")?;
     if resp.status().as_u16() == 204 {
         bail!("not authenticated with Minecraft.net");
     }
@@ -70,7 +81,11 @@ pub async fn has_joined(http: &reqwest::Client, username: &str, hash: &str) -> R
         bail!("session server returned {}", resp.status());
     }
     let body: HasJoined = resp.json().await?;
-    Ok(Profile { uuid: Uuid::parse_str(&body.id)?, name: body.name, properties: body.properties })
+    Ok(Profile {
+        uuid: Uuid::parse_str(&body.id)?,
+        name: body.name,
+        properties: body.properties,
+    })
 }
 
 /// Same as Java's `UUID.nameUUIDFromBytes("OfflinePlayer:" + name)`.
@@ -104,6 +119,9 @@ mod tests {
 
     #[test]
     fn offline_uuid_matches_java() {
-        assert_eq!(offline_uuid("Notch").to_string(), "b50ad385-829d-3141-a216-7e7d7539ba7f");
+        assert_eq!(
+            offline_uuid("Notch").to_string(),
+            "b50ad385-829d-3141-a216-7e7d7539ba7f"
+        );
     }
 }

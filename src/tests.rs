@@ -18,12 +18,19 @@ const PROTO: i32 = 767; // 1.21.1
 const SECRET: &str = "test-secret";
 
 async fn read(conn: &mut Conn) -> Packet {
-    tokio::time::timeout(Duration::from_secs(5), conn.read()).await.expect("read timed out").expect("read failed")
+    tokio::time::timeout(Duration::from_secs(5), conn.read())
+        .await
+        .expect("read timed out")
+        .expect("read failed")
 }
 
 async fn expect(conn: &mut Conn, id: i32) -> Packet {
     let p = read(conn).await;
-    assert_eq!(p.id, id, "expected packet 0x{id:02X}, got 0x{:02X} {:?}", p.id, p.data);
+    assert_eq!(
+        p.id, id,
+        "expected packet 0x{id:02X}, got 0x{:02X} {:?}",
+        p.id, p.data
+    );
     p
 }
 
@@ -47,7 +54,11 @@ async fn fake_backend(name: &'static str, events: mpsc::UnboundedSender<String>)
     addr
 }
 
-async fn backend_conn(name: &str, s: TcpStream, ev: mpsc::UnboundedSender<String>) -> anyhow::Result<()> {
+async fn backend_conn(
+    name: &str,
+    s: TcpStream,
+    ev: mpsc::UnboundedSender<String>,
+) -> anyhow::Result<()> {
     let mut c = Conn::new(s);
     let hs = c.read().await?;
     let mut r = hs.reader();
@@ -88,8 +99,13 @@ async fn backend_conn(name: &str, s: TcpStream, ev: mpsc::UnboundedSender<String
     w.string("sweep:server").bytes(name.as_bytes());
     c.send(&w.packet(0x01)).await?;
     // Registry data: identical on every server except "modded"
-    let registry = if name == "modded" { "modded-registry" } else { "vanilla-registry" };
-    c.send(&Packet::new(0x07, registry.as_bytes().to_vec())).await?;
+    let registry = if name == "modded" {
+        "modded-registry"
+    } else {
+        "vanilla-registry"
+    };
+    c.send(&Packet::new(0x07, registry.as_bytes().to_vec()))
+        .await?;
     loop {
         let p = c.read().await?;
         match p.id {
@@ -111,11 +127,23 @@ async fn backend_conn(name: &str, s: TcpStream, ev: mpsc::UnboundedSender<String
 
     // Play phase
     let mut w = Writer::new();
-    w.bytes(&crate::component::Text::new().push(format!("welcome to {name}"), "white").encode(PROTO)).bytes(&[0]);
+    w.bytes(
+        &crate::component::Text::new()
+            .push(format!("welcome to {name}"), "white")
+            .encode(PROTO),
+    )
+    .bytes(&[0]);
     c.send(&w.packet(0x6C)).await?;
     // Command tree: root -> "spawn"
     let mut w = Writer::new();
-    w.varint(2).bytes(&[0x00]).varint(1).varint(1).bytes(&[0x05]).varint(0).string("spawn").varint(0);
+    w.varint(2)
+        .bytes(&[0x00])
+        .varint(1)
+        .varint(1)
+        .bytes(&[0x05])
+        .varint(0)
+        .string("spawn")
+        .varint(0);
     c.send(&w.packet(0x11)).await?;
     loop {
         let Some(p) = c.reader.read().await? else {
@@ -126,7 +154,9 @@ async fn backend_conn(name: &str, s: TcpStream, ev: mpsc::UnboundedSender<String
             let cmd = p.reader().string(256)?;
             ev.send(format!("{name}:command:{cmd}"))?;
             if cmd == "kickme" {
-                let reason = crate::component::Text::new().push("bye from server", "white").encode(PROTO);
+                let reason = crate::component::Text::new()
+                    .push("bye from server", "white")
+                    .encode(PROTO);
                 c.send(&Packet::new(0x1D, reason)).await?;
                 return Ok(());
             }
@@ -135,7 +165,10 @@ async fn backend_conn(name: &str, s: TcpStream, ev: mpsc::UnboundedSender<String
 }
 
 async fn next_event(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
-    tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("event timed out").unwrap()
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("event timed out")
+        .unwrap()
 }
 
 /// Client side of a configuration phase: returns the name the backend announced.
@@ -201,10 +234,13 @@ async fn full_session() {
     c.send(&w.packet(0x00)).await.unwrap();
     c.send(&Packet::new(0x00, vec![])).await.unwrap();
     let status = expect(&mut c, 0x00).await;
-    let json: serde_json::Value = serde_json::from_str(&status.reader().string(32767).unwrap()).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&status.reader().string(32767).unwrap()).unwrap();
     assert_eq!(json["version"]["protocol"], PROTO);
     assert_eq!(json["description"]["text"], "§aHello");
-    c.send(&Packet::new(0x01, 42i64.to_be_bytes().to_vec())).await.unwrap();
+    c.send(&Packet::new(0x01, 42i64.to_be_bytes().to_vec()))
+        .await
+        .unwrap();
     assert_eq!(expect(&mut c, 0x01).await.data, 42i64.to_be_bytes());
 
     // --- login
@@ -219,14 +255,20 @@ async fn full_session() {
     assert_eq!(comp.reader().varint().unwrap(), 64);
     c.set_compression(64);
     let success = expect(&mut c, 0x02).await;
-    assert_eq!(&success.data[..16], crate::auth::offline_uuid("Tester").as_bytes());
+    assert_eq!(
+        &success.data[..16],
+        crate::auth::offline_uuid("Tester").as_bytes()
+    );
     c.send(&Packet::new(0x03, vec![])).await.unwrap(); // login acknowledged
     let settings = vec![9u8; 100]; // bigger than the threshold: travels compressed
     c.send(&Packet::new(0x00, settings.clone())).await.unwrap(); // client information
 
     assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
     assert_eq!(client_configure(&mut c).await, "a");
-    assert_eq!(next_event(&mut ev).await, format!("a:client_info:{settings:?}"));
+    assert_eq!(
+        next_event(&mut ev).await,
+        format!("a:client_info:{settings:?}")
+    );
 
     // --- /server lists servers
     command(&mut c, "server").await;
@@ -264,7 +306,11 @@ async fn full_session() {
     expect(&mut c, 0x69).await; // start configuration
     c.send(&Packet::new(0x0C, vec![])).await.unwrap(); // configuration acknowledged
     assert_eq!(client_configure(&mut c).await, "b");
-    let mut got = vec![next_event(&mut ev).await, next_event(&mut ev).await, next_event(&mut ev).await];
+    let mut got = vec![
+        next_event(&mut ev).await,
+        next_event(&mut ev).await,
+        next_event(&mut ev).await,
+    ];
     got.sort();
     let mut want = vec![
         "a:closed".to_string(),
@@ -298,7 +344,10 @@ async fn start_proxy(seamless: bool, servers: &[(&str, String)]) -> std::net::So
         favicon: None,
         seamless_switch: seamless,
         try_servers: vec![servers[0].0.to_string()],
-        servers: servers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect(),
+        servers: servers
+            .iter()
+            .map(|(n, a)| (n.to_string(), a.clone()))
+            .collect(),
     };
     let proxy = Arc::new(Proxy::new(cfg).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -65,3 +65,9 @@ All packet ids are in `src/versions.rs`. Supporting a new Minecraft version usua
 - Clients older than 1.20.2 are refused, because server switching on those versions works in a completely different way.
 - There are no permissions: any player can use `/server`.
 - Screen-free switching was tested on 1.21.11; the other versions use generated packet tables and are untested.
+
+## License
+
+Sweep is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version. See [LICENSE](LICENSE).

@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use crate::admin;
 use crate::messages;
 use crate::ping;
+use crate::plugins::Event;
 use crate::session::{Control, Proxy};
 
 pub enum Outcome {
@@ -16,7 +18,7 @@ pub enum Outcome {
 }
 
 /// Runs one console command line. Pure enough to unit test (no stdin).
-pub fn execute(proxy: &Proxy, line: &str) -> Outcome {
+pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
     let line = line.trim();
     if line.is_empty() {
         return Outcome::Lines(Vec::new());
@@ -33,6 +35,8 @@ pub fn execute(proxy: &Proxy, line: &str) -> Outcome {
             "send <player|all> <server>  move a player (or everyone) to a server".into(),
             "kick <player> [reason]      disconnect a player".into(),
             "alert <message>             broadcast a message to all players".into(),
+            "perm <...>                  manage permissions and groups".into(),
+            "plugins                     list loaded plugins".into(),
             "reload                      reload sweep.toml".into(),
             "stop                        shut down the proxy".into(),
         ]),
@@ -41,13 +45,44 @@ pub fn execute(proxy: &Proxy, line: &str) -> Outcome {
         "send" => Outcome::Lines(cmd_send(proxy, rest)),
         "kick" => Outcome::Lines(cmd_kick(proxy, rest)),
         "alert" => Outcome::Lines(cmd_alert(proxy, rest)),
+        "perm" => {
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            Outcome::Lines(admin::perm_command(&proxy.perms, &args).await)
+        }
+        "plugins" => Outcome::Lines(cmd_plugins(proxy)),
         "reload" => Outcome::Lines(cmd_reload(proxy)),
         "stop" | "end" | "shutdown" => Outcome::Stop,
-        _ => Outcome::Lines(vec![format!("unknown command {cmd_raw}, type help")]),
+        _ => {
+            if let Some(cmd) = proxy
+                .plugins()
+                .commands()
+                .into_iter()
+                .find(|c| c.name.eq_ignore_ascii_case(cmd_raw))
+            {
+                let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                let resp = proxy.plugins().dispatch(
+                    &Event::Command {
+                        player: None,
+                        command: cmd.name,
+                        args,
+                    },
+                    proxy,
+                );
+                let lines = match resp.reply {
+                    Some(reply) => messages::strip_legacy(&reply)
+                        .lines()
+                        .map(str::to_string)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                return Outcome::Lines(lines);
+            }
+            Outcome::Lines(vec![format!("unknown command {cmd_raw}, type help")])
+        }
     }
 }
 
-fn cmd_list(proxy: &Proxy) -> Vec<String> {
+pub fn cmd_list(proxy: &Proxy) -> Vec<String> {
     let players = proxy.player_list();
     let mut lines = vec![format!("{} player(s) online", players.len())];
     let mut by_server: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -88,7 +123,7 @@ fn cmd_servers(proxy: &Proxy) -> Vec<String> {
     lines
 }
 
-fn cmd_send(proxy: &Proxy, rest: &str) -> Vec<String> {
+pub fn cmd_send(proxy: &Proxy, rest: &str) -> Vec<String> {
     let args: Vec<&str> = rest.split_whitespace().collect();
     if args.len() != 2 {
         return vec!["usage: send <player|all> <server>".into()];
@@ -131,12 +166,28 @@ fn cmd_kick(proxy: &Proxy, rest: &str) -> Vec<String> {
     }
 }
 
-fn cmd_alert(proxy: &Proxy, rest: &str) -> Vec<String> {
+pub fn cmd_alert(proxy: &Proxy, rest: &str) -> Vec<String> {
     if rest.is_empty() {
         return vec!["usage: alert <message>".into()];
     }
     let n = proxy.broadcast(|| Control::Message(messages::alert(rest)));
     vec![format!("alert sent to {n} players")]
+}
+
+fn cmd_plugins(proxy: &Proxy) -> Vec<String> {
+    let list = proxy.plugins().list();
+    if list.is_empty() {
+        return vec!["no plugins loaded".into()];
+    }
+    let mut lines = vec![format!("{} plugin(s) loaded", list.len())];
+    for (name, version) in list {
+        if version.is_empty() {
+            lines.push(format!("  {name}"));
+        } else {
+            lines.push(format!("  {name} {version}"));
+        }
+    }
+    lines
 }
 
 fn cmd_reload(proxy: &Proxy) -> Vec<String> {
@@ -154,7 +205,7 @@ fn cmd_reload(proxy: &Proxy) -> Vec<String> {
 pub async fn run(proxy: Arc<Proxy>) {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        match execute(&proxy, &line) {
+        match execute(&proxy, &line).await {
             Outcome::Lines(out) => {
                 for l in out {
                     println!("{l}");

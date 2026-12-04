@@ -1,0 +1,1102 @@
+//! The `/perm` command (LuckPerms-like), shared by players and the console.
+//! Syntax: docs/permissions.md. Output is plain text lines; callers decide colors.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::perms::{Group, Node, Permissions, User};
+
+/// Runs `/perm <args...>` (args without the leading "perm") and returns the lines to
+/// show. Errors (unknown player/group, bad syntax, storage failure) are lines too,
+/// starting with "Error: ". With no args or "help", returns the usage lines.
+pub async fn perm_command(perms: &Permissions, args: &[&str]) -> Vec<String> {
+    if args.is_empty() || args[0].eq_ignore_ascii_case("help") {
+        return usage_lines();
+    }
+
+    match args[0].to_ascii_lowercase().as_str() {
+        "groups" => cmd_groups(perms, &args[1..]),
+        "user" => cmd_user(perms, &args[1..]).await,
+        "group" => cmd_group(perms, &args[1..]).await,
+        other => vec![format!(
+            "Error: unknown subcommand '{other}'. Run 'perm help' for usage."
+        )],
+    }
+}
+
+/// Tab completion for `/perm`: suggestions for the last element of `args` (which may
+/// be ""), given the earlier ones. `online` are online player names (for `user <player>`).
+pub fn perm_suggestions(perms: &Permissions, online: &[String], args: &[&str]) -> Vec<String> {
+    suggest_with(
+        || perms.groups().into_iter().map(|g| g.name).collect(),
+        online,
+        args,
+    )
+}
+
+/// Parses durations like `30s`, `10m`, `2h`, `7d` and combinations like `1d12h` into
+/// seconds. None if empty, malformed or zero.
+pub fn parse_duration(text: &str) -> Option<i64> {
+    if text.is_empty() {
+        return None;
+    }
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut total: i64 = 0;
+
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start || i >= bytes.len() {
+            return None;
+        }
+        let amount: i64 = text[num_start..i].parse().ok()?;
+        let multiplier: i64 = match bytes[i].to_ascii_lowercase() {
+            b's' => 1,
+            b'm' => 60,
+            b'h' => 3600,
+            b'd' => 86_400,
+            _ => return None,
+        };
+        i += 1;
+
+        let part = amount.checked_mul(multiplier)?;
+        total = total.checked_add(part)?;
+    }
+
+    if total > 0 { Some(total) } else { None }
+}
+
+/// Formats a positive duration in seconds into compact units like `1d 2h` or `30s`.
+pub fn format_duration(secs: i64) -> String {
+    if secs <= 0 {
+        return "0s".into();
+    }
+    let units = [(86_400, 'd'), (3600, 'h'), (60, 'm'), (1, 's')];
+    let mut rem = secs;
+    let mut parts = Vec::new();
+    for (unit_secs, suffix) in units {
+        let count = rem / unit_secs;
+        if count > 0 {
+            parts.push(format!("{count}{suffix}"));
+            rem %= unit_secs;
+        }
+    }
+    parts.join(" ")
+}
+
+fn usage_lines() -> Vec<String> {
+    vec![
+        "Usage:".into(),
+        "  perm user <player> info".into(),
+        "  perm user <player> permission set <node> [true|false] [server=<name>] [expiry=<duration>]".into(),
+        "  perm user <player> permission unset <node> [server=<name>]".into(),
+        "  perm user <player> parent add <group>".into(),
+        "  perm user <player> parent remove <group>".into(),
+        "  perm user <player> parent set <group>".into(),
+        "  perm group <group> create | delete | info".into(),
+        "  perm group <group> permission set <node> [true|false] [server=<name>] [expiry=<duration>]".into(),
+        "  perm group <group> permission unset <node> [server=<name>]".into(),
+        "  perm group <group> parent add <group>".into(),
+        "  perm group <group> parent remove <group>".into(),
+        "  perm groups".into(),
+    ]
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn err(msg: impl std::fmt::Display) -> Vec<String> {
+    vec![format!("Error: {msg}")]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SetOptions {
+    value: bool,
+    server: Option<String>,
+    expiry_secs: Option<i64>,
+}
+
+fn parse_set_options(args: &[&str]) -> Result<SetOptions, String> {
+    let mut value: Option<bool> = None;
+    let mut server: Option<String> = None;
+    let mut expiry_secs: Option<i64> = None;
+
+    for &arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if lower == "true" || lower == "false" {
+            if value.is_some() {
+                return Err("duplicate boolean value".into());
+            }
+            value = Some(lower == "true");
+        } else if lower.starts_with("server=") {
+            if server.is_some() {
+                return Err("duplicate server= option".into());
+            }
+            let name = &arg["server=".len()..];
+            if name.is_empty() {
+                return Err("server name cannot be empty".into());
+            }
+            server = Some(name.to_string());
+        } else if lower.starts_with("expiry=") {
+            if expiry_secs.is_some() {
+                return Err("duplicate expiry= option".into());
+            }
+            let raw = &arg["expiry=".len()..];
+            let secs =
+                parse_duration(raw).ok_or_else(|| format!("invalid expiry duration '{raw}'"))?;
+            expiry_secs = Some(secs);
+        } else {
+            return Err(format!("unknown option '{arg}'"));
+        }
+    }
+
+    Ok(SetOptions {
+        value: value.unwrap_or(true),
+        server,
+        expiry_secs,
+    })
+}
+
+fn parse_unset_options(args: &[&str]) -> Result<Option<String>, String> {
+    let mut server: Option<String> = None;
+    for &arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if lower.starts_with("server=") {
+            if server.is_some() {
+                return Err("duplicate server= option".into());
+            }
+            let name = &arg["server=".len()..];
+            if name.is_empty() {
+                return Err("server name cannot be empty".into());
+            }
+            server = Some(name.to_string());
+        } else {
+            return Err(format!("unknown option '{arg}'"));
+        }
+    }
+    Ok(server)
+}
+
+fn cmd_groups(perms: &Permissions, rest: &[&str]) -> Vec<String> {
+    if !rest.is_empty() {
+        return err("usage: perm groups");
+    }
+    let groups = perms.groups();
+    if groups.is_empty() {
+        return vec!["No groups.".into()];
+    }
+    groups
+        .into_iter()
+        .map(|g| {
+            let n = g.nodes.len();
+            let noun = if n == 1 { "node" } else { "nodes" };
+            format!("{} ({n} {noun})", g.name)
+        })
+        .collect()
+}
+
+async fn cmd_user(perms: &Permissions, rest: &[&str]) -> Vec<String> {
+    if rest.len() < 2 {
+        return err("usage: perm user <player> <info|permission|parent> ...");
+    }
+    let player_arg = rest[0];
+    let action = rest[1].to_ascii_lowercase();
+    let tail = &rest[2..];
+
+    // Validate subcommand shape before hitting storage.
+    match action.as_str() {
+        "info" => {
+            if !tail.is_empty() {
+                return err("usage: perm user <player> info");
+            }
+        }
+        "permission" => {
+            if let Err(msg) = validate_permission_args(tail, "user <player>") {
+                return err(msg);
+            }
+        }
+        "parent" => {
+            if tail.len() != 2
+                || !matches!(
+                    tail[0].to_ascii_lowercase().as_str(),
+                    "add" | "remove" | "set"
+                )
+            {
+                return err("usage: perm user <player> parent <add|remove|set> <group>");
+            }
+        }
+        other => {
+            return err(format!(
+                "unknown user subcommand '{other}'. Expected info, permission, or parent."
+            ));
+        }
+    }
+
+    let user = match perms.find_user(player_arg).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return err(format!("unknown player {player_arg}.")),
+        Err(e) => return err(format!("{e:#}")),
+    };
+
+    match action.as_str() {
+        "info" => format_user_info(&user, unix_now()),
+        "permission" => run_permission_cmd(perms, Target::User(&user), tail, unix_now()).await,
+        "parent" => cmd_user_parent(perms, &user, tail[0], tail[1]).await,
+        _ => unreachable!(),
+    }
+}
+
+async fn cmd_user_parent(
+    perms: &Permissions,
+    user: &User,
+    op: &str,
+    raw_group: &str,
+) -> Vec<String> {
+    let group = raw_group.to_ascii_lowercase();
+    match op.to_ascii_lowercase().as_str() {
+        "add" => {
+            if perms.group(&group).is_none() {
+                return err(format!("unknown group {group}."));
+            }
+            let node = Node {
+                key: format!("group.{group}"),
+                value: true,
+                server: None,
+                world: None,
+                expiry: None,
+            };
+            match perms.set_user_node(user.uuid, node).await {
+                Ok(()) => vec![format!("Added {} to group {group}.", user.username)],
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        "remove" => {
+            if user.primary_group.eq_ignore_ascii_case(&group) {
+                return err(format!(
+                    "cannot remove primary group {group}; use parent set instead."
+                ));
+            }
+            let key = format!("group.{group}");
+            match perms.unset_user_node(user.uuid, &key, None).await {
+                Ok(true) => vec![format!("Removed {} from group {group}.", user.username)],
+                Ok(false) => err(format!("{} is not in group {group}.", user.username)),
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        "set" => {
+            if let Err(e) = perms.set_primary_group(user.uuid, &group).await {
+                return err(format!("{e:#}"));
+            }
+            // Remove every other group.<x> node after set_primary_group succeeds so a
+            // missing target group never strips existing parents.
+            for node in &user.nodes {
+                if let Some(other) = node.key.strip_prefix("group.")
+                    && other != group
+                    && let Err(e) = perms
+                        .unset_user_node(user.uuid, &node.key, node.server.as_deref())
+                        .await
+                {
+                    return err(format!("{e:#}"));
+                }
+            }
+            vec![format!(
+                "Set primary group of {} to {group}.",
+                user.username
+            )]
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn cmd_group(perms: &Permissions, rest: &[&str]) -> Vec<String> {
+    if rest.len() < 2 {
+        return err("usage: perm group <group> <create|delete|info|permission|parent> ...");
+    }
+    let group = rest[0].to_ascii_lowercase();
+    let action = rest[1].to_ascii_lowercase();
+    let tail = &rest[2..];
+
+    match action.as_str() {
+        "create" => {
+            if !tail.is_empty() {
+                return err("usage: perm group <group> create");
+            }
+            match perms.create_group(&group).await {
+                Ok(()) => vec![format!("Created group {group}.")],
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        "delete" => {
+            if !tail.is_empty() {
+                return err("usage: perm group <group> delete");
+            }
+            match perms.delete_group(&group).await {
+                Ok(()) => vec![format!("Deleted group {group}.")],
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        "info" => {
+            if !tail.is_empty() {
+                return err("usage: perm group <group> info");
+            }
+            match perms.group(&group) {
+                Some(g) => format_group_info(&g, unix_now()),
+                None => err(format!("unknown group {group}.")),
+            }
+        }
+        "permission" => {
+            if let Err(msg) = validate_permission_args(tail, "group <group>") {
+                return err(msg);
+            }
+            if perms.group(&group).is_none() {
+                return err(format!("unknown group {group}."));
+            }
+            run_permission_cmd(perms, Target::Group(&group), tail, unix_now()).await
+        }
+        "parent" => {
+            if tail.len() != 2 || !matches!(tail[0].to_ascii_lowercase().as_str(), "add" | "remove")
+            {
+                return err("usage: perm group <group> parent <add|remove> <group>");
+            }
+            cmd_group_parent(perms, &group, tail[0], tail[1]).await
+        }
+        other => err(format!(
+            "unknown group subcommand '{other}'. Expected create, delete, info, permission, or parent."
+        )),
+    }
+}
+
+async fn cmd_group_parent(
+    perms: &Permissions,
+    group: &str,
+    op: &str,
+    raw_parent: &str,
+) -> Vec<String> {
+    if perms.group(group).is_none() {
+        return err(format!("unknown group {group}."));
+    }
+    let parent = raw_parent.to_ascii_lowercase();
+    match op.to_ascii_lowercase().as_str() {
+        "add" => {
+            if perms.group(&parent).is_none() {
+                return err(format!("unknown group {parent}."));
+            }
+            if group == parent {
+                return err(format!("group {group} cannot inherit from itself."));
+            }
+            let node = Node {
+                key: format!("group.{parent}"),
+                value: true,
+                server: None,
+                world: None,
+                expiry: None,
+            };
+            match perms.set_group_node(group, node).await {
+                Ok(()) => vec![format!("Added parent {parent} to group {group}.")],
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        "remove" => {
+            let key = format!("group.{parent}");
+            match perms.unset_group_node(group, &key, None).await {
+                Ok(true) => vec![format!("Removed parent {parent} from group {group}.")],
+                Ok(false) => err(format!("group {group} does not have parent {parent}.")),
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn validate_permission_args(tail: &[&str], subject_usage: &str) -> Result<(), String> {
+    if tail.is_empty() {
+        return Err(format!(
+            "usage: perm {subject_usage} permission <set|unset> <node> ..."
+        ));
+    }
+    match tail[0].to_ascii_lowercase().as_str() {
+        "set" => {
+            if tail.len() < 2 || tail[1].is_empty() {
+                return Err(format!(
+                    "usage: perm {subject_usage} permission set <node> [true|false] [server=<name>] [expiry=<duration>]"
+                ));
+            }
+            parse_set_options(&tail[2..])?;
+            Ok(())
+        }
+        "unset" => {
+            if tail.len() < 2 || tail[1].is_empty() {
+                return Err(format!(
+                    "usage: perm {subject_usage} permission unset <node> [server=<name>]"
+                ));
+            }
+            parse_unset_options(&tail[2..])?;
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown permission subcommand '{other}'. Expected set or unset."
+        )),
+    }
+}
+
+enum Target<'a> {
+    User(&'a User),
+    Group(&'a str),
+}
+
+async fn run_permission_cmd(
+    perms: &Permissions,
+    target: Target<'_>,
+    tail: &[&str],
+    now: i64,
+) -> Vec<String> {
+    let op = tail[0].to_ascii_lowercase();
+    let key = tail[1].to_ascii_lowercase();
+    let label = match target {
+        Target::User(u) => u.username.clone(),
+        Target::Group(g) => format!("group {g}"),
+    };
+
+    match op.as_str() {
+        "set" => {
+            let opts = match parse_set_options(&tail[2..]) {
+                Ok(o) => o,
+                Err(e) => return err(e),
+            };
+            let expiry = match opts.expiry_secs {
+                Some(secs) => match now.checked_add(secs) {
+                    Some(ts) => Some(ts),
+                    None => return err("expiry duration is too large."),
+                },
+                None => None,
+            };
+            let node = Node {
+                key: key.clone(),
+                value: opts.value,
+                server: opts.server,
+                world: None,
+                expiry,
+            };
+            let res = match target {
+                Target::User(u) => perms.set_user_node(u.uuid, node).await,
+                Target::Group(g) => perms.set_group_node(g, node).await,
+            };
+            match res {
+                Ok(()) => vec![format!("Set {key} = {} for {label}.", opts.value)],
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        "unset" => {
+            let server = match parse_unset_options(&tail[2..]) {
+                Ok(s) => s,
+                Err(e) => return err(e),
+            };
+            let res = match target {
+                Target::User(u) => perms.unset_user_node(u.uuid, &key, server.as_deref()).await,
+                Target::Group(g) => perms.unset_group_node(g, &key, server.as_deref()).await,
+            };
+            match res {
+                Ok(true) => vec![format!("Unset {key} for {label}.")],
+                Ok(false) => err(format!("{label} does not have permission {key}.")),
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn format_user_info(user: &User, now: i64) -> Vec<String> {
+    let mut lines = vec![
+        format!("User: {} ({})", user.username, user.uuid),
+        format!("Primary group: {}", user.primary_group),
+    ];
+    append_nodes_info(&mut lines, &user.nodes, now);
+    lines
+}
+
+fn format_group_info(group: &Group, now: i64) -> Vec<String> {
+    let mut lines = vec![format!("Group: {}", group.name)];
+    append_nodes_info(&mut lines, &group.nodes, now);
+    lines
+}
+
+fn append_nodes_info(lines: &mut Vec<String>, nodes: &[Node], now: i64) {
+    let mut parents = Vec::new();
+    let mut perms: Vec<&Node> = Vec::new();
+
+    for node in nodes {
+        if let Some(parent) = node.key.strip_prefix("group.") {
+            let ctx = node_context_parts(node, now);
+            if node.value && ctx.is_empty() {
+                parents.push(parent.to_string());
+            } else {
+                let mut extra = Vec::new();
+                if !node.value {
+                    extra.push("false".to_string());
+                }
+                extra.extend(ctx);
+                parents.push(format!("{parent} ({})", extra.join(", ")));
+            }
+        } else {
+            perms.push(node);
+        }
+    }
+
+    if parents.is_empty() {
+        lines.push("Parents: none".into());
+    } else {
+        lines.push(format!("Parents: {}", parents.join(", ")));
+    }
+
+    if perms.is_empty() {
+        lines.push("Permissions: none".into());
+    } else {
+        perms.sort_by(|a, b| (&a.key, &a.server, &a.world).cmp(&(&b.key, &b.server, &b.world)));
+        lines.push("Permissions:".into());
+        for node in perms {
+            lines.push(format_node_line(node, now));
+        }
+    }
+}
+
+fn node_context_parts(node: &Node, now: i64) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(server) = &node.server {
+        parts.push(format!("server={server}"));
+    }
+    if let Some(world) = &node.world {
+        parts.push(format!("world={world}"));
+    }
+    if let Some(expiry) = node.expiry {
+        let remaining = expiry - now;
+        if remaining > 0 {
+            parts.push(format!("expires in {}", format_duration(remaining)));
+        } else {
+            parts.push("expired".into());
+        }
+    }
+    parts
+}
+
+fn format_node_line(node: &Node, now: i64) -> String {
+    let ctx = node_context_parts(node, now);
+    if ctx.is_empty() {
+        format!("  {} = {}", node.key, node.value)
+    } else {
+        format!("  {} = {} ({})", node.key, node.value, ctx.join(", "))
+    }
+}
+
+/// Pure core of [`perm_suggestions`] so suggestions can be tested without storage.
+fn suggest_with(
+    group_names: impl FnOnce() -> Vec<String>,
+    online: &[String],
+    args: &[&str],
+) -> Vec<String> {
+    let (prefix, prev) = match args.split_last() {
+        Some((&last, rest)) => (last, rest),
+        None => ("", &[][..]),
+    };
+
+    if prev.is_empty() {
+        return filter_prefix(["user", "group", "groups", "help"], prefix);
+    }
+
+    match prev[0].to_ascii_lowercase().as_str() {
+        "user" => suggest_user(group_names, online, &prev[1..], prefix),
+        "group" => suggest_group(group_names, &prev[1..], prefix),
+        _ => Vec::new(),
+    }
+}
+
+fn suggest_user(
+    group_names: impl FnOnce() -> Vec<String>,
+    online: &[String],
+    prev: &[&str],
+    prefix: &str,
+) -> Vec<String> {
+    match prev.len() {
+        0 => filter_prefix(online.iter().map(String::as_str), prefix),
+        1 => filter_prefix(["info", "permission", "parent"], prefix),
+        _ => match prev[1].to_ascii_lowercase().as_str() {
+            "permission" => suggest_permission(&prev[2..], prefix),
+            "parent" if prev.len() == 2 => filter_prefix(["add", "remove", "set"], prefix),
+            "parent"
+                if prev.len() == 3
+                    && matches!(
+                        prev[2].to_ascii_lowercase().as_str(),
+                        "add" | "remove" | "set"
+                    ) =>
+            {
+                filter_prefix(group_names(), prefix)
+            }
+            _ => Vec::new(),
+        },
+    }
+}
+
+fn suggest_group(
+    group_names: impl FnOnce() -> Vec<String>,
+    prev: &[&str],
+    prefix: &str,
+) -> Vec<String> {
+    match prev.len() {
+        0 => filter_prefix(group_names(), prefix),
+        1 => filter_prefix(["create", "delete", "info", "permission", "parent"], prefix),
+        _ => match prev[1].to_ascii_lowercase().as_str() {
+            "permission" => suggest_permission(&prev[2..], prefix),
+            "parent" if prev.len() == 2 => filter_prefix(["add", "remove"], prefix),
+            "parent"
+                if prev.len() == 3
+                    && matches!(prev[2].to_ascii_lowercase().as_str(), "add" | "remove") =>
+            {
+                filter_prefix(group_names(), prefix)
+            }
+            _ => Vec::new(),
+        },
+    }
+}
+
+fn suggest_permission(prev: &[&str], prefix: &str) -> Vec<String> {
+    match prev.len() {
+        0 => filter_prefix(["set", "unset"], prefix),
+        1 => Vec::new(), // typing <node>
+        _ => match prev[0].to_ascii_lowercase().as_str() {
+            "set" => {
+                let rest = &prev[2..];
+                let has_bool = rest
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("true") || a.eq_ignore_ascii_case("false"));
+                let has_server = rest
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().starts_with("server="));
+                let has_expiry = rest
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().starts_with("expiry="));
+
+                let mut candidates = Vec::new();
+                if !has_bool {
+                    candidates.push("true");
+                    candidates.push("false");
+                }
+                if !has_server {
+                    candidates.push("server=");
+                }
+                if !has_expiry {
+                    candidates.push("expiry=");
+                }
+                filter_prefix(candidates, prefix)
+            }
+            "unset" => {
+                let rest = &prev[2..];
+                let has_server = rest
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().starts_with("server="));
+                if has_server {
+                    Vec::new()
+                } else {
+                    filter_prefix(["server="], prefix)
+                }
+            }
+            _ => Vec::new(),
+        },
+    }
+}
+
+fn filter_prefix<I>(candidates: I, prefix: &str) -> Vec<String>
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    let lower = prefix.to_ascii_lowercase();
+    candidates
+        .into_iter()
+        .map(Into::into)
+        .filter(|c| c.to_ascii_lowercase().starts_with(&lower))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::perms::PermissionsConfig;
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    #[test]
+    fn parse_duration_cases() {
+        assert_eq!(parse_duration("30s"), Some(30));
+        assert_eq!(parse_duration("10m"), Some(600));
+        assert_eq!(parse_duration("2h"), Some(7200));
+        assert_eq!(parse_duration("7d"), Some(604_800));
+        assert_eq!(parse_duration("1d12h"), Some(129_600));
+        assert_eq!(parse_duration("1h30m15s"), Some(5415));
+        assert_eq!(parse_duration("2D3H"), Some(2 * 86_400 + 3 * 3600));
+
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("0s"), None);
+        assert_eq!(parse_duration("0d0h"), None);
+        assert_eq!(parse_duration("10"), None);
+        assert_eq!(parse_duration("s"), None);
+        assert_eq!(parse_duration("1d12"), None);
+        assert_eq!(parse_duration("10w"), None);
+        assert_eq!(parse_duration("-5m"), None);
+        assert_eq!(parse_duration("1d 2h"), None);
+        assert_eq!(parse_duration("999999999999999999d"), None);
+    }
+
+    #[test]
+    fn format_duration_cases() {
+        assert_eq!(format_duration(30), "30s");
+        assert_eq!(format_duration(7200), "2h");
+        assert_eq!(format_duration(86_400 + 7200), "1d 2h");
+        assert_eq!(format_duration(86_400 + 3600 + 120 + 5), "1d 1h 2m 5s");
+        assert_eq!(format_duration(0), "0s");
+    }
+
+    #[test]
+    fn parse_set_and_unset_options_cases() {
+        assert_eq!(
+            parse_set_options(&[]),
+            Ok(SetOptions {
+                value: true,
+                server: None,
+                expiry_secs: None,
+            })
+        );
+        assert_eq!(
+            parse_set_options(&["false", "server=lobby", "expiry=2h"]),
+            Ok(SetOptions {
+                value: false,
+                server: Some("lobby".into()),
+                expiry_secs: Some(7200),
+            })
+        );
+        assert_eq!(
+            parse_set_options(&["EXPIRY=1d12h", "Server=Survival", "TRUE"]),
+            Ok(SetOptions {
+                value: true,
+                server: Some("Survival".into()),
+                expiry_secs: Some(129_600),
+            })
+        );
+
+        assert!(parse_set_options(&["true", "false"]).is_err());
+        assert!(parse_set_options(&["server=a", "server=b"]).is_err());
+        assert!(parse_set_options(&["expiry=1m", "expiry=2m"]).is_err());
+        assert!(parse_set_options(&["server="]).is_err());
+        assert!(parse_set_options(&["expiry=0s"]).is_err());
+        assert!(parse_set_options(&["expiry=bad"]).is_err());
+        assert!(parse_set_options(&["bogus"]).is_err());
+
+        assert_eq!(parse_unset_options(&[]), Ok(None));
+        assert_eq!(
+            parse_unset_options(&["server=lobby"]),
+            Ok(Some("lobby".into()))
+        );
+        assert!(parse_unset_options(&["server="]).is_err());
+        assert!(parse_unset_options(&["true"]).is_err());
+        assert!(parse_unset_options(&["server=a", "server=b"]).is_err());
+    }
+
+    #[test]
+    fn formatting_user_and_group_info() {
+        let now = 1_000_000;
+        let user = User {
+            uuid: Uuid::nil(),
+            username: "notch".into(),
+            primary_group: "default".into(),
+            nodes: vec![
+                Node {
+                    key: "group.default".into(),
+                    value: true,
+                    server: None,
+                    world: None,
+                    expiry: None,
+                },
+                Node {
+                    key: "group.staff".into(),
+                    value: true,
+                    server: None,
+                    world: None,
+                    expiry: None,
+                },
+                Node {
+                    key: "sweep.command.send".into(),
+                    value: true,
+                    server: Some("lobby".into()),
+                    world: None,
+                    expiry: Some(now + 7200),
+                },
+                Node {
+                    key: "sweep.command.alert".into(),
+                    value: false,
+                    server: None,
+                    world: None,
+                    expiry: None,
+                },
+            ],
+        };
+        let lines = format_user_info(&user, now);
+        assert_eq!(lines[0], format!("User: notch ({})", Uuid::nil()));
+        assert_eq!(lines[1], "Primary group: default");
+        assert_eq!(lines[2], "Parents: default, staff");
+        assert_eq!(lines[3], "Permissions:");
+        assert_eq!(lines[4], "  sweep.command.alert = false");
+        assert_eq!(
+            lines[5],
+            "  sweep.command.send = true (server=lobby, expires in 2h)"
+        );
+
+        let group = Group {
+            name: "staff".into(),
+            nodes: vec![
+                Node {
+                    key: "group.default".into(),
+                    value: true,
+                    server: None,
+                    world: None,
+                    expiry: None,
+                },
+                Node {
+                    key: "sweep.command.glist".into(),
+                    value: true,
+                    server: None,
+                    world: None,
+                    expiry: Some(now - 5),
+                },
+            ],
+        };
+        let glines = format_group_info(&group, now);
+        assert_eq!(glines[0], "Group: staff");
+        assert_eq!(glines[1], "Parents: default");
+        assert_eq!(glines[2], "Permissions:");
+        assert_eq!(glines[3], "  sweep.command.glist = true (expired)");
+    }
+
+    #[test]
+    fn suggestions_cases() {
+        let groups = || {
+            vec![
+                "default".to_string(),
+                "staff".to_string(),
+                "vip".to_string(),
+            ]
+        };
+        let online = vec!["Notch".to_string(), "Alex".to_string(), "Steve".to_string()];
+
+        assert_eq!(
+            suggest_with(groups, &online, &[""]),
+            vec!["user", "group", "groups", "help"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["GR"]),
+            vec!["group", "groups"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["user", ""]),
+            vec!["Notch", "Alex", "Steve"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["USER", "no"]),
+            vec!["Notch"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["user", "Notch", "p"]),
+            vec!["permission", "parent"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["user", "Notch", "parent", ""]),
+            vec!["add", "remove", "set"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["user", "Notch", "parent", "add", "S"]),
+            vec!["staff"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["user", "Notch", "parent", "set", ""]),
+            vec!["default", "staff", "vip"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["group", ""]),
+            vec!["default", "staff", "vip"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["group", "staff", ""]),
+            vec!["create", "delete", "info", "permission", "parent"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["group", "staff", "parent", ""]),
+            vec!["add", "remove"]
+        );
+        assert_eq!(
+            suggest_with(
+                groups,
+                &online,
+                &["group", "staff", "parent", "remove", "v"]
+            ),
+            vec!["vip"]
+        );
+        assert_eq!(
+            suggest_with(
+                groups,
+                &online,
+                &["user", "Notch", "permission", "set", "sweep.test", ""]
+            ),
+            vec!["true", "false", "server=", "expiry="]
+        );
+        assert_eq!(
+            suggest_with(
+                groups,
+                &online,
+                &["group", "staff", "permission", "set", "sweep.test", "S"]
+            ),
+            vec!["server="]
+        );
+        assert_eq!(
+            suggest_with(
+                groups,
+                &online,
+                &[
+                    "user",
+                    "Notch",
+                    "permission",
+                    "set",
+                    "sweep.test",
+                    "true",
+                    "server=lobby",
+                    ""
+                ]
+            ),
+            vec!["expiry="]
+        );
+        assert_eq!(
+            suggest_with(
+                groups,
+                &online,
+                &["user", "Notch", "permission", "unset", "sweep.test", ""]
+            ),
+            vec!["server="]
+        );
+        assert!(
+            suggest_with(groups, &online, &["user", "Notch", "permission", "set", ""]).is_empty()
+        );
+        assert!(suggest_with(groups, &online, &["groups", ""]).is_empty());
+    }
+
+    async fn open_temp_perms() -> (TempDir, Permissions) {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("perms.db");
+        let cfg = PermissionsConfig {
+            storage: format!("sqlite:{}", db_path.display()),
+            ..Default::default()
+        };
+        let perms = Permissions::open(&cfg, dir.path()).await.unwrap();
+        (dir, perms)
+    }
+
+    #[tokio::test]
+    async fn e2e_user_permission_set_info_unset() {
+        let (_dir, perms) = open_temp_perms().await;
+        let uuid = Uuid::new_v4();
+        perms.load_user(uuid, "Notch").await.unwrap();
+
+        let out = perm_command(
+            &perms,
+            &[
+                "user",
+                "Notch",
+                "permission",
+                "set",
+                "Sweep.Command.Send",
+                "true",
+                "server=lobby",
+                "expiry=2h",
+            ],
+        )
+        .await;
+        assert_eq!(out, vec!["Set sweep.command.send = true for notch."]);
+
+        let info = perm_command(&perms, &["user", "Notch", "info"]).await;
+        assert!(info.iter().any(|l| l.contains("notch")));
+        assert!(
+            info.iter()
+                .any(|l| l.contains("sweep.command.send = true (server=lobby, expires in "))
+        );
+
+        let unset = perm_command(
+            &perms,
+            &[
+                "user",
+                "Notch",
+                "permission",
+                "unset",
+                "sweep.command.send",
+                "server=lobby",
+            ],
+        )
+        .await;
+        assert_eq!(unset, vec!["Unset sweep.command.send for notch."]);
+
+        let unset_again = perm_command(
+            &perms,
+            &[
+                "user",
+                "Notch",
+                "permission",
+                "unset",
+                "sweep.command.send",
+                "server=lobby",
+            ],
+        )
+        .await;
+        assert!(unset_again[0].starts_with("Error: "));
+    }
+
+    #[tokio::test]
+    async fn e2e_group_lifecycle_and_parents() {
+        let (_dir, perms) = open_temp_perms().await;
+        let uuid = Uuid::new_v4();
+        perms.load_user(uuid, "Alex").await.unwrap();
+
+        assert_eq!(
+            perm_command(&perms, &["group", "staff", "create"]).await,
+            vec!["Created group staff."]
+        );
+        assert_eq!(
+            perm_command(&perms, &["group", "vip", "create"]).await,
+            vec!["Created group vip."]
+        );
+        assert_eq!(
+            perm_command(&perms, &["user", "Alex", "parent", "add", "staff"]).await,
+            vec!["Added alex to group staff."]
+        );
+
+        let remove_primary =
+            perm_command(&perms, &["user", "Alex", "parent", "remove", "default"]).await;
+        assert!(remove_primary[0].starts_with("Error: "));
+        assert!(remove_primary[0].contains("parent set"));
+
+        let set_primary = perm_command(&perms, &["user", "Alex", "parent", "set", "vip"]).await;
+        assert_eq!(set_primary, vec!["Set primary group of alex to vip."]);
+
+        let info = perm_command(&perms, &["user", "Alex", "info"]).await;
+        assert!(info.iter().any(|l| l == "Primary group: vip"));
+        assert!(info.iter().any(|l| l == "Parents: vip"));
+
+        let groups = perm_command(&perms, &["groups"]).await;
+        assert!(groups.iter().any(|l| l.starts_with("staff ")));
+
+        assert_eq!(
+            perm_command(&perms, &["group", "staff", "delete"]).await,
+            vec!["Deleted group staff."]
+        );
+    }
+}

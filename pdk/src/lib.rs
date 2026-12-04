@@ -1,0 +1,268 @@
+//! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
+//!
+//! Implements the Sweep plugin ABI (version 1) documented in `docs/plugins.md`.
+//!
+//! # Quick start
+//!
+//! ```ignore
+//! use sweep_pdk::{Command, Event, EventKind, Manifest, Plugin, Response};
+//!
+//! struct MyPlugin;
+//!
+//! impl Plugin for MyPlugin {
+//!     fn manifest() -> Manifest {
+//!         Manifest::new("my-plugin", "0.1.0")
+//!             .event(EventKind::Connected)
+//!             .command(Command::new("hi").description("Say hi"))
+//!     }
+//!
+//!     fn on_event(event: Event) -> Option<Response> {
+//!         match event {
+//!             Event::Connected { player, .. } => {
+//!                 let _ = sweep_pdk::message(&player.name, "&aHi!");
+//!                 None
+//!             }
+//!             _ => None,
+//!         }
+//!     }
+//! }
+//!
+//! sweep_pdk::plugin!(MyPlugin);
+//! ```
+
+pub mod abi;
+pub mod host;
+pub mod types;
+
+pub use abi::{
+    ABI_VERSION, Error, LogLevel, host_call, log, pack_ptr, sweep_alloc, sweep_free, unpack_ptr,
+};
+pub use host::{
+    broadcast, data_delete, data_get, data_set, has_permission, kick, log_debug, log_error,
+    log_info, log_warn, message, player, players, send, servers,
+};
+pub use types::{Command, Event, EventKind, Manifest, Player, Response, ServerInfo};
+
+/// Trait implemented by Sweep plugins using [`plugin!`].
+pub trait Plugin {
+    /// Returns the plugin's manifest (called once during `sweep_init`).
+    fn manifest() -> Manifest;
+
+    /// Handles a subscribed event or registered command (called during `sweep_event`).
+    fn on_event(event: Event) -> Option<Response>;
+}
+
+#[doc(hidden)]
+pub mod __internal {
+    use crate::abi::{into_packed_bytes, sweep_alloc, sweep_free};
+    use crate::host::log_error;
+    use crate::types::{Event, Manifest, Response};
+
+    pub fn alloc(len: i32) -> i32 {
+        sweep_alloc(len)
+    }
+
+    pub fn free(ptr: i32, len: i32) {
+        sweep_free(ptr, len)
+    }
+
+    pub fn init(manifest: Manifest) -> i64 {
+        match serde_json::to_vec(&manifest) {
+            Ok(bytes) => into_packed_bytes(bytes),
+            Err(err) => {
+                log_error(&format!("failed to serialize plugin manifest: {err}"));
+                0
+            }
+        }
+    }
+
+    pub fn event<F>(ptr: i32, len: i32, handler: F) -> i64
+    where
+        F: FnOnce(Event) -> Option<Response>,
+    {
+        if ptr == 0 || len <= 0 {
+            return 0;
+        }
+        // SAFETY: Sweep allocated `(ptr, len)` via `sweep_alloc` and keeps it valid
+        // until after `sweep_event` returns (Sweep calls `sweep_free` afterwards).
+        let input =
+            unsafe { core::slice::from_raw_parts(ptr as u32 as usize as *const u8, len as usize) };
+        let event: Event = match serde_json::from_slice(input) {
+            Ok(ev) => ev,
+            Err(err) => {
+                log_error(&format!("failed to deserialize event payload: {err}"));
+                return 0;
+            }
+        };
+
+        let Some(response) = handler(event) else {
+            return 0;
+        };
+
+        match serde_json::to_vec(&response) {
+            Ok(bytes) => into_packed_bytes(bytes),
+            Err(err) => {
+                log_error(&format!("failed to serialize event response: {err}"));
+                0
+            }
+        }
+    }
+}
+
+/// Generates the required WebAssembly exports for a Sweep plugin.
+///
+/// Accepts either a type implementing [`Plugin`] (`sweep_pdk::plugin!(MyPlugin);`)
+/// or a `(manifest_fn, on_event_fn)` pair (`sweep_pdk::plugin!(manifest, on_event);`).
+#[macro_export]
+macro_rules! plugin {
+    ($plugin_ty:ty) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn sweep_init() -> i64 {
+            $crate::__internal::init(<$plugin_ty as $crate::Plugin>::manifest())
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn sweep_event(ptr: i32, len: i32) -> i64 {
+            $crate::__internal::event(ptr, len, <$plugin_ty as $crate::Plugin>::on_event)
+        }
+    };
+    ($manifest_fn:path, $event_fn:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn sweep_init() -> i64 {
+            $crate::__internal::init($manifest_fn())
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn sweep_event(ptr: i32, len: i32) -> i64 {
+            $crate::__internal::event(ptr, len, $event_fn)
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[test]
+    fn pack_and_unpack_ptr_roundtrip() {
+        assert_eq!(unpack_ptr(0), None);
+        assert_eq!(pack_ptr(core::ptr::null(), 0), 0);
+
+        let raw_ptr = 0x8000_1234usize as *const u8;
+        let packed = pack_ptr(raw_ptr, 256);
+        let (ptr, len) = unpack_ptr(packed).expect("non-zero packed ptr");
+        assert_eq!(ptr as usize, 0x8000_1234);
+        assert_eq!(len, 256);
+    }
+
+    #[test]
+    fn manifest_serializes_to_abi_shape() {
+        let manifest = Manifest::new("welcome", "1.0.0")
+            .events([EventKind::Connected, EventKind::Command])
+            .command(
+                Command::new("hello")
+                    .description("Say hello")
+                    .permission("welcome.hello"),
+            )
+            .command(Command::new("open"));
+
+        let value = serde_json::to_value(&manifest).expect("serialize manifest");
+        assert_eq!(
+            value,
+            json!({
+                "abi": 1,
+                "name": "welcome",
+                "version": "1.0.0",
+                "events": ["connected", "command"],
+                "commands": [
+                    {
+                        "name": "hello",
+                        "description": "Say hello",
+                        "permission": "welcome.hello"
+                    },
+                    {
+                        "name": "open"
+                    }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn events_deserialize_all_documented_variants() {
+        let player_json = json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": "lobby",
+            "protocol": 774
+        });
+        let joining_player_json = json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": null,
+            "protocol": 774
+        });
+
+        let cases = [
+            json!({ "event": "login", "player": joining_player_json }),
+            json!({ "event": "choose_server", "player": joining_player_json, "server": "lobby" }),
+            json!({ "event": "switch", "player": player_json, "from": "lobby", "to": "survival" }),
+            json!({
+                "event": "kicked",
+                "player": player_json,
+                "server": "survival",
+                "reason": "Restarting",
+                "fallback": "lobby"
+            }),
+            json!({
+                "event": "connected",
+                "player": player_json,
+                "server": "lobby",
+                "previous": null
+            }),
+            json!({ "event": "disconnect", "player": player_json }),
+            json!({ "event": "command", "player": null, "command": "maintenance", "args": ["on"] }),
+            json!({ "event": "tab_complete", "player": player_json, "command": "maintenance", "args": [""] }),
+        ];
+
+        for case in cases {
+            let parsed: Event = serde_json::from_value(case).expect("deserialize event");
+            let reserialized: Value = serde_json::to_value(&parsed).expect("reserialize event");
+            assert!(reserialized.get("event").is_some());
+        }
+    }
+
+    #[test]
+    fn response_builders_omit_unset_fields() {
+        assert_eq!(serde_json::to_value(Response::new()).unwrap(), json!({}));
+        assert_eq!(
+            serde_json::to_value(Response::deny("&cClosed")).unwrap(),
+            json!({ "deny": "&cClosed" })
+        );
+        assert_eq!(
+            serde_json::to_value(Response::reply("ok")).unwrap(),
+            json!({ "reply": "ok" })
+        );
+        assert_eq!(
+            serde_json::to_value(Response::suggestions(["on", "off"])).unwrap(),
+            json!({ "suggestions": ["on", "off"] })
+        );
+    }
+
+    #[test]
+    fn server_info_deserializes_nullable_online() {
+        let info: ServerInfo = serde_json::from_value(json!({
+            "name": "lobby",
+            "address": "127.0.0.1:30066",
+            "online": null,
+            "players": 3
+        }))
+        .expect("deserialize server info");
+        assert_eq!(info.online, None);
+        assert_eq!(info.players, 3);
+    }
+}

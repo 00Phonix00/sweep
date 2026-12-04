@@ -14,9 +14,19 @@ use tokio::sync::mpsc;
 use crate::codec::Conn;
 use crate::config::{Config, Forwarding};
 use crate::console::{self, Outcome};
+use crate::perms::{Permissions, PermissionsConfig};
 use crate::ping::{self, Status};
+use crate::plugins::Plugins;
 use crate::protocol::{Packet, Writer};
 use crate::session::{self, Proxy};
+
+async fn test_perms(dir: &Path) -> Arc<Permissions> {
+    let cfg = PermissionsConfig {
+        storage: "sqlite:perms.db".into(),
+        ..Default::default()
+    };
+    Arc::new(Permissions::open(&cfg, dir).await.unwrap())
+}
 
 const PROTO: i32 = 767; // 1.21.1
 const SECRET: &str = "test-secret";
@@ -218,8 +228,12 @@ async fn full_session() {
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
         favicon_data: None,
+        permissions: Default::default(),
+        plugins_dir: "plugins".into(),
     };
-    let proxy = Arc::new(Proxy::new(cfg, None).unwrap());
+    let perms_dir = tempfile::tempdir().unwrap();
+    let perms = test_perms(perms_dir.path()).await;
+    let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -349,7 +363,8 @@ struct ProxyOpts {
 async fn start_proxy_with(
     opts: ProxyOpts,
     servers: &[(&str, String)],
-) -> (std::net::SocketAddr, Arc<Proxy>) {
+) -> (std::net::SocketAddr, Arc<Proxy>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
     let mut cfg = Config {
         bind: String::new(),
         motd: "test".into(),
@@ -368,9 +383,12 @@ async fn start_proxy_with(
         forced_hosts: opts.forced_hosts,
         proxy_protocol: opts.proxy_protocol,
         favicon_data: None,
+        permissions: Default::default(),
+        plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
     };
     cfg.prepare(Path::new(".")).unwrap();
-    let proxy = Arc::new(Proxy::new(cfg, None).unwrap());
+    let perms = test_perms(dir.path()).await;
+    let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let p_accept = proxy.clone();
@@ -383,19 +401,22 @@ async fn start_proxy_with(
             });
         }
     });
-    (addr, proxy)
+    (addr, proxy, dir)
 }
 
-async fn start_proxy(seamless: bool, servers: &[(&str, String)]) -> std::net::SocketAddr {
-    start_proxy_with(
+async fn start_proxy(
+    seamless: bool,
+    servers: &[(&str, String)],
+) -> (std::net::SocketAddr, tempfile::TempDir) {
+    let (addr, _, dir) = start_proxy_with(
         ProxyOpts {
             seamless,
             ..Default::default()
         },
         servers,
     )
-    .await
-    .0
+    .await;
+    (addr, dir)
 }
 
 /// Logs in through the proxy with `host` and optional raw prefix bytes, returning
@@ -437,7 +458,7 @@ async fn seamless_switch_skips_reconfiguration() {
     let (tx, mut ev) = mpsc::unbounded_channel();
     let a = fake_backend("a", tx.clone()).await;
     let b = fake_backend("b", tx.clone()).await;
-    let proxy = start_proxy(true, &[("a", a), ("b", b)]).await;
+    let (proxy, _dir) = start_proxy(true, &[("a", a), ("b", b)]).await;
     let mut c = join(proxy).await;
 
     command(&mut c, "server b").await;
@@ -461,7 +482,7 @@ async fn seamless_switch_falls_back_when_registries_differ() {
     let (tx, _ev) = mpsc::unbounded_channel();
     let a = fake_backend("a", tx.clone()).await;
     let m = fake_backend("modded", tx.clone()).await;
-    let proxy = start_proxy(true, &[("a", a), ("modded", m)]).await;
+    let (proxy, _dir) = start_proxy(true, &[("a", a), ("modded", m)]).await;
     let mut c = join(proxy).await;
 
     command(&mut c, "server modded").await;
@@ -478,7 +499,7 @@ async fn forced_host_routes_to_its_server() {
     let (tx, mut ev) = mpsc::unbounded_channel();
     let a = fake_backend("a", tx.clone()).await;
     let b = fake_backend("b", tx.clone()).await;
-    let (addr, proxy) = start_proxy_with(
+    let (addr, proxy, _dir) = start_proxy_with(
         ProxyOpts {
             forced_hosts: BTreeMap::from([("b.example.com".into(), vec!["b".into()])]),
             ..Default::default()
@@ -512,7 +533,7 @@ async fn forced_host_routes_to_its_server() {
 async fn proxy_protocol_sets_player_ip() {
     let (tx, mut ev) = mpsc::unbounded_channel();
     let a = fake_backend("a", tx.clone()).await;
-    let (addr, _proxy) = start_proxy_with(
+    let (addr, _proxy, _dir) = start_proxy_with(
         ProxyOpts {
             proxy_protocol: true,
             ..Default::default()
@@ -550,12 +571,12 @@ async fn console_send_moves_player() {
     let (tx, mut ev) = mpsc::unbounded_channel();
     let a = fake_backend("a", tx.clone()).await;
     let b = fake_backend("b", tx.clone()).await;
-    let (addr, proxy) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
     let mut c = join(addr).await;
     assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
     assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
 
-    let Outcome::Lines(lines) = console::execute(&proxy, "send tester b") else {
+    let Outcome::Lines(lines) = console::execute(&proxy, "send tester b").await else {
         panic!("expected lines");
     };
     assert!(lines.iter().any(|l| l.contains("sent")), "{lines:?}");
@@ -575,12 +596,12 @@ async fn console_send_moves_player() {
     }
     assert!(saw_b_forwarded);
 
-    let Outcome::Lines(lines) = console::execute(&proxy, "send nobody b") else {
+    let Outcome::Lines(lines) = console::execute(&proxy, "send nobody b").await else {
         panic!("expected lines");
     };
     assert_eq!(lines, vec!["nobody is not online"]);
 
-    let Outcome::Lines(lines) = console::execute(&proxy, "send tester nope") else {
+    let Outcome::Lines(lines) = console::execute(&proxy, "send tester nope").await else {
         panic!("expected lines");
     };
     assert_eq!(lines, vec!["unknown server nope"]);
@@ -590,10 +611,10 @@ async fn console_send_moves_player() {
 async fn console_kick_disconnects() {
     let (tx, _ev) = mpsc::unbounded_channel();
     let a = fake_backend("a", tx.clone()).await;
-    let (addr, proxy) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
     let mut c = join(addr).await;
 
-    let Outcome::Lines(lines) = console::execute(&proxy, "kick Tester bye") else {
+    let Outcome::Lines(lines) = console::execute(&proxy, "kick Tester bye").await else {
         panic!("expected lines");
     };
     assert_eq!(lines, vec!["kicked Tester"]);
@@ -603,7 +624,7 @@ async fn console_kick_disconnects() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let Outcome::Lines(lines) = console::execute(&proxy, "list") else {
+        let Outcome::Lines(lines) = console::execute(&proxy, "list").await else {
             panic!("expected lines");
         };
         if lines.first().map(String::as_str) == Some("0 player(s) online") {
@@ -617,8 +638,8 @@ async fn console_kick_disconnects() {
     }
 }
 
-#[test]
-fn console_commands() {
+#[tokio::test]
+async fn console_commands() {
     let cfg = Config {
         bind: String::new(),
         motd: "test".into(),
@@ -634,20 +655,24 @@ fn console_commands() {
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
         favicon_data: None,
+        permissions: Default::default(),
+        plugins_dir: "plugins".into(),
     };
-    let proxy = Proxy::new(cfg, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let perms = test_perms(dir.path()).await;
+    let proxy = Proxy::new(cfg, None, perms).unwrap();
 
-    let Outcome::Lines(lines) = console::execute(&proxy, "help") else {
+    let Outcome::Lines(lines) = console::execute(&proxy, "help").await else {
         panic!("expected lines");
     };
     assert!(lines.iter().any(|l| l.contains("reload")), "{lines:?}");
 
-    let Outcome::Lines(lines) = console::execute(&proxy, "frobnicate") else {
+    let Outcome::Lines(lines) = console::execute(&proxy, "frobnicate").await else {
         panic!("expected lines");
     };
     assert_eq!(lines, vec!["unknown command frobnicate, type help"]);
 
-    let Outcome::Lines(lines) = console::execute(&proxy, "reload") else {
+    let Outcome::Lines(lines) = console::execute(&proxy, "reload").await else {
         panic!("expected lines");
     };
     assert!(
@@ -685,4 +710,395 @@ async fn ping_reports_online_and_offline() {
         "unexpected status: {status:?}"
     );
     assert!(ping::ping("127.0.0.1:1").await.is_err());
+}
+
+fn wat_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[tokio::test]
+async fn permissions_gate() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let b = fake_backend("b", tx.clone()).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+    let mut c = join(addr).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    // Without sweep.command.send, /send is denied and swallowed.
+    command(&mut c, "send Tester b").await;
+    let msg = expect(&mut c, 0x6C).await;
+    assert!(contains(
+        &msg.data,
+        "You don't have permission to use this command."
+    ));
+
+    // Grant sweep.command.send via console.
+    let Outcome::Lines(lines) = console::execute(
+        &proxy,
+        "perm user tester permission set sweep.command.send true",
+    )
+    .await
+    else {
+        panic!("expected lines");
+    };
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Set sweep.command.send = true"))
+    );
+
+    // Now /send works in game.
+    command(&mut c, "send Tester b").await;
+    let reply = expect(&mut c, 0x6C).await;
+    assert!(contains(&reply.data, "sent Tester to b"));
+    let connecting = expect(&mut c, 0x6C).await;
+    assert!(contains(&connecting.data, "Connecting to "));
+    expect(&mut c, 0x0F).await;
+    expect(&mut c, 0x69).await;
+    c.send(&Packet::new(0x0C, vec![])).await.unwrap();
+    assert_eq!(client_configure(&mut c).await, "b");
+}
+
+#[tokio::test]
+async fn server_permission_blocks_switch_and_hides_b() {
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let b = fake_backend("b", tx.clone()).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+
+    let Outcome::Lines(lines) = console::execute(
+        &proxy,
+        "perm group default permission set sweep.server.b false",
+    )
+    .await
+    else {
+        panic!("expected lines");
+    };
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Set sweep.server.b = false"))
+    );
+
+    let mut c = join(addr).await;
+
+    // /server list hides b.
+    command(&mut c, "server").await;
+    let list = expect(&mut c, 0x6C).await;
+    assert!(contains(&list.data, "Servers") && contains(&list.data, "(1)"));
+    assert!(!contains(&list.data, "/server b"));
+
+    // Tab completion hides b.
+    let mut w = Writer::new();
+    w.varint(99).string("/server ");
+    c.send(&w.packet(0x0B)).await.unwrap();
+    let sugg = expect(&mut c, 0x10).await;
+    let mut r = sugg.reader();
+    assert_eq!(r.varint().unwrap(), 99);
+    assert_eq!(r.varint().unwrap(), 8);
+    assert_eq!(r.varint().unwrap(), 0);
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.string(16).unwrap(), "a");
+
+    // /server b is blocked with a message.
+    command(&mut c, "server b").await;
+    let denied = expect(&mut c, 0x6C).await;
+    assert!(contains(&denied.data, "You don't have permission to join "));
+    assert!(contains(&denied.data, "b"));
+}
+
+#[tokio::test]
+async fn plugin_end_to_end_and_login_deny() {
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let manifest = r#"{"abi":1,"name":"testplug","version":"1.0.0","events":["connected","command"],"commands":[{"name":"ping","description":"Ping"}]}"#;
+    let host_msg = r#"{"op":"message","player":"Tester","text":"&aWelcome from plugin"}"#;
+    let reply = r#"{"reply":"pong"}"#;
+    let wat_src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{h_esc}")
+            (data (i32.const 2048) "{r_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                ;; event "connected" has 'n' (110) at offset 12; event "command" has 'm' (109).
+                (if (result i64) (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 12))) (i32.const 110))
+                    (then
+                        (drop (call $host_call (i32.const 1024) (i32.const {h_len})))
+                        (i64.const 0)
+                    )
+                    (else
+                        (call $pack (i32.const 2048) (i32.const {r_len}))
+                    )
+                )
+            )
+        )
+        "#,
+        m_esc = wat_escape(manifest),
+        h_esc = wat_escape(host_msg),
+        r_esc = wat_escape(reply),
+        m_len = manifest.len(),
+        h_len = host_msg.len(),
+        r_len = reply.len(),
+    );
+    let wasm = wat::parse_str(&wat_src).unwrap();
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("testplug.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // Console `plugins` lists it, and console `ping` gets "pong".
+    let Outcome::Lines(lines) = console::execute(&proxy, "plugins").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("testplug") && l.contains("1.0.0")),
+        "{lines:?}"
+    );
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "ping").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(lines, vec!["pong"]);
+
+    // Join: client receives the welcome message sent via host_call on `connected`.
+    let mut c = join(addr).await;
+    let welcome = expect(&mut c, 0x6C).await;
+    assert!(contains(&welcome.data, "Welcome from plugin"));
+
+    // /ping in game gets "pong".
+    command(&mut c, "ping").await;
+    let pong = expect(&mut c, 0x6C).await;
+    assert!(contains(&pong.data, "pong"));
+
+    // Separate proxy with a plugin denying `login`.
+    let a2 = fake_backend("a", tx).await;
+    let (addr2, proxy2, _dir2) = start_proxy_with(ProxyOpts::default(), &[("a", a2)]).await;
+    let deny_manifest = r#"{"abi":1,"name":"gate","version":"1.0.0","events":["login"]}"#;
+    let deny_resp = r#"{"deny":"&cDenied by plugin"}"#;
+    let deny_src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{r_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (call $pack (i32.const 1024) (i32.const {r_len}))
+            )
+        )
+        "#,
+        m_esc = wat_escape(deny_manifest),
+        r_esc = wat_escape(deny_resp),
+        m_len = deny_manifest.len(),
+        r_len = deny_resp.len(),
+    );
+    let mut plugins2 = Plugins::none();
+    plugins2
+        .load_bytes(
+            "gate.wasm",
+            &wat::parse_str(&deny_src).unwrap(),
+            proxy2.as_ref(),
+        )
+        .unwrap();
+    proxy2.set_plugins(plugins2);
+
+    let mut c2 = Conn::new(TcpStream::connect(addr2).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c2.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Tester").uuid(&uuid::Uuid::nil());
+    c2.send(&w.packet(0x00)).await.unwrap();
+    let disc = expect(&mut c2, 0x00).await;
+    assert!(contains(&disc.data, "Denied by plugin"));
+}
+
+#[tokio::test]
+async fn plugin_send_from_command_does_not_deadlock() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let b = fake_backend("b", tx.clone()).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+
+    let manifest = r#"{"abi":1,"name":"mover","version":"1.0.0","events":["command","switch","connected"],"commands":[{"name":"go"}]}"#;
+    let send_req = r#"{"op":"send","player":"Tester","server":"b"}"#;
+    let reply = r#"{"reply":"moving"}"#;
+    let wat_src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{s_esc}")
+            (data (i32.const 2048) "{r_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                ;; event "command" has 'm' (109) at offset 12.
+                (if (result i64) (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 12))) (i32.const 109))
+                    (then
+                        (drop (call $host_call (i32.const 1024) (i32.const {s_len})))
+                        (call $pack (i32.const 2048) (i32.const {r_len}))
+                    )
+                    (else
+                        (i64.const 0)
+                    )
+                )
+            )
+        )
+        "#,
+        m_esc = wat_escape(manifest),
+        s_esc = wat_escape(send_req),
+        r_esc = wat_escape(reply),
+        m_len = manifest.len(),
+        s_len = send_req.len(),
+        r_len = reply.len(),
+    );
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "mover.wasm",
+            &wat::parse_str(&wat_src).unwrap(),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let mut c = join(addr).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    command(&mut c, "go").await;
+    let reply_pkt = expect(&mut c, 0x6C).await;
+    assert!(contains(&reply_pkt.data, "moving"));
+    let conn_pkt = expect(&mut c, 0x6C).await;
+    assert!(contains(&conn_pkt.data, "Connecting to "));
+    expect(&mut c, 0x0F).await;
+    expect(&mut c, 0x69).await;
+    c.send(&Packet::new(0x0C, vec![])).await.unwrap();
+    assert_eq!(client_configure(&mut c).await, "b");
+}
+
+#[tokio::test]
+async fn host_ops_and_data_persistence() {
+    use crate::plugins::Host;
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    // data_set / data_get round-trip and delete on null
+    assert_eq!(
+        proxy.call("myplug", &serde_json::json!({"op": "data_get", "key": "k"})),
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        proxy.call(
+            "myplug",
+            &serde_json::json!({"op": "data_set", "key": "k", "value": {"n": 42}})
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call("myplug", &serde_json::json!({"op": "data_get", "key": "k"})),
+        serde_json::json!({"n": 42})
+    );
+    assert_eq!(
+        proxy.call(
+            "myplug",
+            &serde_json::json!({"op": "data_set", "key": "k", "value": null})
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call("myplug", &serde_json::json!({"op": "data_get", "key": "k"})),
+        serde_json::Value::Null
+    );
+
+    let _c = join(addr).await;
+    let players = proxy.call("myplug", &serde_json::json!({"op": "players"}));
+    assert_eq!(players.as_array().unwrap().len(), 1);
+    assert_eq!(players[0]["name"], "Tester");
+    assert_eq!(players[0]["server"], "a");
+
+    let servers = proxy.call("myplug", &serde_json::json!({"op": "servers"}));
+    assert_eq!(servers[0]["name"], "a");
+    assert_eq!(servers[0]["players"], 1);
+
+    assert_eq!(
+        proxy.call(
+            "myplug",
+            &serde_json::json!({"op": "has_permission", "player": "Tester", "permission": "x.y"})
+        ),
+        serde_json::Value::Bool(false)
+    );
+    console::execute(&proxy, "perm user tester permission set x.y true").await;
+    assert_eq!(
+        proxy.call(
+            "myplug",
+            &serde_json::json!({"op": "has_permission", "player": "Tester", "permission": "x.y"})
+        ),
+        serde_json::Value::Bool(true)
+    );
 }

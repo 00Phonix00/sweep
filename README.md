@@ -11,6 +11,9 @@ A small Minecraft proxy written in Rust, meant to replace Velocity for simple ne
 - **Seamless switching** (`seamless_switch = true`): changes server with no loading screen at all, like a teleport.
 - **Tab completion** for `/server`, and clickable server names in its list.
 - **Operator console** on stdin, with live **`reload`** of `sweep.toml`.
+- **Admin commands:** `/send`, `/glist`, `/alert`, and `/perm` in game and on the console.
+- **Permissions:** LuckPerms-compatible SQL permissions (SQLite or shared MySQL/MariaDB).
+- **WebAssembly plugins:** sandboxed `.wasm` plugins for events, custom commands, and server routing.
 - **PROXY protocol** (v1 and v2) support for running behind TCPShield, HAProxy, nginx, or load balancers.
 
 ## Download
@@ -84,10 +87,21 @@ Sweep reads commands from stdin while running (if stdin hits EOF, Sweep keeps ru
 | `send <player\|all> <server>` | Move a player (or everyone) to a server |
 | `kick <player> [reason]` | Disconnect a player |
 | `alert <message>` | Broadcast a message to all players |
+| `perm ...` | Manage users, groups, and permissions (see [docs/permissions.md](docs/permissions.md)) |
+| `plugins` | List loaded plugins |
+| `<plugin command>` | Run any command registered by a loaded plugin |
 | `reload` | Reload `sweep.toml` |
 | `stop` | Shut down the proxy |
 
 `reload` applies every setting except `bind` (changing `bind` requires a restart). Pressing `Ctrl-C` also shuts Sweep down cleanly, kicking connected players with a shutdown message before exiting.
+
+## Permissions
+
+Sweep reads and writes LuckPerms' SQL format (SQLite by default, or MySQL/MariaDB shared with LuckPerms on backend Paper servers). Use `/perm` in game or `perm` in the console to manage users, groups, inheritance, wildcards, server-scoped permissions, and temporary nodes. See [docs/permissions.md](docs/permissions.md).
+
+## Plugins
+
+Drop compiled WebAssembly plugins into `plugins/*.wasm` next to `sweep.toml`. Plugins run in a [wasmi](https://github.com/wasmi-labs/wasmi) sandbox with memory and fuel limits and communicate through a small JSON ABI. A Rust plugin kit is in `pdk/`, example plugins are in `plugin-examples/`, and the full ABI contract is in [docs/plugins.md](docs/plugins.md).
 
 ## Backend status
 
@@ -112,7 +126,6 @@ All packet ids are in `src/versions.rs`. Supporting a new Minecraft version usua
 ## Limitations
 
 - Clients older than 1.20.2 are refused, because server switching on those versions works in a completely different way.
-- There are no permissions: any player can use `/server`.
 - Screen-free switching was tested on 1.21.11; the other versions use generated packet tables and are untested.
 
 ## License

@@ -38,6 +38,9 @@ jobs:
           git checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Per OS image: a cache from a newer Ubuntu would link against a newer glibc.
+          key: ${{ matrix.os }}
       - name: Build
         run: cargo build --release --locked
       - name: Package binary
@@ -54,9 +57,37 @@ jobs:
           path: ${{ matrix.asset }}
           if-no-files-found: error
 
+  plugins:
+    name: Example plugins
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build
+        run: |
+          mkdir out
+          for dir in plugin-examples/*/; do
+            name=$(basename "$dir")
+            (cd "$dir" && cargo build --release --target wasm32-unknown-unknown)
+            cp "$dir"target/wasm32-unknown-unknown/release/*.wasm "out/plugin-$name.wasm"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugins
+          path: out/*.wasm
+          if-no-files-found: error
+
   release:
     name: Create release
-    needs: build
+    needs: [build, plugins]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

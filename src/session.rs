@@ -3,12 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rand::RngCore;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -16,15 +17,19 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::admin;
 use crate::auth::{self, KeyPair, Profile};
 use crate::backend::{self, Player};
 use crate::codec::{Conn, PacketReader, PacketWriter};
 use crate::commands;
 use crate::component::Text;
 use crate::config::Config;
+use crate::console;
 use crate::messages;
 use crate::packets::{self, PlayPackets};
+use crate::perms::Permissions;
 use crate::ping;
+use crate::plugins::{Event, Host, Plugins};
 use crate::protocol::{Packet, Reader, Writer};
 use crate::proxy_protocol;
 use crate::seamless::{self as swap, EntityMap, LayoutTable, WorldTracker};
@@ -39,15 +44,27 @@ pub struct Proxy {
     pub http: reqwest::Client,
     /// Sent in Login Success since 26.2.
     pub session_id: Uuid,
+    pub perms: Arc<Permissions>,
+    plugins: OnceLock<Plugins>,
     players: Mutex<HashMap<Uuid, PlayerEntry>>,
+    joining: Mutex<HashMap<Uuid, JoiningEntry>>,
     /// Latest ping result per server name (filled by crate::ping).
     pub statuses: Mutex<BTreeMap<String, ping::Status>>,
+    data_lock: Mutex<()>,
 }
 
 struct PlayerEntry {
     name: String,
+    ip: String,
+    protocol: i32,
     server: String,
     control: mpsc::UnboundedSender<Control>,
+}
+
+struct JoiningEntry {
+    name: String,
+    ip: String,
+    protocol: i32,
 }
 
 /// Orders the console gives a player's session.
@@ -58,7 +75,7 @@ pub enum Control {
 }
 
 impl Proxy {
-    pub fn new(cfg: Config, config_path: Option<PathBuf>) -> Result<Self> {
+    pub fn new(cfg: Config, config_path: Option<PathBuf>, perms: Arc<Permissions>) -> Result<Self> {
         Ok(Self {
             cfg: std::sync::RwLock::new(Arc::new(cfg)),
             config_path,
@@ -67,9 +84,34 @@ impl Proxy {
                 .timeout(Duration::from_secs(10))
                 .build()?,
             session_id: Uuid::new_v4(),
+            perms,
+            plugins: OnceLock::new(),
             players: Mutex::new(HashMap::new()),
+            joining: Mutex::new(HashMap::new()),
             statuses: Mutex::new(BTreeMap::new()),
+            data_lock: Mutex::new(()),
         })
+    }
+
+    pub fn set_plugins(&self, plugins: Plugins) {
+        if self.plugins.set(plugins).is_err() {
+            tracing::warn!("plugins already set");
+        }
+    }
+
+    pub fn plugins(&self) -> &Plugins {
+        static EMPTY: OnceLock<Plugins> = OnceLock::new();
+        self.plugins
+            .get()
+            .unwrap_or_else(|| EMPTY.get_or_init(Plugins::none))
+    }
+
+    pub fn plugins_dir(&self) -> PathBuf {
+        let base = match self.config_path.as_deref().and_then(Path::parent) {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        base.join(&self.cfg().plugins_dir)
     }
 
     pub fn cfg(&self) -> Arc<Config> {
@@ -117,12 +159,14 @@ impl Proxy {
     }
 
     pub fn control(&self, name: &str, c: Control) -> bool {
+        let parsed_uuid = Uuid::parse_str(name).ok();
         let players = self.players.lock().unwrap();
-        if let Some(p) = players.values().find(|p| p.name.eq_ignore_ascii_case(name)) {
-            p.control.send(c).is_ok()
+        let found = if let Some(uuid) = parsed_uuid {
+            players.get(&uuid)
         } else {
-            false
-        }
+            players.values().find(|p| p.name.eq_ignore_ascii_case(name))
+        };
+        found.is_some_and(|p| p.control.send(c).is_ok())
     }
 
     pub fn broadcast(&self, make: impl Fn() -> Control) -> usize {
@@ -153,6 +197,292 @@ impl Proxy {
                 })
             })
             .collect()
+    }
+
+    fn lookup_player_perm(&self, target: &str) -> Option<(Uuid, Option<String>)> {
+        let parsed_uuid = Uuid::parse_str(target).ok();
+        {
+            let players = self.players.lock().unwrap();
+            let entry = if let Some(uuid) = parsed_uuid {
+                players.get(&uuid).map(|p| (uuid, p))
+            } else {
+                players
+                    .iter()
+                    .find(|(_, p)| p.name.eq_ignore_ascii_case(target))
+                    .map(|(u, p)| (*u, p))
+            };
+            if let Some((uuid, p)) = entry {
+                let server = (!p.server.is_empty()).then(|| p.server.clone());
+                return Some((uuid, server));
+            }
+        }
+        let joining = self.joining.lock().unwrap();
+        if let Some(uuid) = parsed_uuid {
+            joining.contains_key(&uuid).then_some((uuid, None))
+        } else {
+            joining
+                .iter()
+                .find(|(_, j)| j.name.eq_ignore_ascii_case(target))
+                .map(|(uuid, _)| (*uuid, None))
+        }
+    }
+
+    fn plugin_data_path(&self, plugin: &str) -> PathBuf {
+        self.plugins_dir().join(format!("{plugin}.data.json"))
+    }
+
+    fn plugin_data_get(&self, plugin: &str, key: &str) -> Value {
+        let _guard = self.data_lock.lock().unwrap();
+        let path = self.plugin_data_path(plugin);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Value::Null;
+        };
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+            return Value::Null;
+        };
+        map.get(key).cloned().unwrap_or(Value::Null)
+    }
+
+    fn plugin_data_set(&self, plugin: &str, key: &str, value: &Value) -> Value {
+        let _guard = self.data_lock.lock().unwrap();
+        let path = self.plugin_data_path(plugin);
+        if value.is_null() && !path.exists() {
+            return serde_json::json!({"ok": true});
+        }
+        let mut map = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(m)) => m,
+                _ => serde_json::Map::new(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+            Err(e) => return serde_json::json!({"error": format!("read data failed: {e}")}),
+        };
+        if value.is_null() {
+            map.remove(key);
+        } else {
+            map.insert(key.to_string(), value.clone());
+        }
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return serde_json::json!({"error": format!("create data dir failed: {e}")});
+        }
+        let out = match serde_json::to_vec_pretty(&Value::Object(map)) {
+            Ok(b) => b,
+            Err(e) => return serde_json::json!({"error": format!("serialize data failed: {e}")}),
+        };
+        match std::fs::write(&path, out) {
+            Ok(()) => serde_json::json!({"ok": true}),
+            Err(e) => serde_json::json!({"error": format!("write data failed: {e}")}),
+        }
+    }
+}
+
+fn make_player_json(
+    uuid: Uuid,
+    name: &str,
+    ip: &str,
+    server: Option<&str>,
+    protocol: i32,
+) -> Value {
+    serde_json::json!({
+        "uuid": uuid.to_string(),
+        "name": name,
+        "ip": ip,
+        "server": server.filter(|s| !s.is_empty()),
+        "protocol": protocol,
+    })
+}
+
+fn err_json(msg: &str) -> Value {
+    serde_json::json!({"error": msg})
+}
+
+impl Host for Proxy {
+    fn call(&self, plugin: &str, request: &Value) -> Value {
+        let Some(op) = request.get("op").and_then(Value::as_str) else {
+            return err_json("missing 'op'");
+        };
+        match op {
+            "players" => {
+                let list: Vec<Value> = self
+                    .players
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(uuid, p)| {
+                        make_player_json(*uuid, &p.name, &p.ip, Some(&p.server), p.protocol)
+                    })
+                    .collect();
+                Value::Array(list)
+            }
+            "player" => {
+                let Some(target) = request.get("name").and_then(Value::as_str) else {
+                    return err_json("missing 'name'");
+                };
+                let parsed_uuid = Uuid::parse_str(target).ok();
+                {
+                    let players = self.players.lock().unwrap();
+                    let found = if let Some(uuid) = parsed_uuid {
+                        players.get(&uuid).map(|p| (uuid, p))
+                    } else {
+                        players
+                            .iter()
+                            .find(|(_, p)| p.name.eq_ignore_ascii_case(target))
+                            .map(|(u, p)| (*u, p))
+                    };
+                    if let Some((uuid, p)) = found {
+                        return make_player_json(uuid, &p.name, &p.ip, Some(&p.server), p.protocol);
+                    }
+                }
+                let joining = self.joining.lock().unwrap();
+                let found = if let Some(uuid) = parsed_uuid {
+                    joining.get(&uuid).map(|j| (uuid, j))
+                } else {
+                    joining
+                        .iter()
+                        .find(|(_, j)| j.name.eq_ignore_ascii_case(target))
+                        .map(|(u, j)| (*u, j))
+                };
+                match found {
+                    Some((uuid, j)) => make_player_json(uuid, &j.name, &j.ip, None, j.protocol),
+                    None => Value::Null,
+                }
+            }
+            "servers" => {
+                let cfg = self.cfg();
+                let counts: HashMap<String, usize> = {
+                    let players = self.players.lock().unwrap();
+                    let mut map = HashMap::new();
+                    for p in players.values() {
+                        if !p.server.is_empty() {
+                            *map.entry(p.server.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    map
+                };
+                let statuses: BTreeMap<String, ping::Status> =
+                    self.statuses.lock().unwrap().clone();
+                let list: Vec<Value> = cfg
+                    .servers
+                    .iter()
+                    .map(|(name, addr)| {
+                        let online = match statuses.get(name) {
+                            Some(s) => Value::Bool(!s.is_offline()),
+                            None => Value::Null,
+                        };
+                        let players = counts.get(name).copied().unwrap_or(0);
+                        serde_json::json!({
+                            "name": name,
+                            "address": addr,
+                            "online": online,
+                            "players": players,
+                        })
+                    })
+                    .collect();
+                Value::Array(list)
+            }
+            "message" => {
+                let Some(player) = request.get("player").and_then(Value::as_str) else {
+                    return err_json("missing 'player'");
+                };
+                let Some(text) = request.get("text").and_then(Value::as_str) else {
+                    return err_json("missing 'text'");
+                };
+                let msg = messages::legacy(text);
+                if player == "*" {
+                    self.broadcast(|| Control::Message(msg.clone()));
+                    return serde_json::json!({"ok": true});
+                }
+                let ok = self.control(player, Control::Message(msg));
+                serde_json::json!({"ok": ok})
+            }
+            "send" => {
+                let Some(player) = request.get("player").and_then(Value::as_str) else {
+                    return err_json("missing 'player'");
+                };
+                let Some(server) = request.get("server").and_then(Value::as_str) else {
+                    return err_json("missing 'server'");
+                };
+                if !self.cfg().servers.contains_key(server) {
+                    return serde_json::json!({"ok": false});
+                }
+                let ok = self.control(player, Control::Send(server.to_string()));
+                serde_json::json!({"ok": ok})
+            }
+            "kick" => {
+                let Some(player) = request.get("player").and_then(Value::as_str) else {
+                    return err_json("missing 'player'");
+                };
+                let reason = match request.get("reason") {
+                    None | Some(Value::Null) => messages::kicked_by_operator(None),
+                    Some(Value::String(s)) => messages::legacy(s),
+                    Some(_) => return err_json("invalid 'reason'"),
+                };
+                let ok = self.control(player, Control::Kick(reason));
+                serde_json::json!({"ok": ok})
+            }
+            "has_permission" => {
+                let Some(player) = request.get("player").and_then(Value::as_str) else {
+                    return err_json("missing 'player'");
+                };
+                let Some(perm) = request.get("permission").and_then(Value::as_str) else {
+                    return err_json("missing 'permission'");
+                };
+                let allowed = match self.lookup_player_perm(player) {
+                    Some((uuid, server)) => {
+                        self.perms.check(uuid, perm, server.as_deref()).or(false)
+                    }
+                    None => false,
+                };
+                Value::Bool(allowed)
+            }
+            "data_get" => {
+                let Some(key) = request.get("key").and_then(Value::as_str) else {
+                    return err_json("missing 'key'");
+                };
+                self.plugin_data_get(plugin, key)
+            }
+            "data_set" => {
+                let Some(key) = request.get("key").and_then(Value::as_str) else {
+                    return err_json("missing 'key'");
+                };
+                let Some(value) = request.get("value") else {
+                    return err_json("missing 'value'");
+                };
+                self.plugin_data_set(plugin, key, value)
+            }
+            other => err_json(&format!("unknown op '{other}'")),
+        }
+    }
+}
+
+/// Removes the player from the joining map when login finishes or aborts.
+struct JoiningGuard<'a>(&'a Proxy, Uuid, bool);
+
+impl JoiningGuard<'_> {
+    fn disarm(&mut self) {
+        if self.2 {
+            self.2 = false;
+            self.0.joining.lock().unwrap().remove(&self.1);
+        }
+    }
+}
+
+impl Drop for JoiningGuard<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            self.0.joining.lock().unwrap().remove(&self.1);
+        }
+    }
+}
+
+/// Unloads the user's cached permissions when the session ends.
+struct PermsGuard<'a>(&'a Proxy, Uuid);
+
+impl Drop for PermsGuard<'_> {
+    fn drop(&mut self) {
+        self.0.perms.unload_user(self.1);
     }
 }
 
@@ -279,8 +609,50 @@ async fn login(
         }
     };
 
-    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let ip = addr.ip().to_string();
     let already_online = {
+        if proxy.players.lock().unwrap().contains_key(&profile.uuid) {
+            true
+        } else {
+            use std::collections::hash_map::Entry;
+            let mut joining = proxy.joining.lock().unwrap();
+            match joining.entry(profile.uuid) {
+                Entry::Occupied(_) => true,
+                Entry::Vacant(v) => {
+                    v.insert(JoiningEntry {
+                        name: profile.name.clone(),
+                        ip: ip.clone(),
+                        protocol,
+                    });
+                    false
+                }
+            }
+        }
+    };
+    if already_online {
+        return login_disconnect(&mut conn, &messages::already_connected(), protocol).await;
+    }
+    let mut joining_guard = JoiningGuard(proxy, profile.uuid, true);
+
+    if let Err(e) = proxy.perms.load_user(profile.uuid, &profile.name).await {
+        tracing::error!("failed to load permissions for {}: {e:#}", profile.name);
+        return login_disconnect(&mut conn, &messages::permissions_load_failed(), protocol).await;
+    }
+    let _perms_guard = PermsGuard(proxy, profile.uuid);
+
+    let login_player = make_player_json(profile.uuid, &profile.name, &ip, None, protocol);
+    let login_resp = proxy.plugins().dispatch(
+        &Event::Login {
+            player: login_player,
+        },
+        proxy,
+    );
+    if let Some(reason) = login_resp.deny {
+        return login_disconnect(&mut conn, &messages::legacy(&reason), protocol).await;
+    }
+
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let conflict = {
         use std::collections::hash_map::Entry;
         let mut players = proxy.players.lock().unwrap();
         match players.entry(profile.uuid) {
@@ -288,6 +660,8 @@ async fn login(
             Entry::Vacant(v) => {
                 v.insert(PlayerEntry {
                     name: profile.name.clone(),
+                    ip,
+                    protocol,
                     server: String::new(),
                     control: control_tx,
                 });
@@ -295,10 +669,11 @@ async fn login(
             }
         }
     };
-    if already_online {
+    if conflict {
         return login_disconnect(&mut conn, &messages::already_connected(), protocol).await;
     }
-    let _guard = OnlineGuard(proxy, profile.uuid);
+    let _online_guard = OnlineGuard(proxy, profile.uuid);
+    joining_guard.disarm();
 
     let threshold = cfg.compression_threshold;
     if threshold >= 0 {
@@ -377,9 +752,20 @@ async fn login(
         entity_map: EntityMap::default(),
         world: WorldTracker::default(),
         swap_pending: false,
+        can_receive_chat: false,
+        pending_messages: Vec::new(),
     };
     let result = session.run().await;
-    tracing::info!("{} disconnected", session.player.profile.name);
+    let name = session.player.profile.name.clone();
+    let disconnect_player = session.player_json();
+    drop(session);
+    tracing::info!("{name} disconnected");
+    proxy.plugins().dispatch(
+        &Event::Disconnect {
+            player: disconnect_player,
+        },
+        proxy,
+    );
     result
 }
 
@@ -513,6 +899,10 @@ struct Session<'a> {
     world: WorldTracker,
     /// The new backend's Login packet should be turned into a world swap.
     swap_pending: bool,
+    /// True once the current backend's command tree has reached the client in Play.
+    can_receive_chat: bool,
+    /// Proxy messages queued while the client is not yet in Play on the current backend.
+    pending_messages: Vec<Text>,
 }
 
 struct PlayTables {
@@ -607,12 +997,35 @@ impl Session<'_> {
     async fn run(&mut self) -> Result<()> {
         let cfg = self.proxy.cfg();
         let tries = cfg.servers_for(&self.host);
-        if !self.connect_first(&tries, None).await? {
+        let preferred = if let Some(first_try) = self.first_candidate(&tries, None) {
+            let resp = self.proxy.plugins().dispatch(
+                &Event::ChooseServer {
+                    player: self.player_json(),
+                    server: first_try,
+                },
+                self.proxy,
+            );
+            resp.server.filter(|s| cfg.servers.contains_key(s))
+        } else {
+            None
+        };
+        if !self
+            .connect_first(&tries, None, preferred.as_deref())
+            .await?
+        {
             let msg = messages::no_server(&self.errors);
             self.disconnect(&msg).await?;
             return Ok(());
         }
         let first = self.current();
+        self.proxy.plugins().dispatch(
+            &Event::Connected {
+                player: self.player_json(),
+                server: first.clone(),
+                previous: None,
+            },
+            self.proxy,
+        );
         if cfg
             .forced_hosts
             .get(&self.host)
@@ -788,10 +1201,44 @@ impl Session<'_> {
                 .unwrap_or_default();
             let tries = self.proxy.cfg().try_servers.clone();
             tracing::info!("{} was kicked from {from}", self.player.profile.name);
-            if self.connect_first(&tries, Some(&from)).await? {
+
+            let default_fallback = self.first_candidate(&tries, Some(&from));
+            let reason_plain = messages::component_to_plain(&reason, self.player.protocol);
+            let kicked_resp = self.proxy.plugins().dispatch(
+                &Event::Kicked {
+                    player: self.player_json(),
+                    server: from.clone(),
+                    reason: reason_plain,
+                    fallback: default_fallback,
+                },
+                self.proxy,
+            );
+            if let Some(msg) = kicked_resp.disconnect {
+                if let Some(b) = &mut self.backend {
+                    b.kicked = true;
+                }
+                self.disconnect(&messages::legacy(&msg)).await?;
+                return Ok(Flow::Stop);
+            }
+            let preferred = kicked_resp
+                .fallback
+                .filter(|s| s != &from && self.proxy.cfg().servers.contains_key(s));
+
+            if self
+                .connect_first(&tries, Some(&from), preferred.as_deref())
+                .await?
+            {
                 let to = self.current();
                 self.message(&messages::kicked(&from, &reason, self.player.protocol, &to))
                     .await?;
+                self.proxy.plugins().dispatch(
+                    &Event::Connected {
+                        player: self.player_json(),
+                        server: to,
+                        previous: Some(from),
+                    },
+                    self.proxy,
+                );
                 self.switch_client().await?;
                 return Ok(Flow::Continue);
             }
@@ -799,11 +1246,24 @@ impl Session<'_> {
                 b.kicked = true;
             }
         } else if self.state == State::Play && p.id == self.ids.play_cb_commands {
-            if let Some(data) = commands::inject_server_command(&p.data) {
-                self.client.write(&Packet::new(p.id, data)).await?;
-                return Ok(Flow::Continue);
+            let cmds = self.proxy_commands();
+            let out = match commands::inject_commands(&p.data, &cmds) {
+                Some(data) => Packet::new(p.id, data),
+                None => {
+                    if !cmds.is_empty() {
+                        tracing::debug!(
+                            "unexpected command tree shape; proxy commands will not tab-complete"
+                        );
+                    }
+                    p
+                }
+            };
+            self.client.write(&out).await?;
+            self.can_receive_chat = true;
+            for text in std::mem::take(&mut self.pending_messages) {
+                self.write_chat(&text).await?;
             }
-            tracing::debug!("unexpected command tree shape; /server will not tab-complete");
+            return Ok(Flow::Continue);
         } else if self.state == State::Config
             && p.id == self.ids.cfg_cb_disconnect
             && let Some(b) = &mut self.backend
@@ -867,10 +1327,21 @@ impl Session<'_> {
         );
         if self.state == State::Play {
             let tries = self.proxy.cfg().try_servers.clone();
-            if self.connect_first(&tries, Some(&backend.name)).await? {
+            if self
+                .connect_first(&tries, Some(&backend.name), None)
+                .await?
+            {
                 let to = self.current();
                 self.message(&messages::went_down(&backend.name, &to))
                     .await?;
+                self.proxy.plugins().dispatch(
+                    &Event::Connected {
+                        player: self.player_json(),
+                        server: to,
+                        previous: Some(backend.name),
+                    },
+                    self.proxy,
+                );
                 self.switch_client().await?;
                 return Ok(Flow::Continue);
             }
@@ -882,25 +1353,53 @@ impl Session<'_> {
 
     // ---------------------------------------------------------------- switching
 
-    /// Connects to the first reachable server in `names` (skipping `except`) and makes it
-    /// the pending backend. Servers known to be offline are tried last.
-    /// Returns false if none could be reached.
-    async fn connect_first(&mut self, names: &[String], except: Option<&str>) -> Result<bool> {
-        self.errors.clear();
+    fn first_candidate(&self, names: &[String], except: Option<&str>) -> Option<String> {
         let mut candidates: Vec<&String> = names
             .iter()
             .filter(|n| Some(n.as_str()) != except)
             .collect();
+        let statuses = self.proxy.statuses.lock().unwrap();
+        candidates.sort_by_key(|name| {
+            statuses
+                .get(name.as_str())
+                .is_some_and(ping::Status::is_offline)
+        });
+        candidates.first().map(|s| (*s).clone())
+    }
+
+    /// Connects to the first reachable server in `names` (skipping `except`, trying
+    /// `preferred` first if given) and makes it the pending backend. Servers known to be
+    /// offline are tried last. Returns false if none could be reached.
+    async fn connect_first(
+        &mut self,
+        names: &[String],
+        except: Option<&str>,
+        preferred: Option<&str>,
+    ) -> Result<bool> {
+        self.errors.clear();
+        let mut rest: Vec<String> = names
+            .iter()
+            .filter(|n| Some(n.as_str()) != except && Some(n.as_str()) != preferred)
+            .cloned()
+            .collect();
         {
             let statuses = self.proxy.statuses.lock().unwrap();
-            candidates.sort_by_key(|name| {
+            rest.sort_by_key(|name| {
                 statuses
                     .get(name.as_str())
                     .is_some_and(ping::Status::is_offline)
             });
         }
+        let mut candidates = Vec::with_capacity(rest.len() + 1);
+        if let Some(pref) = preferred
+            && Some(pref) != except
+        {
+            candidates.push(pref.to_string());
+        }
+        candidates.extend(rest);
+
         for name in candidates {
-            match self.open_backend(name).await {
+            match self.open_backend(&name).await {
                 Ok(b) => {
                     self.backend = Some(b);
                     self.track_server();
@@ -935,6 +1434,7 @@ impl Session<'_> {
 
     /// The new backend is in place (logged in, in configuration): move the client to it.
     async fn switch_client(&mut self) -> Result<()> {
+        self.can_receive_chat = false;
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
             self.client.write(&p).await?;
         }
@@ -1052,6 +1552,17 @@ impl Session<'_> {
         if current == target {
             return self.message(&messages::already_on(target)).await;
         }
+        let resp = self.proxy.plugins().dispatch(
+            &Event::Switch {
+                player: self.player_json(),
+                from: current.clone(),
+                to: target.to_string(),
+            },
+            self.proxy,
+        );
+        if let Some(reason) = resp.cancel {
+            return self.message(&messages::legacy(&reason)).await;
+        }
         self.message(&messages::connecting(target)).await?;
         match self.open_backend(target).await {
             Ok(b) => {
@@ -1061,6 +1572,14 @@ impl Session<'_> {
                 );
                 self.backend = Some(b); // drops (disconnects) the old backend
                 self.track_server();
+                self.proxy.plugins().dispatch(
+                    &Event::Connected {
+                        player: self.player_json(),
+                        server: target.to_string(),
+                        previous: Some(current),
+                    },
+                    self.proxy,
+                );
                 self.switch_client().await
             }
             Err(e) => {
@@ -1072,67 +1591,338 @@ impl Session<'_> {
 
     // ---------------------------------------------------------------- commands
 
+    fn has_perm(&self, node: &str, default: bool) -> bool {
+        let cur = self.current();
+        let srv = (!cur.is_empty()).then_some(cur.as_str());
+        self.proxy
+            .perms
+            .check(self.player.profile.uuid, node, srv)
+            .or(default)
+    }
+
+    fn player_json(&self) -> Value {
+        let cur = self.current();
+        make_player_json(
+            self.player.profile.uuid,
+            &self.player.profile.name,
+            &self.player.addr.ip().to_string(),
+            Some(&cur),
+            self.player.protocol,
+        )
+    }
+
+    fn proxy_commands(&self) -> Vec<String> {
+        let mut cmds = Vec::new();
+        if self.has_perm("sweep.command.server", true) {
+            cmds.push("server".into());
+        }
+        if self.has_perm("sweep.command.send", false) {
+            cmds.push("send".into());
+        }
+        if self.has_perm("sweep.command.glist", false) {
+            cmds.push("glist".into());
+        }
+        if self.has_perm("sweep.command.alert", false) {
+            cmds.push("alert".into());
+        }
+        if self.has_perm("sweep.command.perm", false) {
+            cmds.push("perm".into());
+        }
+        for cmd in self.proxy.plugins().commands() {
+            if cmd
+                .permission
+                .as_deref()
+                .is_none_or(|p| self.has_perm(p, false))
+            {
+                cmds.push(cmd.name);
+            }
+        }
+        cmds
+    }
+
     /// Handles proxy commands. Returns true if the command was consumed.
     async fn try_proxy_command(&mut self, p: &Packet) -> Result<bool> {
         let mut r = p.reader();
         let command = r.string(32767)?;
-        let mut args = command.split_whitespace();
-        if args.next() != Some("server") {
-            return Ok(false);
+        let trimmed = command.trim();
+        let (cmd_raw, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((c, r)) => (c, r.trim_start()),
+            None => (trimmed, ""),
+        };
+        let cmd_lower = cmd_raw.to_ascii_lowercase();
+
+        enum Kind {
+            Server,
+            Send,
+            Glist,
+            Alert,
+            Perm,
+            Plugin(crate::plugins::CommandInfo),
         }
+
+        let kind = match cmd_lower.as_str() {
+            "server" => Kind::Server,
+            "send" => Kind::Send,
+            "glist" => Kind::Glist,
+            "alert" => Kind::Alert,
+            "perm" => Kind::Perm,
+            _ => match self
+                .proxy
+                .plugins()
+                .commands()
+                .into_iter()
+                .find(|c| c.name.eq_ignore_ascii_case(cmd_raw))
+            {
+                Some(c) => Kind::Plugin(c),
+                None => return Ok(false),
+            },
+        };
+
         if p.id == self.ids.play_sb_signed_command {
             self.acknowledge_chat(&mut r).await?;
         }
-        match args.next() {
-            Some(target) => self.switch_to(target).await?,
-            None => {
-                let cfg = self.proxy.cfg();
-                let entries: Vec<messages::ServerEntry<'_>> = cfg
-                    .servers
-                    .keys()
-                    .map(|name| messages::ServerEntry {
-                        name,
-                        players: self.proxy.server_players(name),
-                        offline: self.proxy.status(name).is_some_and(|s| s.is_offline()),
-                    })
-                    .collect();
-                let msg = messages::server_list(&self.current(), &entries);
-                self.message(&msg).await?;
+
+        match kind {
+            Kind::Server => {
+                if !self.has_perm("sweep.command.server", true) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let mut args = rest.split_whitespace();
+                match args.next() {
+                    Some(target) => {
+                        if !self.proxy.cfg().servers.contains_key(target) {
+                            self.message(&messages::unknown_server(target)).await?;
+                            return Ok(true);
+                        }
+                        if !self.has_perm(&format!("sweep.server.{target}"), true) {
+                            self.message(&messages::no_server_permission(target))
+                                .await?;
+                            return Ok(true);
+                        }
+                        self.switch_to(target).await?;
+                    }
+                    None => {
+                        let cfg = self.proxy.cfg();
+                        let entries: Vec<messages::ServerEntry<'_>> = cfg
+                            .servers
+                            .keys()
+                            .filter(|name| self.has_perm(&format!("sweep.server.{name}"), true))
+                            .map(|name| messages::ServerEntry {
+                                name,
+                                players: self.proxy.server_players(name),
+                                offline: self.proxy.status(name).is_some_and(|s| s.is_offline()),
+                            })
+                            .collect();
+                        let msg = messages::server_list(&self.current(), &entries);
+                        self.message(&msg).await?;
+                    }
+                }
+            }
+            Kind::Send => {
+                if !self.has_perm("sweep.command.send", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let lines = console::cmd_send(self.proxy, rest);
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Glist => {
+                if !self.has_perm("sweep.command.glist", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let lines = console::cmd_list(self.proxy);
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Alert => {
+                if !self.has_perm("sweep.command.alert", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let lines = console::cmd_alert(self.proxy, rest);
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Perm => {
+                if !self.has_perm("sweep.command.perm", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let args: Vec<&str> = rest.split_whitespace().collect();
+                let lines = admin::perm_command(&self.proxy.perms, &args).await;
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Plugin(cmd) => {
+                if let Some(perm) = &cmd.permission
+                    && !self.has_perm(perm, false)
+                {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                let resp = self.proxy.plugins().dispatch(
+                    &Event::Command {
+                        player: Some(self.player_json()),
+                        command: cmd.name,
+                        args,
+                    },
+                    self.proxy,
+                );
+                if let Some(reply) = resp.reply {
+                    self.message(&messages::legacy(&reply)).await?;
+                }
             }
         }
         Ok(true)
     }
 
-    /// Answers tab-completion for `/server <name>`. Returns true if handled.
+    /// Answers tab-completion for permitted proxy commands. Returns true if handled.
     async fn try_suggest(&mut self, p: &Packet) -> Result<bool> {
         let mut r = p.reader();
         let transaction = r.varint()?;
         let text = r.string(32500)?;
-        let Some(arg) = text.strip_prefix("/server ") else {
+        let Some(body) = text.strip_prefix('/') else {
             return Ok(false);
         };
-        let start = text.len() - arg.len();
-        let current = self.current();
-        let cfg = self.proxy.cfg();
-        let matches: Vec<&String> = if arg.contains(' ') {
-            vec![]
-        } else {
-            let arg = arg.to_lowercase();
-            cfg.servers
-                .keys()
-                .filter(|n| n.to_lowercase().starts_with(&arg))
-                .collect()
+        let Some((cmd_raw, rest)) = body.split_once(' ') else {
+            return Ok(false);
+        };
+        let cmd_lower = cmd_raw.to_ascii_lowercase();
+
+        if cmd_lower == "server" {
+            if !self.has_perm("sweep.command.server", true) {
+                return Ok(false);
+            }
+            let start = text.len() - rest.len();
+            let current = self.current();
+            let cfg = self.proxy.cfg();
+            let matches: Vec<&String> = if rest.contains(' ') {
+                vec![]
+            } else {
+                let prefix = rest.to_lowercase();
+                cfg.servers
+                    .keys()
+                    .filter(|n| {
+                        n.to_lowercase().starts_with(&prefix)
+                            && self.has_perm(&format!("sweep.server.{n}"), true)
+                    })
+                    .collect()
+            };
+            let mut w = Writer::new();
+            w.varint(transaction)
+                .varint(start as i32)
+                .varint(rest.len() as i32)
+                .varint(matches.len() as i32);
+            for name in matches {
+                let offline = self.proxy.status(name).is_some_and(|s| s.is_offline());
+                let tooltip = messages::suggestion_tooltip(*name == current, offline)
+                    .encode(self.player.protocol);
+                w.string(name).bool(true).bytes(&tooltip);
+            }
+            self.client
+                .write(&w.packet(self.ids.play_cb_suggestions))
+                .await?;
+            return Ok(true);
+        }
+
+        let (args, prefix_len) = split_suggest_args(rest);
+        let start = text.len() - prefix_len;
+
+        let suggestions: Option<Vec<String>> = match cmd_lower.as_str() {
+            "send" => {
+                if !self.has_perm("sweep.command.send", false) {
+                    return Ok(false);
+                }
+                let prefix = args.last().copied().unwrap_or("").to_ascii_lowercase();
+                let list = match args.len() {
+                    1 => {
+                        let mut candidates: Vec<String> = self
+                            .proxy
+                            .player_list()
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect();
+                        candidates.push("all".into());
+                        candidates.sort();
+                        candidates.dedup();
+                        candidates
+                            .into_iter()
+                            .filter(|c| c.to_ascii_lowercase().starts_with(&prefix))
+                            .collect()
+                    }
+                    2 => self
+                        .proxy
+                        .cfg()
+                        .servers
+                        .keys()
+                        .filter(|s| s.to_ascii_lowercase().starts_with(&prefix))
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Some(list)
+            }
+            "perm" => {
+                if !self.has_perm("sweep.command.perm", false) {
+                    return Ok(false);
+                }
+                let online: Vec<String> = self
+                    .proxy
+                    .player_list()
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+                Some(admin::perm_suggestions(&self.proxy.perms, &online, &args))
+            }
+            "glist" => self.has_perm("sweep.command.glist", false).then(Vec::new),
+            "alert" => self.has_perm("sweep.command.alert", false).then(Vec::new),
+            _ => {
+                let cmd = self
+                    .proxy
+                    .plugins()
+                    .commands()
+                    .into_iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(cmd_raw));
+                match cmd {
+                    Some(c) => {
+                        if let Some(perm) = &c.permission
+                            && !self.has_perm(perm, false)
+                        {
+                            return Ok(false);
+                        }
+                        let resp = self.proxy.plugins().dispatch(
+                            &Event::TabComplete {
+                                player: self.player_json(),
+                                command: c.name,
+                                args: args.into_iter().map(str::to_string).collect(),
+                            },
+                            self.proxy,
+                        );
+                        Some(resp.suggestions.unwrap_or_default())
+                    }
+                    None => None,
+                }
+            }
+        };
+
+        let Some(matches) = suggestions else {
+            return Ok(false);
         };
         let mut w = Writer::new();
         w.varint(transaction)
             .varint(start as i32)
-            .varint(arg.len() as i32)
+            .varint(prefix_len as i32)
             .varint(matches.len() as i32);
-        for name in matches {
-            let offline = self.proxy.status(name).is_some_and(|s| s.is_offline());
-            let tooltip = messages::suggestion_tooltip(*name == current, offline)
-                .encode(self.player.protocol);
-            w.string(name).bool(true).bytes(&tooltip);
+        for item in matches {
+            w.string(&item).bool(false);
         }
         self.client
             .write(&w.packet(self.ids.play_cb_suggestions))
@@ -1183,9 +1973,14 @@ impl Session<'_> {
     // ---------------------------------------------------------------- output
 
     async fn message(&mut self, text: &Text) -> Result<()> {
-        if self.state != State::Play {
+        if self.state != State::Play || !self.can_receive_chat {
+            self.pending_messages.push(text.clone());
             return Ok(());
         }
+        self.write_chat(text).await
+    }
+
+    async fn write_chat(&mut self, text: &Text) -> Result<()> {
         let data = with_overlay(text.encode(self.player.protocol));
         self.client
             .write(&Packet::new(self.ids.play_cb_system_chat, data))
@@ -1202,6 +1997,18 @@ impl Session<'_> {
             .write(&Packet::new(id, text.encode(self.player.protocol)))
             .await;
         Ok(())
+    }
+}
+
+fn split_suggest_args(rest: &str) -> (Vec<&str>, usize) {
+    if rest.is_empty() || rest.ends_with(char::is_whitespace) {
+        let mut args: Vec<&str> = rest.split_whitespace().collect();
+        args.push("");
+        (args, 0)
+    } else {
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        let prefix_len = args.last().map_or(0, |s| s.len());
+        (args, prefix_len)
     }
 }
 

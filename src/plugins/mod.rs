@@ -1,0 +1,1033 @@
+//! WebAssembly plugins, run with the wasmi interpreter.
+//! The contract with plugins is docs/plugins.md (ABI version 1).
+//!
+//! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] with
+//! an event and gets the merged response, and plugins reach the proxy only through the
+//! [`Host`] passed to each call.
+
+mod runtime;
+
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use wasmi::{Engine, Linker};
+
+use self::runtime::{LoadedPlugin, PluginState, build_engine, build_linker};
+
+/// What plugins can ask the proxy to do: one `host_call` request (JSON with an "op"
+/// field, see docs/plugins.md) in, its JSON result out. Implemented by the proxy.
+pub trait Host: Send + Sync {
+    /// `plugin` is the calling plugin's name (for `data_*` and logging).
+    fn call(&self, plugin: &str, request: &Value) -> Value;
+}
+
+/// A command a plugin registered in its manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CommandInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub permission: Option<String>,
+    /// Filled in by the loader: the plugin that owns it.
+    #[serde(skip_deserializing)]
+    pub plugin: String,
+}
+
+/// An event for plugins (serialized as the event JSON of docs/plugins.md).
+/// `player` values are the player JSON object described there.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Login {
+        player: Value,
+    },
+    ChooseServer {
+        player: Value,
+        server: String,
+    },
+    Switch {
+        player: Value,
+        from: String,
+        to: String,
+    },
+    Kicked {
+        player: Value,
+        server: String,
+        reason: String,
+        fallback: Option<String>,
+    },
+    Connected {
+        player: Value,
+        server: String,
+        previous: Option<String>,
+    },
+    Disconnect {
+        player: Value,
+    },
+    Command {
+        player: Option<Value>,
+        command: String,
+        args: Vec<String>,
+    },
+    TabComplete {
+        player: Value,
+        command: String,
+        args: Vec<String>,
+    },
+}
+
+/// Merged plugin responses: each field holds the first value any plugin set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Response {
+    pub deny: Option<String>,
+    pub server: Option<String>,
+    pub cancel: Option<String>,
+    pub fallback: Option<String>,
+    pub disconnect: Option<String>,
+    pub reply: Option<String>,
+    pub suggestions: Option<Vec<String>>,
+}
+
+/// All loaded plugins.
+pub struct Plugins {
+    engine: Engine,
+    linker: Linker<PluginState>,
+    plugins: Vec<LoadedPlugin>,
+}
+
+impl Plugins {
+    /// No plugins (also what tests use).
+    pub fn none() -> Self {
+        let engine = build_engine();
+        let linker = build_linker(&engine).expect("valid host function signatures");
+        Self {
+            engine,
+            linker,
+            plugins: Vec::new(),
+        }
+    }
+
+    /// Loads every `*.wasm` in `dir`, in alphabetical order, calling `sweep_init` with
+    /// `host`. A plugin that fails to load is skipped with an error log; a missing `dir`
+    /// means no plugins. Logs "loaded plugin <name> <version>" for each one.
+    pub fn load_dir(dir: &Path, host: &dyn Host) -> Result<Self> {
+        let mut plugins = Self::none();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(plugins),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to read plugins directory `{}`", dir.display())
+                });
+            }
+        };
+
+        let mut wasm_files = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| {
+                format!(
+                    "failed to read entry in plugins directory `{}`",
+                    dir.display()
+                )
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("wasm") && path.is_file() {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                wasm_files.push((file_name, path));
+            }
+        }
+        wasm_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (file_name, path) in wasm_files {
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    tracing::error!("failed to read plugin `{}`: {err:#}", path.display());
+                    continue;
+                }
+            };
+            if let Err(err) = plugins.load_bytes(&file_name, &bytes, host) {
+                tracing::error!("failed to load plugin `{file_name}`: {err:#}");
+            }
+        }
+
+        Ok(plugins)
+    }
+
+    /// Loads one plugin from wasm bytes (used by `load_dir` and tests).
+    pub fn load_bytes(&mut self, file_name: &str, wasm: &[u8], host: &dyn Host) -> Result<()> {
+        let existing_names: Vec<&str> = self.plugins.iter().map(|p| p.name.as_str()).collect();
+        let existing_commands: Vec<&str> = self
+            .plugins
+            .iter()
+            .flat_map(|p| p.commands.iter().map(|c| c.name.as_str()))
+            .collect();
+
+        let loaded = LoadedPlugin::load(
+            &self.engine,
+            &self.linker,
+            file_name,
+            wasm,
+            host,
+            &existing_names,
+            &existing_commands,
+        )?;
+        tracing::info!("loaded plugin {} {}", loaded.name, loaded.version);
+        self.plugins.push(loaded);
+        Ok(())
+    }
+
+    /// Names and versions of loaded plugins, in load order.
+    pub fn list(&self) -> Vec<(String, String)> {
+        self.plugins
+            .iter()
+            .map(|p| (p.name.clone(), p.version.clone()))
+            .collect()
+    }
+
+    /// Commands registered by enabled plugins (clashes already removed).
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        self.plugins
+            .iter()
+            .filter(|p| p.is_enabled())
+            .flat_map(|p| p.commands.iter().cloned())
+            .collect()
+    }
+
+    /// Sends `event` to every enabled plugin subscribed to it, in load order, and merges
+    /// their responses (first value set for each field wins). `Command` and
+    /// `TabComplete` events go only to the plugin owning that command.
+    pub fn dispatch(&self, event: &Event, host: &dyn Host) -> Response {
+        let (event_name, target_cmd) = event_meta(event);
+        let mut encoded: Option<Vec<u8>> = None;
+        let mut merged = Response::default();
+
+        for plugin in &self.plugins {
+            if !plugin.is_enabled() || !plugin.subscribes_to(event_name) {
+                continue;
+            }
+            if let Some(cmd) = target_cmd
+                && !plugin.owns_command(cmd)
+            {
+                continue;
+            }
+            let bytes = match encoded {
+                Some(ref bytes) => bytes,
+                None => match serde_json::to_vec(event) {
+                    Ok(bytes) => encoded.insert(bytes),
+                    Err(err) => {
+                        tracing::error!("failed to serialize plugin event `{event_name}`: {err}");
+                        return merged;
+                    }
+                },
+            };
+            if let Some(resp) = plugin.invoke_event(bytes, host) {
+                merge_response(&mut merged, resp);
+            }
+        }
+
+        merged
+    }
+}
+
+fn event_meta(event: &Event) -> (&'static str, Option<&str>) {
+    match event {
+        Event::Login { .. } => ("login", None),
+        Event::ChooseServer { .. } => ("choose_server", None),
+        Event::Switch { .. } => ("switch", None),
+        Event::Kicked { .. } => ("kicked", None),
+        Event::Connected { .. } => ("connected", None),
+        Event::Disconnect { .. } => ("disconnect", None),
+        Event::Command { command, .. } => ("command", Some(command.as_str())),
+        Event::TabComplete { command, .. } => ("tab_complete", Some(command.as_str())),
+    }
+}
+
+fn merge_response(acc: &mut Response, next: Response) {
+    if acc.deny.is_none() {
+        acc.deny = next.deny;
+    }
+    if acc.server.is_none() {
+        acc.server = next.server;
+    }
+    if acc.cancel.is_none() {
+        acc.cancel = next.cancel;
+    }
+    if acc.fallback.is_none() {
+        acc.fallback = next.fallback;
+    }
+    if acc.disconnect.is_none() {
+        acc.disconnect = next.disconnect;
+    }
+    if acc.reply.is_none() {
+        acc.reply = next.reply;
+    }
+    if acc.suggestions.is_none() {
+        acc.suggestions = next.suggestions;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeHost {
+        calls: Mutex<Vec<(String, Value)>>,
+        reply: Mutex<Value>,
+    }
+
+    impl FakeHost {
+        fn with_reply(reply: Value) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                reply: Mutex::new(reply),
+            }
+        }
+
+        fn recorded(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Host for FakeHost {
+        fn call(&self, plugin: &str, request: &Value) -> Value {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((plugin.to_string(), request.clone()));
+            self.reply.lock().unwrap().clone()
+        }
+    }
+
+    fn wat_escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    /// Builds a WAT module with a bump allocator, static manifest, and custom `sweep_event` body.
+    fn build_wat(manifest_json: &str, response_json: Option<&str>, event_body: &str) -> Vec<u8> {
+        let m_len = manifest_json.len();
+        let m_esc = wat_escape(manifest_json);
+        let (resp_data, resp_len) = match response_json {
+            Some(r) => (
+                format!(r#"(data (i32.const 1024) "{}")"#, wat_escape(r)),
+                r.len(),
+            ),
+            None => (String::new(), 0),
+        };
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (import "sweep" "log" (func $log (param i32 i32 i32)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (global $free_count (mut i32) (i32.const 0))
+                (data (i32.const 16) "{m_esc}")
+                {resp_data}
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_free") (param $ptr i32) (param $len i32)
+                    (global.set $free_count (i32.add (global.get $free_count) (i32.const 1)))
+                )
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {m_len}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    {event_body}
+                    (i64.const {resp_flag})
+                )
+            )
+            "#,
+            resp_flag = if resp_len > 0 { 1 } else { 0 }
+        );
+        let _ = resp_len;
+        wat::parse_str(&src).expect("valid wat")
+    }
+
+    fn simple_plugin_wat(manifest_json: &str, response_json: Option<&str>) -> Vec<u8> {
+        let m_len = manifest_json.len();
+        let m_esc = wat_escape(manifest_json);
+        let (resp_data, ret_expr) = match response_json {
+            Some(r) => (
+                format!(r#"(data (i32.const 1024) "{}")"#, wat_escape(r)),
+                format!("(call $pack (i32.const 1024) (i32.const {}))", r.len()),
+            ),
+            None => (String::new(), "(i64.const 0)".to_string()),
+        };
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (import "sweep" "log" (func $log (param i32 i32 i32)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{m_esc}")
+                {resp_data}
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_free") (param $ptr i32) (param $len i32))
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {m_len}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    {ret_expr}
+                )
+            )
+            "#
+        );
+        wat::parse_str(&src).expect("valid wat")
+    }
+
+    #[test]
+    fn loads_minimal_plugin_reads_manifest_list_and_commands() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let manifest = r#"{"abi":1,"name":"welcome","version":"1.2.3","events":["connected","command"],"commands":[{"name":"hello","description":"Say hello","permission":"welcome.hello"}]}"#;
+        let wasm = simple_plugin_wat(manifest, None);
+        plugins.load_bytes("welcome.wasm", &wasm, &host).unwrap();
+
+        assert_eq!(
+            plugins.list(),
+            vec![("welcome".to_string(), "1.2.3".to_string())]
+        );
+        assert_eq!(
+            plugins.commands(),
+            vec![CommandInfo {
+                name: "hello".to_string(),
+                description: "Say hello".to_string(),
+                permission: Some("welcome.hello".to_string()),
+                plugin: "welcome".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn dispatch_delivers_exact_event_json_and_merges_first_wins() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        // Plugin 1: echoes event JSON to host_call, sets deny & server
+        let m1 = r#"{"abi":1,"name":"alpha","version":"1.0","events":["login","choose_server"]}"#;
+        let r1 = r#"{"deny":"first deny"}"#;
+        let p1_src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (import "sweep" "log" (func $log (param i32 i32 i32)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{}")
+                (data (i32.const 1024) "{}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_free") (param $ptr i32) (param $len i32))
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    (drop (call $host_call (local.get $ptr) (local.get $len)))
+                    (call $pack (i32.const 1024) (i32.const {}))
+                )
+            )
+            "#,
+            wat_escape(m1),
+            wat_escape(r1),
+            m1.len(),
+            r1.len()
+        );
+        let p1 = wat::parse_str(&p1_src).unwrap();
+
+        // Plugin 2: tries to override deny, and also sets cancel
+        let m2 = r#"{"abi":1,"name":"beta","version":"1.0","events":["login"]}"#;
+        let r2 = r#"{"deny":"second deny","cancel":"beta cancel"}"#;
+        let p2 = simple_plugin_wat(m2, Some(r2));
+
+        plugins.load_bytes("01_alpha.wasm", &p1, &host).unwrap();
+        plugins.load_bytes("02_beta.wasm", &p2, &host).unwrap();
+
+        let player = json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": null,
+            "protocol": 774
+        });
+        let resp = plugins.dispatch(
+            &Event::Login {
+                player: player.clone(),
+            },
+            &host,
+        );
+
+        assert_eq!(resp.deny.as_deref(), Some("first deny"));
+        assert_eq!(resp.cancel.as_deref(), Some("beta cancel"));
+
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "alpha");
+        assert_eq!(
+            recorded[0].1,
+            json!({
+                "event": "login",
+                "player": player,
+            })
+        );
+    }
+
+    #[test]
+    fn event_serialization_matches_docs() {
+        let player = json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": "lobby",
+            "protocol": 774
+        });
+        assert_eq!(
+            serde_json::to_value(Event::ChooseServer {
+                player: player.clone(),
+                server: "lobby".into(),
+            })
+            .unwrap(),
+            json!({"event": "choose_server", "player": player, "server": "lobby"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Switch {
+                player: player.clone(),
+                from: "lobby".into(),
+                to: "survival".into(),
+            })
+            .unwrap(),
+            json!({"event": "switch", "player": player, "from": "lobby", "to": "survival"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Kicked {
+                player: player.clone(),
+                server: "survival".into(),
+                reason: "full".into(),
+                fallback: None,
+            })
+            .unwrap(),
+            json!({"event": "kicked", "player": player, "server": "survival", "reason": "full", "fallback": null})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Connected {
+                player: player.clone(),
+                server: "lobby".into(),
+                previous: None,
+            })
+            .unwrap(),
+            json!({"event": "connected", "player": player, "server": "lobby", "previous": null})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Disconnect {
+                player: player.clone(),
+            })
+            .unwrap(),
+            json!({"event": "disconnect", "player": player})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Command {
+                player: None,
+                command: "hello".into(),
+                args: vec!["world".into()],
+            })
+            .unwrap(),
+            json!({"event": "command", "player": null, "command": "hello", "args": ["world"]})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::TabComplete {
+                player: player.clone(),
+                command: "hello".into(),
+                args: vec!["".into()],
+            })
+            .unwrap(),
+            json!({"event": "tab_complete", "player": player, "command": "hello", "args": [""]})
+        );
+    }
+
+    #[test]
+    fn host_call_round_trip_returns_host_json_to_plugin() {
+        let host = FakeHost::with_reply(json!({"reply": "from host"}));
+        let mut plugins = Plugins::none();
+
+        // Plugin sends {"op":"players"} to host_call and returns whatever host_call wrote back!
+        let m = r#"{"abi":1,"name":"hc","version":"1.0","events":["disconnect"]}"#;
+        let req = r#"{"op":"players"}"#;
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (import "sweep" "log" (func $log (param i32 i32 i32)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{}")
+                (data (i32.const 1024) "{}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_free") (param $ptr i32) (param $len i32))
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    (call $host_call (i32.const 1024) (i32.const {}))
+                )
+            )
+            "#,
+            wat_escape(m),
+            wat_escape(req),
+            m.len(),
+            req.len()
+        );
+        let wasm = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("hc.wasm", &wasm, &host).unwrap();
+
+        let resp = plugins.dispatch(
+            &Event::Disconnect {
+                player: json!({"name": "Notch"}),
+            },
+            &host,
+        );
+        assert_eq!(resp.reply.as_deref(), Some("from host"));
+        assert_eq!(
+            host.recorded(),
+            vec![("hc".into(), json!({"op": "players"}))]
+        );
+
+        // Host returning null -> host_call returns 0 -> sweep_event returns 0 -> no response
+        *host.reply.lock().unwrap() = Value::Null;
+        let resp_null = plugins.dispatch(
+            &Event::Disconnect {
+                player: json!({"name": "Notch"}),
+            },
+            &host,
+        );
+        assert_eq!(resp_null, Response::default());
+    }
+
+    #[test]
+    fn host_call_invalid_json_returns_error_object() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let m = r#"{"abi":1,"name":"badjson","version":"1.0","events":["disconnect"]}"#;
+        let bad = "not json{";
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{}")
+                (data (i32.const 1024) "{}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    ;; call host_call with invalid JSON, verify it returned non-zero ptr by echoing it back
+                    (local $res i64)
+                    (local.set $res (call $host_call (i32.const 1024) (i32.const {})))
+                    (if (i64.ne (local.get $res) (i64.const 0))
+                        (then
+                            (drop (call $host_call
+                                (i32.wrap_i64 (i64.shr_u (local.get $res) (i64.const 32)))
+                                (i32.wrap_i64 (local.get $res))
+                            ))
+                        )
+                    )
+                    (i64.const 0)
+                )
+            )
+            "#,
+            wat_escape(m),
+            wat_escape(bad),
+            m.len(),
+            bad.len()
+        );
+        let wasm = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("badjson.wasm", &wasm, &host).unwrap();
+
+        let _ = plugins.dispatch(&Event::Disconnect { player: json!({}) }, &host);
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].1.get("error").is_some());
+    }
+
+    #[test]
+    fn infinite_loop_runs_out_of_fuel_and_disables_after_five_failures() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let m = r#"{"abi":1,"name":"looper","version":"1.0","events":["login"],"commands":[{"name":"loopcmd"}]}"#;
+        // Burn multiple fuel units per branch so debug-mode tests finish quickly.
+        let loop_body = r#"(local $x i32)
+            (loop $l
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                (br $l)
+            )"#;
+        let wasm = build_wat(m, None, loop_body);
+        plugins.load_bytes("looper.wasm", &wasm, &host).unwrap();
+        assert_eq!(plugins.commands().len(), 1);
+
+        let ev = Event::Login {
+            player: json!({"name": "Notch"}),
+        };
+        for _ in 0..4 {
+            assert_eq!(plugins.dispatch(&ev, &host), Response::default());
+            assert_eq!(plugins.commands().len(), 1);
+        }
+        // 5th consecutive failure disables the plugin
+        assert_eq!(plugins.dispatch(&ev, &host), Response::default());
+        assert!(plugins.commands().is_empty());
+        assert!(!plugins.plugins[0].is_enabled());
+    }
+
+    #[test]
+    fn memory_limit_and_log_and_failure_reset() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        // > 64 MiB initial memory (1025 * 64 KiB) must fail to instantiate
+        let too_big = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1025)
+                (func (export "sweep_alloc") (param i32) (result i32) (i32.const 4096))
+                (func (export "sweep_init") (result i64) (i64.const 0))
+                (func (export "sweep_event") (param i32 i32) (result i64) (i64.const 0))
+            )"#,
+        )
+        .unwrap();
+        assert!(plugins.load_bytes("big.wasm", &too_big, &host).is_err());
+
+        // Plugin that traps when input length > 0? No: traps on Login, succeeds on Disconnect
+        let m = r#"{"abi":1,"name":"flaky","version":"1.0","events":["login","disconnect"]}"#;
+        let r_ok = r#"{"reply":"ok"}"#;
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "log" (func $log (param i32 i32 i32)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{}")
+                (data (i32.const 1024) "{}")
+                (data (i32.const 1280) "hello log")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_init") (result i64)
+                    (call $log (i32.const 1) (i32.const 1280) (i32.const 9))
+                    (call $pack (i32.const 16) (i32.const {}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    ;; Byte at $ptr+10 is 'l' for login vs 'd' for disconnect
+                    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 108))
+                        (then (unreachable))
+                    )
+                    (call $pack (i32.const 1024) (i32.const {}))
+                )
+            )
+            "#,
+            wat_escape(m),
+            wat_escape(r_ok),
+            m.len(),
+            r_ok.len()
+        );
+        let flaky = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("flaky.wasm", &flaky, &host).unwrap();
+
+        let login = Event::Login { player: json!({}) };
+        let disc = Event::Disconnect { player: json!({}) };
+        // 4 failures, then 1 success resets counter, then 4 more failures keeps plugin enabled
+        for _ in 0..4 {
+            assert_eq!(plugins.dispatch(&login, &host), Response::default());
+        }
+        assert_eq!(plugins.dispatch(&disc, &host).reply.as_deref(), Some("ok"));
+        for _ in 0..4 {
+            assert_eq!(plugins.dispatch(&login, &host), Response::default());
+        }
+        assert!(plugins.plugins[0].is_enabled());
+        // One more failure (5th in a row) disables it
+        assert_eq!(plugins.dispatch(&login, &host), Response::default());
+        assert!(!plugins.plugins[0].is_enabled());
+    }
+
+    #[test]
+    fn command_routing_and_validation_rules() {
+        let host = FakeHost::default();
+
+        // Unknown import fails
+        let bad_import = wat::parse_str(
+            r#"(module
+                (import "env" "sneaky" (func))
+                (memory (export "memory") 1)
+                (func (export "sweep_alloc") (param i32) (result i32) (i32.const 4096))
+                (func (export "sweep_init") (result i64) (i64.const 0))
+                (func (export "sweep_event") (param i32 i32) (result i64) (i64.const 0))
+            )"#,
+        )
+        .unwrap();
+        let mut plugins = Plugins::none();
+        assert!(
+            plugins
+                .load_bytes("bad_import.wasm", &bad_import, &host)
+                .is_err()
+        );
+
+        // ABI != 1 fails
+        let bad_abi = simple_plugin_wat(r#"{"abi":2,"name":"v2","version":"1.0"}"#, None);
+        assert!(plugins.load_bytes("v2.wasm", &bad_abi, &host).is_err());
+
+        // Duplicate name fails
+        let p_one = simple_plugin_wat(
+            r#"{"abi":1,"name":"dup","version":"1.0","events":["command"],"commands":[{"name":"server"},{"name":"ping"}]}"#,
+            Some(r#"{"reply":"pong"}"#),
+        );
+        plugins.load_bytes("one.wasm", &p_one, &host).unwrap();
+        let p_dup = simple_plugin_wat(r#"{"abi":1,"name":"dup","version":"1.0"}"#, None);
+        assert!(plugins.load_bytes("two.wasm", &p_dup, &host).is_err());
+
+        // Reserved command "server" skipped, "ping" kept
+        let cmds = plugins.commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].name, "ping");
+        assert_eq!(cmds[0].plugin, "dup");
+
+        // Another plugin registering "ping" gets skipped; its own "other" command works
+        let p_two = simple_plugin_wat(
+            r#"{"abi":1,"name":"otherp","version":"1.0","events":["command"],"commands":[{"name":"ping"},{"name":"hello"}]}"#,
+            Some(r#"{"reply":"hi"}"#),
+        );
+        plugins.load_bytes("three.wasm", &p_two, &host).unwrap();
+        let cmd_names: Vec<_> = plugins.commands().into_iter().map(|c| c.name).collect();
+        assert_eq!(cmd_names, vec!["ping", "hello"]);
+
+        // Command dispatch goes only to owning plugin
+        let r_ping = plugins.dispatch(
+            &Event::Command {
+                player: None,
+                command: "ping".into(),
+                args: vec![],
+            },
+            &host,
+        );
+        assert_eq!(r_ping.reply.as_deref(), Some("pong"));
+
+        let r_hello = plugins.dispatch(
+            &Event::Command {
+                player: None,
+                command: "hello".into(),
+                args: vec![],
+            },
+            &host,
+        );
+        assert_eq!(r_hello.reply.as_deref(), Some("hi"));
+
+        let r_none = plugins.dispatch(
+            &Event::Command {
+                player: None,
+                command: "unknown".into(),
+                args: vec![],
+            },
+            &host,
+        );
+        assert_eq!(r_none.reply, None);
+
+        // TabComplete also routes only to the owning plugin when subscribed
+        let p_tab = simple_plugin_wat(
+            r#"{"abi":1,"name":"tabp","version":"1.0","events":["tab_complete"],"commands":[{"name":"tabcmd"}]}"#,
+            Some(r#"{"suggestions":["one","two"]}"#),
+        );
+        plugins.load_bytes("four.wasm", &p_tab, &host).unwrap();
+        let tab_ok = plugins.dispatch(
+            &Event::TabComplete {
+                player: json!({"name": "Notch"}),
+                command: "tabcmd".into(),
+                args: vec!["".into()],
+            },
+            &host,
+        );
+        assert_eq!(
+            tab_ok.suggestions,
+            Some(vec!["one".to_string(), "two".to_string()])
+        );
+        let tab_wrong = plugins.dispatch(
+            &Event::TabComplete {
+                player: json!({"name": "Notch"}),
+                command: "ping".into(),
+                args: vec!["".into()],
+            },
+            &host,
+        );
+        assert_eq!(tab_wrong.suggestions, None);
+    }
+
+    #[test]
+    fn sweep_free_called_on_init_and_event_buffers() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let m = r#"{"abi":1,"name":"freecheck","version":"1.0","events":["disconnect"]}"#;
+        let r = r#"{"reply":"done"}"#;
+        // Calls host_call with {"count": <free_count>} before returning response, then
+        // Sweep calls sweep_free on input and output; a second event observes +2 frees.
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (global $free_count (mut i32) (i32.const 0))
+                (data (i32.const 16) "{}")
+                (data (i32.const 1024) "{}")
+                (data (i32.const 2048) "{{\"op\":\"free_count\",\"n\":0}}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_free") (param $ptr i32) (param $len i32)
+                    (global.set $free_count (i32.add (global.get $free_count) (i32.const 1)))
+                )
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    ;; overwrite '0' at offset 2048+23 with ASCII ('0' + free_count)
+                    (i32.store8 (i32.const 2071) (i32.add (i32.const 48) (global.get $free_count)))
+                    (drop (call $host_call (i32.const 2048) (i32.const 25)))
+                    (call $pack (i32.const 1024) (i32.const {}))
+                )
+            )
+            "#,
+            wat_escape(m),
+            wat_escape(r),
+            m.len(),
+            r.len()
+        );
+        let wasm = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("free.wasm", &wasm, &host).unwrap();
+
+        let ev = Event::Disconnect { player: json!({}) };
+        assert_eq!(plugins.dispatch(&ev, &host).reply.as_deref(), Some("done"));
+        assert_eq!(plugins.dispatch(&ev, &host).reply.as_deref(), Some("done"));
+
+        let calls = host.recorded();
+        assert_eq!(calls.len(), 2);
+        // Before 1st event: sweep_init output was freed (1)
+        assert_eq!(calls[0].1, json!({"op": "free_count", "n": 1}));
+        // Before 2nd event: 1st event input + 1st event output were also freed (1 + 2 = 3)
+        assert_eq!(calls[1].1, json!({"op": "free_count", "n": 3}));
+    }
+
+    #[test]
+    fn load_dir_missing_and_alphabetical_order() {
+        let host = FakeHost::default();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        assert!(
+            Plugins::load_dir(&missing, &host)
+                .unwrap()
+                .list()
+                .is_empty()
+        );
+
+        let b = simple_plugin_wat(r#"{"abi":1,"name":"b_plug","version":"1.0"}"#, None);
+        let a = simple_plugin_wat(r#"{"abi":1,"name":"a_plug","version":"1.0"}"#, None);
+        std::fs::write(dir.path().join("b.wasm"), b).unwrap();
+        std::fs::write(dir.path().join("a.wasm"), a).unwrap();
+        std::fs::write(dir.path().join("ignore.txt"), b"not wasm").unwrap();
+
+        let loaded = Plugins::load_dir(dir.path(), &host).unwrap();
+        assert_eq!(
+            loaded.list(),
+            vec![
+                ("a_plug".to_string(), "1.0".to_string()),
+                ("b_plug".to_string(), "1.0".to_string()),
+            ]
+        );
+    }
+}

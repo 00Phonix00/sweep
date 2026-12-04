@@ -32,6 +32,34 @@ jobs:
       - name: Test
         run: cargo test
 
+  plugins:
+    name: Plugin kit and examples
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - name: PDK tests and lint
+        working-directory: pdk
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build example plugins
+        run: |
+          for dir in plugin-examples/*/; do
+            (cd "$dir" && cargo fmt --check && cargo build --release --target wasm32-unknown-unknown)
+          done
+          ls -l plugin-examples/*/target/wasm32-unknown-unknown/release/*.wasm
+
   build:
     name: Release build (${{ matrix.artifact }})
     needs: check
@@ -55,6 +83,9 @@ jobs:
           git checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Per OS image: a cache from a newer Ubuntu would link against a newer glibc.
+          key: ${{ matrix.os }}
       - name: Build
         run: cargo build --release --locked
       - uses: actions/upload-artifact@v4

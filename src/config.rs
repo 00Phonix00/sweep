@@ -44,9 +44,19 @@ pub struct Config {
     /// Expect a PROXY protocol (v1/v2) header on every connection.
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Permissions storage (LuckPerms-compatible).
+    #[serde(default)]
+    pub permissions: crate::perms::PermissionsConfig,
+    /// Folder with `.wasm` plugins, relative to the config file.
+    #[serde(default = "default_plugins_dir")]
+    pub plugins_dir: String,
     /// The favicon as a data URL, read from `favicon` when loading.
     #[serde(skip)]
     pub favicon_data: Option<String>,
+}
+
+fn default_plugins_dir() -> String {
+    "plugins".into()
 }
 
 fn template() -> String {
@@ -89,6 +99,9 @@ seamless_switch = true
 # connection comes through such a proxy: otherwise anyone could fake their IP.
 proxy_protocol = false
 
+# Folder with .wasm plugins (see docs/plugins.md), relative to this file.
+plugins_dir = "plugins"
+
 # Optional 64x64 PNG shown in the server list.
 # favicon = "server-icon.png"
 
@@ -103,6 +116,13 @@ survival = "127.0.0.1:30067"
 # If those servers are down, players go to the `try` list instead.
 [forced_hosts]
 # "survival.example.com" = ["survival"]
+
+# Permissions are stored in LuckPerms' database format. Point this at the same
+# database as LuckPerms on your backends to share ranks across the whole network.
+[permissions]
+storage = "sqlite:luckperms-sqlite.db"     # or "mysql://user:password@host:3306/luckperms"
+table_prefix = "luckperms_"
+sync_interval_secs = 30
 "#
     )
 }

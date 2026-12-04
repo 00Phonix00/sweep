@@ -31,64 +31,15 @@ impl Resolved {
         now: i64,
     ) -> Self {
         let mut resolved = Self::default();
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-
-        resolved.apply_holder(&user.nodes, server, now, &mut visited, &mut queue);
-
-        while let Some(group_name) = queue.pop_front() {
-            let Some(group) = groups.get(&group_name) else {
-                continue;
-            };
-            resolved.apply_holder(&group.nodes, server, now, &mut visited, &mut queue);
-        }
-
-        resolved
-    }
-
-    fn apply_holder(
-        &mut self,
-        nodes: &[Node],
-        server: Option<&str>,
-        now: i64,
-        visited: &mut HashSet<String>,
-        queue: &mut VecDeque<String>,
-    ) {
-        let applicable: Vec<&Node> = nodes
-            .iter()
-            .filter(|n| !n.is_expired(now) && n.applies_on(server))
-            .collect();
-
-        // Within one holder, server-specific nodes beat global ones for the same key.
-        let mut holder_values: HashMap<String, bool> = HashMap::with_capacity(applicable.len());
-        for node in applicable.iter().filter(|n| n.server.is_some()) {
-            holder_values
-                .entry(node.key.to_lowercase())
-                .or_insert(node.value);
-        }
-        for node in applicable.iter().filter(|n| n.server.is_none()) {
-            holder_values
-                .entry(node.key.to_lowercase())
-                .or_insert(node.value);
-        }
-
-        for (key, value) in &holder_values {
-            self.map.entry(key.clone()).or_insert(*value);
-        }
-
-        // Enqueue inherited groups in the order their `group.<name>` nodes appear.
-        for node in applicable {
-            let Some(group) = node.group() else {
-                continue;
-            };
-            let key_lower = node.key.to_lowercase();
-            if holder_values.get(&key_lower) == Some(&true) {
-                let group_lower = group.to_lowercase();
-                if visited.insert(group_lower.clone()) {
-                    queue.push_back(group_lower);
-                }
+        visit_holders(user, groups, server, now, |effective| {
+            for node in effective {
+                resolved
+                    .map
+                    .entry(node.key.to_lowercase())
+                    .or_insert(node.value);
             }
-        }
+        });
+        resolved
     }
 
     /// Looks a permission up: the exact key first, then wildcards from most to
@@ -124,6 +75,104 @@ fn tristate(value: bool) -> Tristate {
     } else {
         Tristate::False
     }
+}
+
+/// Returns the effective applicable nodes for one holder (unexpired at `now`, applying on
+/// `server`), with server-specific nodes winning over global ones for the same key.
+pub(crate) fn holder_effective_nodes<'a>(
+    nodes: &'a [Node],
+    server: Option<&str>,
+    now: i64,
+) -> Vec<&'a Node> {
+    let applicable: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| !n.is_expired(now) && n.applies_on(server))
+        .collect();
+    dedup_holder_nodes(&applicable).0
+}
+
+/// Visits `user` and then inherited groups breadth-first in permission precedence order,
+/// passing each holder's effective applicable nodes to `visit`.
+pub(crate) fn visit_holders<'a>(
+    user: &'a User,
+    groups: &'a HashMap<String, Group>,
+    server: Option<&str>,
+    now: i64,
+    mut visit: impl FnMut(&[&'a Node]),
+) {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    visit_one_holder(
+        &user.nodes,
+        server,
+        now,
+        &mut visited,
+        &mut queue,
+        &mut visit,
+    );
+
+    while let Some(group_name) = queue.pop_front() {
+        let Some(group) = groups.get(&group_name) else {
+            continue;
+        };
+        visit_one_holder(
+            &group.nodes,
+            server,
+            now,
+            &mut visited,
+            &mut queue,
+            &mut visit,
+        );
+    }
+}
+
+fn visit_one_holder<'a>(
+    nodes: &'a [Node],
+    server: Option<&str>,
+    now: i64,
+    visited: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+    visit: &mut impl FnMut(&[&'a Node]),
+) {
+    let applicable: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| !n.is_expired(now) && n.applies_on(server))
+        .collect();
+    let (effective, holder_values) = dedup_holder_nodes(&applicable);
+    visit(&effective);
+
+    // Enqueue inherited groups in the order their `group.<name>` nodes appear.
+    for node in applicable {
+        let Some(group) = node.group() else {
+            continue;
+        };
+        let key_lower = node.key.to_lowercase();
+        if holder_values.get(&key_lower) == Some(&true) {
+            let group_lower = group.to_lowercase();
+            if visited.insert(group_lower.clone()) {
+                queue.push_back(group_lower);
+            }
+        }
+    }
+}
+
+fn dedup_holder_nodes<'a>(applicable: &[&'a Node]) -> (Vec<&'a Node>, HashMap<String, bool>) {
+    let mut values: HashMap<String, bool> = HashMap::with_capacity(applicable.len());
+    let mut effective: Vec<&'a Node> = Vec::with_capacity(applicable.len());
+    // Within one holder, server-specific nodes beat global ones for the same key.
+    for node in applicable
+        .iter()
+        .copied()
+        .filter(|n| n.server.is_some())
+        .chain(applicable.iter().copied().filter(|n| n.server.is_none()))
+    {
+        values.entry(node.key.to_lowercase()).or_insert_with(|| {
+            effective.push(node);
+            node.value
+        });
+    }
+    (effective, values)
 }
 
 #[cfg(test)]

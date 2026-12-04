@@ -8,8 +8,8 @@ the operations below, and each call has a time and memory limit.
 Any language that compiles to `wasm32-unknown-unknown` works. For Rust there is a small
 kit, `sweep-pdk` (in `pdk/`), that hides the details on this page.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.1**).
-All features marked **added in 1.1** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.2**).
+All features marked **added in 1.1** or **added in 1.2** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -75,10 +75,24 @@ Wherever a player appears it is this object:
 
 ```json
 { "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch", "ip": "203.0.113.7",
-  "server": "lobby", "protocol": 774 }
+  "server": "lobby", "protocol": 774,
+  "ping": 23, "group": "admin", "prefix": "&c[Admin] ", "suffix": null, "weight": 100 }
 ```
 
 `server` is `null` while the player is still joining.
+
+*Added in 1.2:*
+
+- `ping`: round-trip time in milliseconds measured by Sweep from keep-alive packets, or
+  `null` before the first measurement.
+- `group`: the player's primary permission group (`"default"` if unset).
+- `prefix` / `suffix`: LuckPerms-style meta, or `null`. Taken from permission nodes
+  `prefix.<priority>.<text>` / `suffix.<priority>.<text>` on the player or any group they
+  inherit (same rules as permission checks, in the context of the player's current server);
+  the highest priority wins, ties go to the nearer holder (user, then groups breadth-first).
+  The text keeps its `&` color codes.
+- `weight`: the `weight.<n>` node of the primary group (highest `n` if several), `0` if none.
+  Useful for sorting.
 
 ## Events (`sweep_event` input)
 
@@ -128,9 +142,17 @@ Every request has an `"op"` field.
 | `{"op": "has_permission", "player": "Notch", "permission": "x.y"}` | `true` / `false`. Works during `login` too (the player's permissions are loaded before that event). Unset permissions are `false`. |
 | `{"op": "data_get", "key": "k"}` | the stored JSON value or `null` |
 | `{"op": "data_set", "key": "k", "value": <any JSON, null deletes>}` | `{"ok": true}` |
-| `{"op": "schedule", "id": "name", "every_secs": N}` or `"after_secs": N` *(added in 1.1)* | `{"ok": true}` (`N` >= 1 second; replaces any existing timer owned by this plugin with the same `id`; `every_secs` repeats, `after_secs` fires once). |
+| `{"op": "schedule", "id": "name", "every_secs": N}` or `"after_secs": N` *(added in 1.1)*; `"every_ms"` / `"after_ms"` *(added in 1.2, >= 50)* | `{"ok": true}` (`N` >= 1 second; replaces any existing timer owned by this plugin with the same `id`; `every_secs` repeats, `after_secs` fires once). |
 | `{"op": "cancel", "id": "name"}` *(added in 1.1)* | `{"ok": true}` (`false` if no active timer with that `id` belongs to this plugin) |
 | `{"op": "plugin_message", "player": "Notch", "channel": "myplugin:main", "data": "<base64>", "to": "server"}` (`"to"` is `"server"` or `"client"`) *(added in 1.1)* | `{"ok": true}` (`false` if the player is offline, or `"to": "server"` while the player has no active backend connection; `{"error": "..."}` if `channel`, `data`, or `to` is invalid). |
+| `{"op": "proxy"}` *(added in 1.2)* | `{"online": 12, "max": 500, "version": "0.3.0"}` (`max` is `max_players`). |
+| `{"op": "time"}` *(added in 1.2)* | `{"unix_ms": 1764851234567}` (wall clock, UTC). |
+| `{"op": "config", "default": "<TOML text>"}` *(added in 1.2)* | The contents of `plugins/<name>.toml` as JSON. If the file does not exist, Sweep writes `default` to it first. A file that fails to parse returns `{"error": "..."}`. |
+| `{"op": "tab", "updates": [...]}` *(added in 1.2)* | `{"ok": true, "updated": N}` (N = updates whose player is online). See [Tab list and HUD](#tab-list-and-hud-added-in-12). |
+| `{"op": "tab_global", "groups": [["lobby", "survival"], ["*"]]}` *(added in 1.2)* | `{"ok": true}`. See below. `"groups": null` turns it off. |
+| `{"op": "bossbar", "updates": [...]}` *(added in 1.2)* | `{"ok": true, "updated": N}`. See below. |
+| `{"op": "sidebar", "updates": [...]}` *(added in 1.2)* | `{"ok": true, "updated": N}`. See below. |
+| `{"op": "hud_settings", ...}` *(added in 1.2)* | `{"ok": true}`. See below. |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -139,11 +161,119 @@ Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID work
 
 A malformed request or unknown op returns `{"error": "..."}`.
 
+## Tab list and HUD *(added in 1.2)*
+
+These operations let a plugin own the tab list header/footer, the names shown in the tab
+list, a shared tab list across servers, boss bars and the sidebar. All text uses `&`
+color codes; `\n` starts a new line where the client supports it (header, footer).
+
+Each `updates` entry names a `"player"`: a name or UUID, or `"*"`.
+
+- `"*"` sets the **defaults**: they apply to every player, including players who join later.
+- A name or UUID sets **overrides** for that one player, which win over the defaults.
+- A field that is **absent** leaves that setting unchanged; `null` means "show nothing"
+  (as a default, or as an override that hides the default for that player).
+- `"reset": true` in a per-player entry first drops all of that player's overrides for
+  that operation (for `bossbar`, only the bar named by `id`), so the defaults apply again.
+  Other fields in the same entry are then applied as new overrides.
+
+**Text fields are templates.** Sweep fills in the placeholders below for the target player
+itself and re-renders every template on its own timer (`refresh_ms`, see `hud_settings`),
+sending packets **only when the result changed**. So a plugin sets a template once (for
+example when a player joins or switches server) and never needs to re-send it to keep ping,
+time or player counts current. Unknown `%...%` tokens are left as they are.
+
+| Placeholder | Value |
+| --- | --- |
+| `%player%`, `%uuid%` | name, UUID |
+| `%server%` | current server |
+| `%online%`, `%max%` | players on the proxy, `max_players` |
+| `%server_online%` | players on the same server |
+| `%ping%` | Sweep's measured ping in ms (`?` before the first) |
+| `%ping_colored%` | the ping prefixed with `&a` (< 80), `&e` (< 150), `&6` (< 300) or `&c` |
+| `%prefix%`, `%suffix%`, `%group%`, `%weight%` | permission meta (empty when unset) |
+| `%time%`, `%date%` | wall clock, formatted with `hud_settings` |
+| `%animation:<name>%` | the current frame of an animation from `hud_settings` |
+
+`order` is a number or a template that renders to one (for example `"%weight%"`).
+
+### `hud_settings`
+
+```json
+{"op": "hud_settings", "refresh_ms": 1000, "utc_offset_minutes": 60,
+ "time_format": "%H:%M:%S", "date_format": "%d/%m/%Y",
+ "animations": {"title": {"interval_ms": 250, "frames": ["&bSWEEP", "&3SWEEP"]}}}
+```
+
+Every field is optional; absent fields keep their value. Defaults: `refresh_ms` 1000
+(minimum 50; templates using an animation are re-rendered at the animation's interval if
+it is shorter), offset 0, `%H:%M:%S`, `%d/%m/%Y`, no animations. Formats support `%H %M
+%S %d %m %Y` and `%%`. Result: `{"ok": true}`.
+
+### `tab`
+
+```json
+{"op": "tab", "updates": [
+  {"player": "Notch", "header": "&bMy Network\n&7Online: 12", "footer": "&7lobby", "display": "&c[Admin] &fNotch", "order": 100}
+]}
+```
+
+- `header` / `footer`: shown at the top/bottom of *this player's* tab list. While set, the
+  backend's header/footer is hidden. `null` clears it (the backend's comes back the next time
+  the backend sends one).
+- `display`: the name shown for *this player* in **everyone's** tab list. `null` clears it.
+- `order`: sort position for this player in everyone's tab list; higher values are listed
+  first. Minecraft 1.21.2+ only (ignored for older clients). `null` clears it.
+
+### `tab_global`
+
+```json
+{"op": "tab_global", "groups": [["lobby", "survival"], ["minigames"]]}
+```
+
+Players on servers in the same group see each other in the tab list even when they are on
+different servers (with their skin, Sweep's measured ping and their `display`). `["*"]` is
+a group containing every server. A server in no group only shows the backend's own list.
+`null` turns it off and removes the extra entries.
+
+### `bossbar`
+
+```json
+{"op": "bossbar", "updates": [
+  {"player": "*", "id": "news", "text": "&eWelcome!", "progress": 1.0, "color": "yellow", "style": "progress"}
+]}
+```
+
+- `id`: the plugin's own name for the bar (several bars per player are allowed).
+- `progress`: `0.0`–`1.0`. `color`: `pink`, `blue`, `red`, `green`, `yellow`, `purple`,
+  `white`. `style`: `progress`, `notched_6`, `notched_10`, `notched_12`, `notched_20`.
+- The first update for an `id` needs `text`; later updates may change any field.
+- `{"player": "...", "id": "...", "remove": true}` removes the bar.
+
+### `sidebar`
+
+```json
+{"op": "sidebar", "updates": [
+  {"player": "Notch", "title": "&b&lMY NETWORK", "lines": ["&7Rank: &cAdmin", "", "&7Server: &flobby"]}
+]}
+```
+
+- Up to 15 `lines`, top to bottom. No score numbers are shown (Minecraft 1.20.3+; on 1.20.2
+  the numbers are visible and lines are cut to 40 characters).
+- While a plugin sidebar is shown, the backend's sidebar is hidden; `"title": null` removes
+  the plugin sidebar and brings the backend's back.
+
+Only one plugin should use each of these features: when two plugins set the same thing, the
+last call wins.
+
 ## Limits
 
 - Each `sweep_init` / `sweep_event` call may use 50 million units of fuel (roughly that
   many instructions); a plugin that runs out is stopped for that call.
 - Memory is capped at 64 MiB per plugin.
-- A trap, timeout or invalid response is logged and treated as "no response". After 5
-  failures in a row the plugin is disabled until Sweep restarts.
+- A trap, timeout or invalid response is logged and treated as "no response". After a
+  trap (including running out of fuel) the plugin's memory may be inconsistent, so Sweep
+  starts a fresh instance of it (calling `sweep_init` again; its in-memory state is lost,
+  its timers and `data_*` values are kept). After 5 failures in a row the plugin is disabled
+  until Sweep restarts.
 - Plugins are loaded at startup. `reload` does not reload plugins.

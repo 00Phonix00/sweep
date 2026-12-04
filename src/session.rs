@@ -1,11 +1,12 @@
 //! A player's connection: handshake, status, login, then relaying between the client
 //! and its current backend, with server switching via the configuration phase.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -19,7 +20,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::admin;
-use crate::auth::{self, KeyPair, Profile};
+use crate::auth::{self, KeyPair, Profile, Property};
 use crate::backend::{self, Player};
 use crate::balance;
 use crate::bungeecord;
@@ -28,6 +29,7 @@ use crate::commands;
 use crate::component::Text;
 use crate::config::Config;
 use crate::console;
+use crate::hud;
 use crate::limits::Limiter;
 use crate::messages;
 use crate::metrics::{Metrics, Snapshot, SwitchKind};
@@ -38,6 +40,7 @@ use crate::plugins::{Event, Host, MessageSide, Plugins};
 use crate::protocol::{Packet, Reader, Writer};
 use crate::proxy_protocol;
 use crate::seamless::{self as swap, EntityMap, LayoutTable, WorldTracker};
+use crate::tab;
 use crate::versions::{self, Ids, p};
 use crate::world::Leftovers;
 
@@ -61,6 +64,20 @@ pub struct Proxy {
     console_tx: mpsc::UnboundedSender<String>,
     console_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
     data_lock: Mutex<()>,
+    looks: tab::Looks,
+    global_groups: std::sync::RwLock<Option<Vec<Vec<String>>>>,
+    /// Last shared tab entry per player, reused while unchanged so sessions can skip it
+    /// by pointer comparison.
+    global_entries: Mutex<HashMap<Uuid, Arc<tab::Entry>>>,
+    global_dirty: AtomicBool,
+    global_active: AtomicBool,
+    ping_dirty: AtomicBool,
+    last_ping_sync: Mutex<Option<Instant>>,
+    hud: Mutex<hud::HudState>,
+    hud_dirty: AtomicBool,
+    hud_interval_ms: AtomicU64,
+    last_hud_render: Mutex<Option<Instant>>,
+    next_session_seq: AtomicU64,
 }
 
 struct TimerEntry {
@@ -74,6 +91,10 @@ struct PlayerEntry {
     addr: SocketAddr,
     protocol: i32,
     server: String,
+    properties: Arc<Vec<Property>>,
+    ping: Arc<AtomicU32>,
+    in_play: Arc<AtomicBool>,
+    session_seq: u64,
     control: mpsc::UnboundedSender<Control>,
 }
 
@@ -93,6 +114,17 @@ pub enum Control {
         data: Vec<u8>,
         to_server: bool,
     },
+    TabHeaderFooter {
+        header: Option<Text>,
+        footer: Option<Text>,
+    },
+    LookChanged(Uuid, tab::Look),
+    TabGlobal(Vec<Arc<tab::Entry>>),
+    BossBar {
+        key: String,
+        bar: Option<tab::Bar>,
+    },
+    Sidebar(Option<(Text, Vec<Text>)>),
 }
 
 impl Proxy {
@@ -118,6 +150,18 @@ impl Proxy {
             console_tx,
             console_rx: Mutex::new(Some(console_rx)),
             data_lock: Mutex::new(()),
+            looks: tab::Looks::default(),
+            global_groups: std::sync::RwLock::new(None),
+            global_entries: Mutex::new(HashMap::new()),
+            global_dirty: AtomicBool::new(false),
+            global_active: AtomicBool::new(false),
+            ping_dirty: AtomicBool::new(false),
+            last_ping_sync: Mutex::new(None),
+            hud: Mutex::new(hud::HudState::default()),
+            hud_dirty: AtomicBool::new(false),
+            hud_interval_ms: AtomicU64::new(hud::DEFAULT_REFRESH_MS),
+            last_hud_render: Mutex::new(None),
+            next_session_seq: AtomicU64::new(1),
         })
     }
 
@@ -162,15 +206,18 @@ impl Proxy {
         Ok(warnings)
     }
 
-    /// Spawns background tasks for plugin timers and queued plugin console commands.
+    /// Spawns background tasks for plugin timers, global tab list, and queued plugin console commands.
     pub fn spawn_background(self: &Arc<Self>) {
         let timer_proxy = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut interval = tokio::time::interval(Duration::from_millis(50));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                timer_proxy.tick_timers(Instant::now());
+                let now = Instant::now();
+                timer_proxy.tick_timers(now);
+                timer_proxy.tick_hud(now);
+                timer_proxy.tick_global(now);
             }
         });
 
@@ -459,21 +506,570 @@ impl Proxy {
             Err(e) => serde_json::json!({"error": format!("write data failed: {e}")}),
         }
     }
+
+    pub fn mark_global_dirty(&self) {
+        self.global_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn mark_ping_dirty(&self) {
+        self.ping_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn mark_hud_dirty(&self) {
+        self.hud_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn tick_hud(&self, now: Instant) {
+        let dirty = self.hud_dirty.swap(false, Ordering::AcqRel);
+        let interval_ms = self
+            .hud_interval_ms
+            .load(Ordering::Acquire)
+            .max(hud::MIN_REFRESH_MS);
+        let due = if dirty {
+            true
+        } else {
+            let last = *self.last_hud_render.lock().unwrap();
+            let threshold = Duration::from_millis(interval_ms.saturating_sub(5));
+            last.is_none_or(|t| now.saturating_duration_since(t) >= threshold)
+        };
+        if !due {
+            return;
+        }
+
+        if self.hud.lock().unwrap().is_idle() {
+            *self.last_hud_render.lock().unwrap() = Some(now);
+            return;
+        }
+
+        struct Snap {
+            uuid: Uuid,
+            session_seq: u64,
+            name: String,
+            server: String,
+            ping: Option<u32>,
+            in_play: bool,
+            control: mpsc::UnboundedSender<Control>,
+        }
+
+        let (online_count, server_counts, snaps): (usize, HashMap<String, usize>, Vec<Snap>) = {
+            let players = self.players.lock().unwrap();
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut list = Vec::with_capacity(players.len());
+            for (&uuid, p) in players.iter() {
+                if !p.server.is_empty() {
+                    *counts.entry(p.server.clone()).or_insert(0) += 1;
+                }
+                list.push(Snap {
+                    uuid,
+                    session_seq: p.session_seq,
+                    name: p.name.clone(),
+                    server: p.server.clone(),
+                    ping: match p.ping.load(Ordering::Relaxed) {
+                        u32::MAX => None,
+                        v => Some(v),
+                    },
+                    in_play: p.in_play.load(Ordering::Acquire),
+                    control: p.control.clone(),
+                });
+            }
+            (players.len(), counts, list)
+        };
+
+        struct PlayMeta {
+            uuid_str: String,
+            meta: crate::perms::Meta,
+        }
+
+        let mut in_play_indices = Vec::new();
+        let mut play_metas = Vec::new();
+        for (idx, s) in snaps.iter().enumerate() {
+            if !s.in_play {
+                continue;
+            }
+            let srv = (!s.server.is_empty()).then_some(s.server.as_str());
+            let meta = self
+                .perms
+                .meta(s.uuid, srv)
+                .unwrap_or_else(|| crate::perms::Meta {
+                    group: crate::perms::DEFAULT_GROUP.to_string(),
+                    prefix: None,
+                    suffix: None,
+                    weight: 0,
+                });
+            in_play_indices.push(idx);
+            play_metas.push(PlayMeta {
+                uuid_str: s.uuid.to_string(),
+                meta,
+            });
+        }
+
+        let max_players = self.cfg().max_players.max(0) as usize;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let changes: Vec<(usize, hud::RenderedActions)> = {
+            let server_online: HashMap<&str, usize> = server_counts
+                .iter()
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect();
+            let inputs: Vec<hud::PlayerRenderInput<'_>> = in_play_indices
+                .iter()
+                .zip(play_metas.iter())
+                .map(|(&snap_idx, pm)| {
+                    let s = &snaps[snap_idx];
+                    hud::PlayerRenderInput {
+                        uuid: s.uuid,
+                        session_seq: s.session_seq,
+                        ctx: hud::PlayerContext {
+                            name: &s.name,
+                            uuid: &pm.uuid_str,
+                            server: &s.server,
+                            ping: s.ping,
+                            prefix: pm.meta.prefix.as_deref().unwrap_or(""),
+                            suffix: pm.meta.suffix.as_deref().unwrap_or(""),
+                            group: &pm.meta.group,
+                            weight: pm.meta.weight,
+                        },
+                    }
+                })
+                .collect();
+            let mut hud = self.hud.lock().unwrap();
+            hud.render_all(online_count, max_players, server_online, now_ms, &inputs)
+        };
+
+        *self.last_hud_render.lock().unwrap() = Some(now);
+
+        let mut sends: Vec<(mpsc::UnboundedSender<Control>, Control)> = Vec::new();
+        let mut look_updates: Vec<(Uuid, tab::Look)> = Vec::new();
+
+        for (in_play_pos, actions) in changes {
+            let s = &snaps[in_play_indices[in_play_pos]];
+            if let Some((header, footer)) = actions.header_footer {
+                sends.push((
+                    s.control.clone(),
+                    Control::TabHeaderFooter { header, footer },
+                ));
+            }
+            if let Some(look) = actions.look {
+                look_updates.push((s.uuid, look));
+            }
+            for (key, bar) in actions.bars {
+                sends.push((s.control.clone(), Control::BossBar { key, bar }));
+            }
+            if let Some(sb) = actions.sidebar {
+                sends.push((s.control.clone(), Control::Sidebar(sb)));
+            }
+        }
+
+        for (uuid, look) in look_updates {
+            if self.looks.set(uuid, look.clone()) {
+                self.mark_global_dirty();
+                for s in &snaps {
+                    sends.push((s.control.clone(), Control::LookChanged(uuid, look.clone())));
+                }
+            }
+        }
+
+        for (tx, msg) in sends {
+            let _ = tx.send(msg);
+        }
+    }
+
+    pub fn tick_global(&self, now: Instant) {
+        let dirty = self.global_dirty.swap(false, Ordering::AcqRel);
+        let ping_due = if self.ping_dirty.load(Ordering::Acquire) {
+            let last = *self.last_ping_sync.lock().unwrap();
+            // Ping-only changes refresh the shared tab list every 5 s (vanilla: 30 s).
+            last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+        } else {
+            false
+        };
+        if !dirty && !ping_due {
+            return;
+        }
+        if self.ping_dirty.swap(false, Ordering::AcqRel) {
+            *self.last_ping_sync.lock().unwrap() = Some(now);
+        }
+
+        let groups = self.global_groups.read().unwrap().clone();
+        let Some(groups) = groups.filter(|g| !g.is_empty()) else {
+            if self.global_active.swap(false, Ordering::AcqRel) {
+                let controls: Vec<mpsc::UnboundedSender<Control>> = self
+                    .players
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|p| p.control.clone())
+                    .collect();
+                for tx in controls {
+                    let _ = tx.send(Control::TabGlobal(Vec::new()));
+                }
+            }
+            return;
+        };
+        self.global_active.store(true, Ordering::Release);
+
+        struct SnapshotPlayer {
+            uuid: Uuid,
+            name: String,
+            server: String,
+            properties: Arc<Vec<Property>>,
+            ping: u32,
+            control: mpsc::UnboundedSender<Control>,
+        }
+
+        struct Viewer {
+            uuid: Uuid,
+            server: String,
+            entry: Arc<tab::Entry>,
+            control: mpsc::UnboundedSender<Control>,
+        }
+
+        let snapshot: Vec<SnapshotPlayer> = {
+            let players = self.players.lock().unwrap();
+            players
+                .iter()
+                .filter(|(_, p)| p.in_play.load(Ordering::Acquire) && !p.server.is_empty())
+                .map(|(uuid, p)| SnapshotPlayer {
+                    uuid: *uuid,
+                    name: p.name.clone(),
+                    server: p.server.clone(),
+                    properties: Arc::clone(&p.properties),
+                    ping: p.ping.load(Ordering::Relaxed),
+                    control: p.control.clone(),
+                })
+                .collect()
+        };
+
+        let mut cache = self.global_entries.lock().unwrap();
+        let viewers: Vec<Viewer> = snapshot
+            .into_iter()
+            .map(|p| {
+                let look = self.looks.get(p.uuid).unwrap_or_default();
+                let latency = if p.ping == u32::MAX {
+                    0
+                } else {
+                    p.ping.min(i32::MAX as u32) as i32
+                };
+                let fresh = tab::Entry {
+                    uuid: p.uuid,
+                    name: p.name,
+                    properties: p.properties,
+                    latency,
+                    look,
+                };
+                let entry = match cache.get(&p.uuid) {
+                    Some(old) if **old == fresh => Arc::clone(old),
+                    _ => {
+                        let e = Arc::new(fresh);
+                        cache.insert(p.uuid, Arc::clone(&e));
+                        e
+                    }
+                };
+                Viewer {
+                    uuid: p.uuid,
+                    server: p.server,
+                    entry,
+                    control: p.control,
+                }
+            })
+            .collect();
+        let online: std::collections::HashSet<Uuid> = viewers.iter().map(|v| v.uuid).collect();
+        cache.retain(|uuid, _| online.contains(uuid));
+        drop(cache);
+
+        for viewer in &viewers {
+            let wanted: Vec<Arc<tab::Entry>> = viewers
+                .iter()
+                .filter(|other| {
+                    other.uuid != viewer.uuid
+                        && shares_group(&groups, &viewer.server, &other.server)
+                })
+                .map(|other| Arc::clone(&other.entry))
+                .collect();
+            let _ = viewer.control.send(Control::TabGlobal(wanted));
+        }
+    }
+
+    fn plugin_config(&self, plugin: &str, default_toml: &str) -> Value {
+        let _guard = self.data_lock.lock().unwrap();
+        let path = self.plugins_dir().join(format!("{plugin}.toml"));
+        let text = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent()
+                    && let Err(e) = std::fs::create_dir_all(parent)
+                {
+                    return err_json(&format!("create config dir failed: {e}"));
+                }
+                if let Err(e) = std::fs::write(&path, default_toml) {
+                    return err_json(&format!("write config failed: {e}"));
+                }
+                default_toml.to_string()
+            }
+            Err(e) => return err_json(&format!("read config failed: {e}")),
+        };
+        let parsed: toml::Value = match toml::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => return err_json(&format!("parse config failed: {e}")),
+        };
+        match toml_to_json(parsed) {
+            Ok(v) => v,
+            Err(msg) => err_json(msg),
+        }
+    }
+
+    fn make_player_json(
+        &self,
+        uuid: Uuid,
+        name: &str,
+        ip: &str,
+        server: Option<&str>,
+        protocol: i32,
+        ping_raw: u32,
+    ) -> Value {
+        let srv = server.filter(|s| !s.is_empty());
+        let meta = self
+            .perms
+            .meta(uuid, srv)
+            .unwrap_or_else(|| crate::perms::Meta {
+                group: crate::perms::DEFAULT_GROUP.to_string(),
+                prefix: None,
+                suffix: None,
+                weight: 0,
+            });
+        let ping = (ping_raw != u32::MAX).then_some(ping_raw);
+        serde_json::json!({
+            "uuid": uuid.to_string(),
+            "name": name,
+            "ip": ip,
+            "server": srv,
+            "protocol": protocol,
+            "ping": ping,
+            "group": meta.group,
+            "prefix": meta.prefix,
+            "suffix": meta.suffix,
+            "weight": meta.weight,
+        })
+    }
+
+    fn resolve_target(
+        &self,
+        players: &HashMap<Uuid, PlayerEntry>,
+        target: &hud::TargetPlayer,
+    ) -> hud::ResolvedTarget {
+        match target {
+            hud::TargetPlayer::All => hud::ResolvedTarget::All(players.len()),
+            hud::TargetPlayer::One(name) => {
+                let found = if let Ok(uuid) = Uuid::parse_str(name) {
+                    players.get(&uuid).map(|p| (uuid, p.session_seq))
+                } else {
+                    players
+                        .iter()
+                        .find(|(_, p)| p.name.eq_ignore_ascii_case(name))
+                        .map(|(&u, p)| (u, p.session_seq))
+                };
+                hud::ResolvedTarget::One(found)
+            }
+        }
+    }
+
+    fn op_tab(&self, request: &Value) -> Value {
+        let Some(arr) = request.get("updates").and_then(Value::as_array) else {
+            return err_json("missing 'updates' array");
+        };
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            match hud::parse_tab_update(item) {
+                Ok(u) => parsed.push(u),
+                Err(msg) => return err_json(&msg),
+            }
+        }
+
+        let resolved: Vec<(hud::ParsedTabUpdate, hud::ResolvedTarget)> = {
+            let players = self.players.lock().unwrap();
+            parsed
+                .into_iter()
+                .map(|u| {
+                    let target = self.resolve_target(&players, &u.player);
+                    (u, target)
+                })
+                .collect()
+        };
+
+        let (updated, interval_ms) = {
+            let mut hud = self.hud.lock().unwrap();
+            let updated = hud.apply_tab(&resolved);
+            let interval_ms = hud.effective_refresh_ms();
+            (updated, interval_ms)
+        };
+        self.hud_interval_ms.store(interval_ms, Ordering::Release);
+        self.mark_hud_dirty();
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
+    fn op_tab_global(&self, request: &Value) -> Value {
+        let Some(raw_groups) = request.get("groups") else {
+            return err_json("missing 'groups'");
+        };
+        let next = if raw_groups.is_null() {
+            None
+        } else {
+            let Some(outer) = raw_groups.as_array() else {
+                return err_json("'groups' must be an array or null");
+            };
+            let mut groups = Vec::with_capacity(outer.len());
+            for g in outer {
+                let Some(inner) = g.as_array() else {
+                    return err_json("each group must be an array of server names");
+                };
+                let mut names = Vec::with_capacity(inner.len());
+                for s in inner {
+                    let Some(name) = s.as_str() else {
+                        return err_json("server name in 'groups' must be a string");
+                    };
+                    names.push(name.to_string());
+                }
+                groups.push(names);
+            }
+            if groups.is_empty() {
+                None
+            } else {
+                Some(groups)
+            }
+        };
+
+        let changed = {
+            let mut guard = self.global_groups.write().unwrap();
+            if *guard != next {
+                *guard = next;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.mark_global_dirty();
+        }
+        serde_json::json!({"ok": true})
+    }
+
+    fn op_bossbar(&self, plugin: &str, request: &Value) -> Value {
+        let Some(arr) = request.get("updates").and_then(Value::as_array) else {
+            return err_json("missing 'updates' array");
+        };
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            match hud::parse_bossbar_update(item) {
+                Ok(u) => parsed.push(u),
+                Err(msg) => return err_json(&msg),
+            }
+        }
+
+        let resolved: Vec<(hud::ParsedBossBarUpdate, hud::ResolvedTarget)> = {
+            let players = self.players.lock().unwrap();
+            parsed
+                .into_iter()
+                .map(|u| {
+                    let target = self.resolve_target(&players, &u.player);
+                    (u, target)
+                })
+                .collect()
+        };
+
+        let (updated, interval_ms) = {
+            let mut hud = self.hud.lock().unwrap();
+            let updated = match hud.apply_bossbar(plugin, &resolved) {
+                Ok(n) => n,
+                Err(msg) => return err_json(&msg),
+            };
+            let interval_ms = hud.effective_refresh_ms();
+            (updated, interval_ms)
+        };
+        self.hud_interval_ms.store(interval_ms, Ordering::Release);
+        self.mark_hud_dirty();
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
+    fn op_sidebar(&self, request: &Value) -> Value {
+        let Some(arr) = request.get("updates").and_then(Value::as_array) else {
+            return err_json("missing 'updates' array");
+        };
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            match hud::parse_sidebar_update(item) {
+                Ok(u) => parsed.push(u),
+                Err(msg) => return err_json(&msg),
+            }
+        }
+
+        let resolved: Vec<(hud::ParsedSidebarUpdate, hud::ResolvedTarget)> = {
+            let players = self.players.lock().unwrap();
+            parsed
+                .into_iter()
+                .map(|u| {
+                    let target = self.resolve_target(&players, &u.player);
+                    (u, target)
+                })
+                .collect()
+        };
+
+        let (updated, interval_ms) = {
+            let mut hud = self.hud.lock().unwrap();
+            let updated = match hud.apply_sidebar(&resolved) {
+                Ok(n) => n,
+                Err(msg) => return err_json(&msg),
+            };
+            let interval_ms = hud.effective_refresh_ms();
+            (updated, interval_ms)
+        };
+        self.hud_interval_ms.store(interval_ms, Ordering::Release);
+        self.mark_hud_dirty();
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
+    fn op_hud_settings(&self, request: &Value) -> Value {
+        let interval_ms = {
+            let mut hud = self.hud.lock().unwrap();
+            if let Err(msg) = hud.settings.apply_json(request) {
+                return err_json(&msg);
+            }
+            hud.effective_refresh_ms()
+        };
+        self.hud_interval_ms.store(interval_ms, Ordering::Release);
+        self.mark_hud_dirty();
+        serde_json::json!({"ok": true})
+    }
 }
 
-fn make_player_json(
-    uuid: Uuid,
-    name: &str,
-    ip: &str,
-    server: Option<&str>,
-    protocol: i32,
-) -> Value {
-    serde_json::json!({
-        "uuid": uuid.to_string(),
-        "name": name,
-        "ip": ip,
-        "server": server.filter(|s| !s.is_empty()),
-        "protocol": protocol,
+fn shares_group(groups: &[Vec<String>], a: &str, b: &str) -> bool {
+    let matches = |group: &[String], srv: &str| group.iter().any(|s| s == "*" || s == srv);
+    groups.iter().any(|g| matches(g, a) && matches(g, b))
+}
+
+fn toml_to_json(v: toml::Value) -> Result<Value, &'static str> {
+    Ok(match v {
+        toml::Value::String(s) => Value::String(s),
+        toml::Value::Integer(i) => Value::Number(i.into()),
+        toml::Value::Float(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .ok_or("non-finite float in config")?,
+        toml::Value::Boolean(b) => Value::Bool(b),
+        toml::Value::Datetime(dt) => Value::String(dt.to_string()),
+        toml::Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(toml_to_json)
+                .collect::<Result<_, _>>()?,
+        ),
+        toml::Value::Table(tbl) => {
+            let mut map = serde_json::Map::with_capacity(tbl.len());
+            for (k, val) in tbl {
+                map.insert(k, toml_to_json(val)?);
+            }
+            Value::Object(map)
+        }
     })
 }
 
@@ -488,13 +1084,26 @@ impl Host for Proxy {
         };
         match op {
             "players" => {
-                let list: Vec<Value> = self
+                let snapshot: Vec<(Uuid, String, String, String, i32, u32)> = self
                     .players
                     .lock()
                     .unwrap()
                     .iter()
                     .map(|(uuid, p)| {
-                        make_player_json(*uuid, &p.name, &p.ip, Some(&p.server), p.protocol)
+                        (
+                            *uuid,
+                            p.name.clone(),
+                            p.ip.clone(),
+                            p.server.clone(),
+                            p.protocol,
+                            p.ping.load(Ordering::Relaxed),
+                        )
+                    })
+                    .collect();
+                let list: Vec<Value> = snapshot
+                    .into_iter()
+                    .map(|(uuid, name, ip, server, protocol, ping)| {
+                        self.make_player_json(uuid, &name, &ip, Some(&server), protocol, ping)
                     })
                     .collect();
                 Value::Array(list)
@@ -504,7 +1113,7 @@ impl Host for Proxy {
                     return err_json("missing 'name'");
                 };
                 let parsed_uuid = Uuid::parse_str(target).ok();
-                {
+                let found_online = {
                     let players = self.players.lock().unwrap();
                     let found = if let Some(uuid) = parsed_uuid {
                         players.get(&uuid).map(|p| (uuid, p))
@@ -514,21 +1123,36 @@ impl Host for Proxy {
                             .find(|(_, p)| p.name.eq_ignore_ascii_case(target))
                             .map(|(u, p)| (*u, p))
                     };
-                    if let Some((uuid, p)) = found {
-                        return make_player_json(uuid, &p.name, &p.ip, Some(&p.server), p.protocol);
-                    }
-                }
-                let joining = self.joining.lock().unwrap();
-                let found = if let Some(uuid) = parsed_uuid {
-                    joining.get(&uuid).map(|j| (uuid, j))
-                } else {
-                    joining
-                        .iter()
-                        .find(|(_, j)| j.name.eq_ignore_ascii_case(target))
-                        .map(|(u, j)| (*u, j))
+                    found.map(|(uuid, p)| {
+                        (
+                            uuid,
+                            p.name.clone(),
+                            p.ip.clone(),
+                            p.server.clone(),
+                            p.protocol,
+                            p.ping.load(Ordering::Relaxed),
+                        )
+                    })
                 };
-                match found {
-                    Some((uuid, j)) => make_player_json(uuid, &j.name, &j.ip, None, j.protocol),
+                if let Some((uuid, name, ip, server, protocol, ping)) = found_online {
+                    return self.make_player_json(uuid, &name, &ip, Some(&server), protocol, ping);
+                }
+                let found_joining = {
+                    let joining = self.joining.lock().unwrap();
+                    let found = if let Some(uuid) = parsed_uuid {
+                        joining.get(&uuid).map(|j| (uuid, j))
+                    } else {
+                        joining
+                            .iter()
+                            .find(|(_, j)| j.name.eq_ignore_ascii_case(target))
+                            .map(|(u, j)| (*u, j))
+                    };
+                    found.map(|(uuid, j)| (uuid, j.name.clone(), j.ip.clone(), j.protocol))
+                };
+                match found_joining {
+                    Some((uuid, name, ip, protocol)) => {
+                        self.make_player_json(uuid, &name, &ip, None, protocol, u32::MAX)
+                    }
                     None => Value::Null,
                 }
             }
@@ -643,23 +1267,43 @@ impl Host for Proxy {
                 else {
                     return err_json("missing or empty 'id'");
                 };
-                let every = request.get("every_secs");
-                let after = request.get("after_secs");
-                let (secs, repeating) = match (every, after) {
-                    (Some(v), None) => match v.as_u64() {
-                        Some(n) if n >= 1 => (n, true),
-                        _ => return err_json("'every_secs' must be an integer >= 1"),
-                    },
-                    (None, Some(v)) => match v.as_u64() {
-                        Some(n) if n >= 1 => (n, false),
-                        _ => return err_json("'after_secs' must be an integer >= 1"),
-                    },
-                    (Some(_), Some(_)) => {
-                        return err_json("specify either 'every_secs' or 'after_secs'");
+                let specs = [
+                    request
+                        .get("every_secs")
+                        .map(|v| ("every_secs", v, true, false)),
+                    request
+                        .get("after_secs")
+                        .map(|v| ("after_secs", v, false, false)),
+                    request.get("every_ms").map(|v| ("every_ms", v, true, true)),
+                    request
+                        .get("after_ms")
+                        .map(|v| ("after_ms", v, false, true)),
+                ];
+                let present: Vec<_> = specs.into_iter().flatten().collect();
+                let (dur, repeating) = match present.as_slice() {
+                    [(name, val, repeating, is_ms)] => {
+                        let min = if *is_ms { 50 } else { 1 };
+                        let Some(n) = val.as_u64().filter(|&n| n >= min) else {
+                            return err_json(&format!("'{name}' must be an integer >= {min}"));
+                        };
+                        let dur = if *is_ms {
+                            Duration::from_millis(n)
+                        } else {
+                            Duration::from_secs(n)
+                        };
+                        (dur, *repeating)
                     }
-                    (None, None) => return err_json("missing 'every_secs' or 'after_secs'"),
+                    [] => {
+                        return err_json(
+                            "missing 'every_secs', 'after_secs', 'every_ms', or 'after_ms'",
+                        );
+                    }
+                    _ => {
+                        return err_json(
+                            "specify only one of 'every_secs', 'after_secs', 'every_ms', or 'after_ms'",
+                        );
+                    }
                 };
-                let dur = Duration::from_secs(secs);
                 let entry = TimerEntry {
                     due: Instant::now() + dur,
                     interval: repeating.then_some(dur),
@@ -732,6 +1376,29 @@ impl Host for Proxy {
                 };
                 serde_json::json!({"ok": ok})
             }
+            "proxy" => serde_json::json!({
+                "online": self.online(),
+                "max": self.cfg().max_players.max(0),
+                "version": env!("CARGO_PKG_VERSION"),
+            }),
+            "time" => {
+                let unix_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                serde_json::json!({"unix_ms": unix_ms})
+            }
+            "config" => {
+                let Some(default_toml) = request.get("default").and_then(Value::as_str) else {
+                    return err_json("missing 'default'");
+                };
+                self.plugin_config(plugin, default_toml)
+            }
+            "tab" => self.op_tab(request),
+            "tab_global" => self.op_tab_global(request),
+            "bossbar" => self.op_bossbar(plugin, request),
+            "sidebar" => self.op_sidebar(request),
+            "hud_settings" => self.op_hud_settings(request),
             "console" => {
                 if !self.plugins().console_allowed(plugin) {
                     return err_json("console op requires \"console\": true in plugin manifest");
@@ -876,11 +1543,20 @@ impl Drop for PermsGuard<'_> {
 }
 
 /// Removes the player from the online set when the session ends, however it ends.
-struct OnlineGuard<'a>(&'a Proxy, Uuid);
+struct OnlineGuard<'a>(&'a Proxy, Uuid, u64);
 
 impl Drop for OnlineGuard<'_> {
     fn drop(&mut self) {
         self.0.players.lock().unwrap().remove(&self.1);
+        let interval_ms = {
+            let mut hud = self.0.hud.lock().unwrap();
+            hud.remove_player(self.1, self.2);
+            hud.effective_refresh_ms()
+        };
+        self.0.hud_interval_ms.store(interval_ms, Ordering::Release);
+        self.0.looks.remove(self.1);
+        self.0.mark_global_dirty();
+        self.0.mark_hud_dirty();
     }
 }
 
@@ -1093,7 +1769,8 @@ async fn login(
         }
         let perms_guard = PermsGuard(proxy, profile.uuid);
 
-        let login_player = make_player_json(profile.uuid, &profile.name, &ip, None, protocol);
+        let login_player =
+            proxy.make_player_json(profile.uuid, &profile.name, &ip, None, protocol, u32::MAX);
         let login_resp = proxy.plugins().dispatch(
             &Event::Login {
                 player: login_player,
@@ -1107,6 +1784,10 @@ async fn login(
         }
 
         let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let ping = Arc::new(AtomicU32::new(u32::MAX));
+        let in_play = Arc::new(AtomicBool::new(false));
+        let properties = Arc::new(profile.properties.clone());
+        let session_seq = proxy.next_session_seq.fetch_add(1, Ordering::Relaxed);
         let conflict = {
             use std::collections::hash_map::Entry;
             let mut players = proxy.players.lock().unwrap();
@@ -1119,6 +1800,10 @@ async fn login(
                         addr,
                         protocol,
                         server: String::new(),
+                        properties,
+                        ping: ping.clone(),
+                        in_play: in_play.clone(),
+                        session_seq,
                         control: control_tx,
                     });
                     false
@@ -1130,7 +1815,7 @@ async fn login(
             login_disconnect(&mut conn, &messages::already_connected(), protocol).await?;
             return Ok(None);
         }
-        let online_guard = OnlineGuard(proxy, profile.uuid);
+        let online_guard = OnlineGuard(proxy, profile.uuid, session_seq);
         joining_guard.disarm();
 
         let threshold = cfg.compression_threshold;
@@ -1172,13 +1857,16 @@ async fn login(
             profile,
             conn,
             control_rx,
+            ping,
+            in_play,
             perms_guard,
             online_guard,
         )))
     })
     .await?;
 
-    let Some((ids, profile, conn, control_rx, _perms_guard, _online_guard)) = ready else {
+    let Some((ids, profile, conn, control_rx, ping, in_play, _perms_guard, _online_guard)) = ready
+    else {
         return Ok(());
     };
     login_metric.1 = true;
@@ -1232,6 +1920,11 @@ async fn login(
         pending_swap_metric: false,
         can_receive_chat: false,
         pending_messages: Vec::new(),
+        view: tab::View::new(protocol, ids),
+        ping,
+        in_play,
+        keepalives: VecDeque::new(),
+        pending_hud: PendingHud::default(),
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -1383,6 +2076,25 @@ struct Session<'a> {
     can_receive_chat: bool,
     /// Proxy messages queued while the client is not yet in Play on the current backend.
     pending_messages: Vec<Text>,
+    /// Plugin-controlled tab list, boss bars, and sidebar state.
+    view: tab::View,
+    /// Measured keep-alive round-trip time in ms (`u32::MAX` = unknown), shared with `PlayerEntry`.
+    ping: Arc<AtomicU32>,
+    /// Whether this client is currently in PLAY state, shared with `PlayerEntry`.
+    in_play: Arc<AtomicBool>,
+    /// Recent clientbound PLAY keep-alive ids and send timestamps.
+    keepalives: VecDeque<(i64, Instant)>,
+    /// HUD updates received while in Config or Switching, applied once back in Play.
+    pending_hud: PendingHud,
+}
+
+#[derive(Default)]
+struct PendingHud {
+    header_footer: Option<(Option<Text>, Option<Text>)>,
+    bars: HashMap<String, Option<tab::Bar>>,
+    sidebar: Option<Option<(Text, Vec<Text>)>>,
+    global: Option<Vec<Arc<tab::Entry>>>,
+    looks: HashMap<Uuid, tab::Look>,
 }
 
 struct PlayTables {
@@ -1598,7 +2310,87 @@ impl Session<'_> {
                 }
                 Ok(Flow::Continue)
             }
+            Control::TabHeaderFooter { header, footer } => {
+                if self.state == State::Play {
+                    for pkt in self.view.set_header_footer(header, footer) {
+                        self.send_client(&pkt).await?;
+                    }
+                } else {
+                    self.pending_hud.header_footer = Some((header, footer));
+                }
+                Ok(Flow::Continue)
+            }
+            Control::LookChanged(uuid, look) => {
+                if self.state == State::Play {
+                    for pkt in self.view.look_changed(uuid, &look) {
+                        self.send_client(&pkt).await?;
+                    }
+                } else {
+                    self.pending_hud.looks.insert(uuid, look);
+                }
+                Ok(Flow::Continue)
+            }
+            Control::TabGlobal(entries) => {
+                if self.state == State::Play {
+                    for pkt in self.view.set_global(&entries) {
+                        self.send_client(&pkt).await?;
+                    }
+                } else {
+                    self.pending_hud.global = Some(entries);
+                }
+                Ok(Flow::Continue)
+            }
+            Control::BossBar { key, bar } => {
+                if self.state == State::Play {
+                    for pkt in self.view.set_bar(&key, bar) {
+                        self.send_client(&pkt).await?;
+                    }
+                } else {
+                    self.pending_hud.bars.insert(key, bar);
+                }
+                Ok(Flow::Continue)
+            }
+            Control::Sidebar(sb) => {
+                if self.state == State::Play {
+                    for pkt in self.view.set_sidebar(sb) {
+                        self.send_client(&pkt).await?;
+                    }
+                } else {
+                    self.pending_hud.sidebar = Some(sb);
+                }
+                Ok(Flow::Continue)
+            }
         }
+    }
+
+    async fn flush_pending_hud(&mut self) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_hud);
+        if let Some((h, f)) = pending.header_footer {
+            for pkt in self.view.set_header_footer(h, f) {
+                self.send_client(&pkt).await?;
+            }
+        }
+        if let Some(entries) = pending.global {
+            for pkt in self.view.set_global(&entries) {
+                self.send_client(&pkt).await?;
+            }
+        }
+        for (uuid, look) in pending.looks {
+            for pkt in self.view.look_changed(uuid, &look) {
+                self.send_client(&pkt).await?;
+            }
+        }
+        for (key, bar) in pending.bars {
+            for pkt in self.view.set_bar(&key, bar) {
+                self.send_client(&pkt).await?;
+            }
+        }
+        if let Some(sb) = pending.sidebar {
+            for pkt in self.view.set_sidebar(sb) {
+                self.send_client(&pkt).await?;
+            }
+        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- client -> backend
@@ -1629,6 +2421,13 @@ impl Session<'_> {
                     self.state = State::Play;
                     self.client_registries =
                         Some(std::mem::take(&mut self.config_hash).finalize().into());
+                    self.in_play.store(true, Ordering::Release);
+                    self.proxy.mark_global_dirty();
+                    self.proxy.mark_hud_dirty();
+                    for pkt in self.view.after_switch(true) {
+                        self.send_client(&pkt).await?;
+                    }
+                    self.flush_pending_hud().await?;
                 }
             }
             State::Play => {
@@ -1642,8 +2441,23 @@ impl Session<'_> {
                 }
                 if p.id == ids.play_sb_config_ack {
                     self.state = State::Config;
+                    self.in_play.store(false, Ordering::Release);
+                    self.proxy.mark_global_dirty();
                     self.config_hash = Sha256::new();
                     self.world.reset();
+                    self.keepalives.clear();
+                } else if p.id == ids.play_sb_keepalive {
+                    if let Ok(id) = p.reader().i64()
+                        && let Some(pos) = self.keepalives.iter().position(|(k, _)| *k == id)
+                    {
+                        let (_, sent) = self.keepalives.remove(pos).unwrap();
+                        let ms = sent.elapsed().as_millis().min((u32::MAX - 1) as u128) as u32;
+                        let prev = self.ping.swap(ms, Ordering::Relaxed);
+                        self.proxy.mark_ping_dirty();
+                        if prev == u32::MAX {
+                            self.proxy.mark_hud_dirty();
+                        }
+                    }
                 } else if p.id == ids.play_sb_client_info {
                     self.client_info = Some(p.data.clone());
                 } else if p.id == ids.play_sb_signed_command
@@ -1840,7 +2654,35 @@ impl Session<'_> {
                 if self.play_packet_from_backend(&mut p).await? {
                     return Ok(Flow::Continue);
                 }
+                if p.id == self.ids.play_cb_keepalive
+                    && let Ok(id) = p.reader().i64()
+                {
+                    if self.keepalives.len() >= 8 {
+                        self.keepalives.pop_front();
+                    }
+                    self.keepalives.push_back((id, Instant::now()));
+                }
                 self.leftovers.observe(&self.ids, self.player.protocol, &p);
+                match self
+                    .view
+                    .filter_backend(&p, &|uuid| self.proxy.looks.get(uuid))
+                {
+                    tab::Filter::Pass => {}
+                    tab::Filter::Drop => return Ok(Flow::Continue),
+                    tab::Filter::Then(extra) => {
+                        self.send_client(&p).await?;
+                        for pkt in extra {
+                            self.send_client(&pkt).await?;
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                    tab::Filter::Replace(pkts) => {
+                        for pkt in pkts {
+                            self.send_client(&pkt).await?;
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                }
             }
             State::Switching => {}
         }
@@ -2095,12 +2937,16 @@ impl Session<'_> {
     async fn switch_client(&mut self, is_fallback: bool) -> Result<()> {
         self.can_receive_chat = false;
         self.pending_swap_metric = false;
+        self.keepalives.clear();
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
             self.send_client(&p).await?;
         }
         if self.proxy.cfg().seamless_switch {
             match self.seamless().await? {
                 Seamless::Done => {
+                    for pkt in self.view.after_switch(false) {
+                        self.send_client(&pkt).await?;
+                    }
                     // Turn the backend's Login into a world swap, if the client's world allows.
                     self.swap_pending = self.play.is_some() && self.world.dimension.is_some();
                     if is_fallback {
@@ -2125,6 +2971,8 @@ impl Session<'_> {
                 }
             }
         }
+        self.in_play.store(false, Ordering::Release);
+        self.proxy.mark_global_dirty();
         self.proxy.metrics.switch(if is_fallback {
             SwitchKind::Fallback
         } else {
@@ -2273,12 +3121,13 @@ impl Session<'_> {
 
     fn player_json(&self) -> Value {
         let cur = self.current();
-        make_player_json(
+        self.proxy.make_player_json(
             self.player.profile.uuid,
             &self.player.profile.name,
             &self.player.addr.ip().to_string(),
             Some(&cur),
             self.player.protocol,
+            self.ping.load(Ordering::Relaxed),
         )
     }
 
@@ -2438,6 +3287,7 @@ impl Session<'_> {
                 }
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 let lines = admin::perm_command(&self.proxy.perms, &args).await;
+                self.proxy.mark_hud_dirty();
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
                 }
@@ -2648,6 +3498,8 @@ impl Session<'_> {
         {
             entry.server = server;
         }
+        self.proxy.mark_global_dirty();
+        self.proxy.mark_hud_dirty();
     }
 
     /// The backend tracks which chat messages the client has seen; when we swallow a

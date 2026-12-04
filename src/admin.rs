@@ -1,9 +1,11 @@
 //! The `/perm` command (LuckPerms-like), shared by players and the console.
 //! Syntax: docs/permissions.md. Output is plain text lines; callers decide colors.
 
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::perms::{Group, Node, Permissions, User};
+use crate::perms::{DEFAULT_GROUP, Group, Node, Permissions, User, meta};
 
 /// Runs `/perm <args...>` (args without the leading "perm") and returns the lines to
 /// show. Errors (unknown player/group, bad syntax, storage failure) are lines too,
@@ -96,11 +98,22 @@ fn usage_lines() -> Vec<String> {
         "  perm user <player> parent add <group>".into(),
         "  perm user <player> parent remove <group>".into(),
         "  perm user <player> parent set <group>".into(),
+        "  perm user <player> meta info".into(),
+        "  perm user <player> meta setprefix <priority> <text...>".into(),
+        "  perm user <player> meta setsuffix <priority> <text...>".into(),
+        "  perm user <player> meta removeprefix <priority>".into(),
+        "  perm user <player> meta removesuffix <priority>".into(),
         "  perm group <group> create | delete | info".into(),
         "  perm group <group> permission set <node> [true|false] [server=<name>] [expiry=<duration>]".into(),
         "  perm group <group> permission unset <node> [server=<name>]".into(),
         "  perm group <group> parent add <group>".into(),
         "  perm group <group> parent remove <group>".into(),
+        "  perm group <group> setweight <n>".into(),
+        "  perm group <group> meta info".into(),
+        "  perm group <group> meta setprefix <priority> <text...>".into(),
+        "  perm group <group> meta setsuffix <priority> <text...>".into(),
+        "  perm group <group> meta removeprefix <priority>".into(),
+        "  perm group <group> meta removesuffix <priority>".into(),
         "  perm groups".into(),
     ]
 }
@@ -204,7 +217,7 @@ fn cmd_groups(perms: &Permissions, rest: &[&str]) -> Vec<String> {
 
 async fn cmd_user(perms: &Permissions, rest: &[&str]) -> Vec<String> {
     if rest.len() < 2 {
-        return err("usage: perm user <player> <info|permission|parent> ...");
+        return err("usage: perm user <player> <info|permission|parent|meta> ...");
     }
     let player_arg = rest[0];
     let action = rest[1].to_ascii_lowercase();
@@ -232,9 +245,14 @@ async fn cmd_user(perms: &Permissions, rest: &[&str]) -> Vec<String> {
                 return err("usage: perm user <player> parent <add|remove|set> <group>");
             }
         }
+        "meta" => {
+            if let Err(msg) = validate_meta_args(tail, "user <player>") {
+                return err(msg);
+            }
+        }
         other => {
             return err(format!(
-                "unknown user subcommand '{other}'. Expected info, permission, or parent."
+                "unknown user subcommand '{other}'. Expected info, permission, parent, or meta."
             ));
         }
     }
@@ -249,6 +267,7 @@ async fn cmd_user(perms: &Permissions, rest: &[&str]) -> Vec<String> {
         "info" => format_user_info(&user, unix_now()),
         "permission" => run_permission_cmd(perms, Target::User(&user), tail, unix_now()).await,
         "parent" => cmd_user_parent(perms, &user, tail[0], tail[1]).await,
+        "meta" => run_meta_cmd(perms, MetaTarget::User(&user), tail, unix_now()).await,
         _ => unreachable!(),
     }
 }
@@ -317,7 +336,9 @@ async fn cmd_user_parent(
 
 async fn cmd_group(perms: &Permissions, rest: &[&str]) -> Vec<String> {
     if rest.len() < 2 {
-        return err("usage: perm group <group> <create|delete|info|permission|parent> ...");
+        return err(
+            "usage: perm group <group> <create|delete|info|permission|parent|meta|setweight> ...",
+        );
     }
     let group = rest[0].to_ascii_lowercase();
     let action = rest[1].to_ascii_lowercase();
@@ -367,9 +388,50 @@ async fn cmd_group(perms: &Permissions, rest: &[&str]) -> Vec<String> {
             }
             cmd_group_parent(perms, &group, tail[0], tail[1]).await
         }
+        "meta" => {
+            if let Err(msg) = validate_meta_args(tail, "group <group>") {
+                return err(msg);
+            }
+            let Some(grp) = perms.group(&group) else {
+                return err(format!("unknown group {group}."));
+            };
+            run_meta_cmd(perms, MetaTarget::Group(&grp), tail, unix_now()).await
+        }
+        "setweight" => {
+            if tail.len() != 1 {
+                return err("usage: perm group <group> setweight <n>");
+            }
+            let Ok(weight) = tail[0].parse::<i32>() else {
+                return err(format!("invalid weight '{}'.", tail[0]));
+            };
+            cmd_group_setweight(perms, &group, weight).await
+        }
         other => err(format!(
-            "unknown group subcommand '{other}'. Expected create, delete, info, permission, or parent."
+            "unknown group subcommand '{other}'. Expected create, delete, info, permission, parent, meta, or setweight."
         )),
+    }
+}
+
+async fn cmd_group_setweight(perms: &Permissions, group: &str, weight: i32) -> Vec<String> {
+    let Some(grp) = perms.group(group) else {
+        return err(format!("unknown group {group}."));
+    };
+    for node in &grp.nodes {
+        if node.world.is_none()
+            && meta::parse_weight(&node.key).is_some()
+            && let Err(e) = perms
+                .unset_group_node(group, &node.key, node.server.as_deref())
+                .await
+        {
+            return err(format!("{e:#}"));
+        }
+    }
+    match perms
+        .set_group_node(group, Node::new(&format!("weight.{weight}")))
+        .await
+    {
+        Ok(()) => vec![format!("Set weight of group {group} to {weight}.")],
+        Err(e) => err(format!("{e:#}")),
     }
 }
 
@@ -444,6 +506,175 @@ fn validate_permission_args(tail: &[&str], subject_usage: &str) -> Result<(), St
             "unknown permission subcommand '{other}'. Expected set or unset."
         )),
     }
+}
+
+fn validate_meta_args(tail: &[&str], subject_usage: &str) -> Result<(), String> {
+    if tail.is_empty() {
+        return Err(format!(
+            "usage: perm {subject_usage} meta <info|setprefix|setsuffix|removeprefix|removesuffix> ..."
+        ));
+    }
+    let op = tail[0].to_ascii_lowercase();
+    match op.as_str() {
+        "info" => {
+            if !tail[1..].is_empty() {
+                return Err(format!("usage: perm {subject_usage} meta info"));
+            }
+            Ok(())
+        }
+        "setprefix" | "setsuffix" => {
+            if tail.len() < 3 {
+                return Err(format!(
+                    "usage: perm {subject_usage} meta {op} <priority> <text...>"
+                ));
+            }
+            tail[1]
+                .parse::<i32>()
+                .map(|_| ())
+                .map_err(|_| format!("invalid priority '{}'.", tail[1]))
+        }
+        "removeprefix" | "removesuffix" => {
+            if tail.len() != 2 {
+                return Err(format!("usage: perm {subject_usage} meta {op} <priority>"));
+            }
+            tail[1]
+                .parse::<i32>()
+                .map(|_| ())
+                .map_err(|_| format!("invalid priority '{}'.", tail[1]))
+        }
+        other => Err(format!(
+            "unknown meta subcommand '{other}'. Expected info, setprefix, setsuffix, removeprefix, or removesuffix."
+        )),
+    }
+}
+
+enum MetaTarget<'a> {
+    User(&'a User),
+    Group(&'a Group),
+}
+
+impl MetaTarget<'_> {
+    fn nodes(&self) -> &[Node] {
+        match self {
+            Self::User(u) => &u.nodes,
+            Self::Group(g) => &g.nodes,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::User(u) => u.username.clone(),
+            Self::Group(g) => format!("group {}", g.name),
+        }
+    }
+}
+
+async fn run_meta_cmd(
+    perms: &Permissions,
+    target: MetaTarget<'_>,
+    tail: &[&str],
+    now: i64,
+) -> Vec<String> {
+    let op = tail[0].to_ascii_lowercase();
+    let label = target.label();
+
+    match op.as_str() {
+        "info" => match target {
+            MetaTarget::User(u) => {
+                let groups: HashMap<String, Group> = perms
+                    .groups()
+                    .into_iter()
+                    .map(|g| (g.name.clone(), g))
+                    .collect();
+                format_user_meta_info(u, &groups, now)
+            }
+            MetaTarget::Group(g) => format_group_meta_info(g, now),
+        },
+        "setprefix" | "setsuffix" => {
+            let kind = if op == "setprefix" {
+                "prefix"
+            } else {
+                "suffix"
+            };
+            let priority: i32 = tail[1].parse().expect("validated priority");
+            let text = parse_meta_text(&tail[2..]);
+
+            if let Err(e) = remove_global_chat_meta(perms, &target, kind, priority).await {
+                return err(format!("{e:#}"));
+            }
+
+            let key = meta::chat_meta_key(kind, priority, &text);
+            let node = Node {
+                key,
+                value: true,
+                server: None,
+                world: None,
+                expiry: None,
+            };
+            let res = match target {
+                MetaTarget::User(u) => perms.set_user_node(u.uuid, node).await,
+                MetaTarget::Group(g) => perms.set_group_node(&g.name, node).await,
+            };
+            match res {
+                Ok(()) => vec![format!(
+                    "Set {kind} (priority {priority}) for {label} to \"{text}\"."
+                )],
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        "removeprefix" | "removesuffix" => {
+            let kind = if op == "removeprefix" {
+                "prefix"
+            } else {
+                "suffix"
+            };
+            let priority: i32 = tail[1].parse().expect("validated priority");
+            match remove_global_chat_meta(perms, &target, kind, priority).await {
+                Ok(true) => vec![format!(
+                    "Removed {kind} (priority {priority}) from {label}."
+                )],
+                Ok(false) => err(format!(
+                    "{label} does not have a {kind} with priority {priority}."
+                )),
+                Err(e) => err(format!("{e:#}")),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn remove_global_chat_meta(
+    perms: &Permissions,
+    target: &MetaTarget<'_>,
+    kind: &str,
+    priority: i32,
+) -> anyhow::Result<bool> {
+    let matching_keys: Vec<String> = target
+        .nodes()
+        .iter()
+        .filter(|n| n.server.is_none() && n.world.is_none())
+        .filter(|n| meta::parse_chat_meta(kind, &n.key).is_some_and(|(p, _)| p == priority))
+        .map(|n| n.key.clone())
+        .collect();
+
+    let mut removed = false;
+    for key in matching_keys {
+        let did = match target {
+            MetaTarget::User(u) => perms.unset_user_node(u.uuid, &key, None).await?,
+            MetaTarget::Group(g) => perms.unset_group_node(&g.name, &key, None).await?,
+        };
+        removed |= did;
+    }
+    Ok(removed)
+}
+
+fn parse_meta_text(args: &[&str]) -> String {
+    let joined = args.join(" ");
+    joined
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::to_string)
+        .unwrap_or(joined)
 }
 
 enum Target<'a> {
@@ -566,6 +797,153 @@ fn append_nodes_info(lines: &mut Vec<String>, nodes: &[Node], now: i64) {
     }
 }
 
+fn format_user_meta_info(user: &User, groups: &HashMap<String, Group>, now: i64) -> Vec<String> {
+    let primary = if user.primary_group.is_empty() {
+        DEFAULT_GROUP
+    } else {
+        user.primary_group.as_str()
+    };
+    let weight = groups
+        .get(&primary.to_ascii_lowercase())
+        .map(|g| meta::group_weight(g, None, now))
+        .unwrap_or(0);
+
+    let mut lines = vec![
+        format!("User: {} ({})", user.username, user.uuid),
+        format!("Primary group: {primary}"),
+        format!("Weight: {weight}"),
+    ];
+
+    let mut holders: Vec<(Option<&str>, &[Node])> = Vec::new();
+    holders.push((None, &user.nodes));
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    enqueue_inherited(&user.nodes, now, &mut visited, &mut queue);
+
+    while let Some(group_name) = queue.pop_front() {
+        if let Some(group) = groups.get(&group_name) {
+            holders.push((Some(group.name.as_str()), &group.nodes));
+            enqueue_inherited(&group.nodes, now, &mut visited, &mut queue);
+        }
+    }
+
+    append_meta_entries(&mut lines, &holders, now);
+    lines
+}
+
+fn format_group_meta_info(group: &Group, now: i64) -> Vec<String> {
+    let weight = meta::group_weight(group, None, now);
+    let mut lines = vec![
+        format!("Group: {}", group.name),
+        format!("Weight: {weight}"),
+    ];
+    append_meta_entries(&mut lines, &[(None, &group.nodes)], now);
+    lines
+}
+
+fn enqueue_inherited(
+    nodes: &[Node],
+    now: i64,
+    visited: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    for node in nodes {
+        if node.value
+            && !node.is_expired(now)
+            && node.world.is_none()
+            && let Some(group) = node.group()
+        {
+            let lower = group.to_lowercase();
+            if visited.insert(lower.clone()) {
+                queue.push_back(lower);
+            }
+        }
+    }
+}
+
+struct MetaEntry<'a> {
+    prio: i32,
+    text: String,
+    node: &'a Node,
+    source: Option<&'a str>,
+    holder_order: usize,
+}
+
+fn append_meta_entries(lines: &mut Vec<String>, holders: &[(Option<&str>, &[Node])], now: i64) {
+    let mut prefixes = Vec::new();
+    let mut suffixes = Vec::new();
+
+    for (holder_order, (source, nodes)) in holders.iter().enumerate() {
+        for node in *nodes {
+            if let Some((prio, text)) = meta::parse_chat_meta("prefix", &node.key) {
+                prefixes.push(MetaEntry {
+                    prio,
+                    text,
+                    node,
+                    source: *source,
+                    holder_order,
+                });
+            } else if let Some((prio, text)) = meta::parse_chat_meta("suffix", &node.key) {
+                suffixes.push(MetaEntry {
+                    prio,
+                    text,
+                    node,
+                    source: *source,
+                    holder_order,
+                });
+            }
+        }
+    }
+
+    append_meta_section(lines, "Prefixes", prefixes, now);
+    append_meta_section(lines, "Suffixes", suffixes, now);
+}
+
+fn append_meta_section(
+    lines: &mut Vec<String>,
+    heading: &str,
+    mut entries: Vec<MetaEntry<'_>>,
+    now: i64,
+) {
+    if entries.is_empty() {
+        lines.push(format!("{heading}: none"));
+        return;
+    }
+    entries.sort_by(|a, b| {
+        (Reverse(a.prio), a.holder_order, a.text.as_str()).cmp(&(
+            Reverse(b.prio),
+            b.holder_order,
+            b.text.as_str(),
+        ))
+    });
+    lines.push(format!("{heading}:"));
+    for entry in &entries {
+        lines.push(format_meta_entry_line(entry, now));
+    }
+}
+
+fn format_meta_entry_line(entry: &MetaEntry<'_>, now: i64) -> String {
+    let mut extra = Vec::new();
+    if !entry.node.value {
+        extra.push("false".to_string());
+    }
+    extra.extend(node_context_parts(entry.node, now));
+    if let Some(source) = entry.source {
+        extra.push(format!("inherited from {source}"));
+    }
+    if extra.is_empty() {
+        format!("  {}: \"{}\"", entry.prio, entry.text)
+    } else {
+        format!(
+            "  {}: \"{}\" ({})",
+            entry.prio,
+            entry.text,
+            extra.join(", ")
+        )
+    }
+}
+
 fn node_context_parts(node: &Node, now: i64) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(server) = &node.server {
@@ -624,9 +1002,10 @@ fn suggest_user(
 ) -> Vec<String> {
     match prev.len() {
         0 => filter_prefix(online.iter().map(String::as_str), prefix),
-        1 => filter_prefix(["info", "permission", "parent"], prefix),
+        1 => filter_prefix(["info", "permission", "parent", "meta"], prefix),
         _ => match prev[1].to_ascii_lowercase().as_str() {
             "permission" => suggest_permission(&prev[2..], prefix),
+            "meta" => suggest_meta(&prev[2..], prefix),
             "parent" if prev.len() == 2 => filter_prefix(["add", "remove", "set"], prefix),
             "parent"
                 if prev.len() == 3
@@ -649,9 +1028,21 @@ fn suggest_group(
 ) -> Vec<String> {
     match prev.len() {
         0 => filter_prefix(group_names(), prefix),
-        1 => filter_prefix(["create", "delete", "info", "permission", "parent"], prefix),
+        1 => filter_prefix(
+            [
+                "create",
+                "delete",
+                "info",
+                "permission",
+                "parent",
+                "meta",
+                "setweight",
+            ],
+            prefix,
+        ),
         _ => match prev[1].to_ascii_lowercase().as_str() {
             "permission" => suggest_permission(&prev[2..], prefix),
+            "meta" => suggest_meta(&prev[2..], prefix),
             "parent" if prev.len() == 2 => filter_prefix(["add", "remove"], prefix),
             "parent"
                 if prev.len() == 3
@@ -661,6 +1052,23 @@ fn suggest_group(
             }
             _ => Vec::new(),
         },
+    }
+}
+
+fn suggest_meta(prev: &[&str], prefix: &str) -> Vec<String> {
+    if prev.is_empty() {
+        filter_prefix(
+            [
+                "info",
+                "setprefix",
+                "setsuffix",
+                "removeprefix",
+                "removesuffix",
+            ],
+            prefix,
+        )
+    } else {
+        Vec::new()
     }
 }
 
@@ -930,8 +1338,31 @@ mod tests {
         );
         assert_eq!(
             suggest_with(groups, &online, &["group", "staff", ""]),
-            vec!["create", "delete", "info", "permission", "parent"]
+            vec![
+                "create",
+                "delete",
+                "info",
+                "permission",
+                "parent",
+                "meta",
+                "setweight"
+            ]
         );
+        assert_eq!(
+            suggest_with(groups, &online, &["user", "Notch", "meta", ""]),
+            vec![
+                "info",
+                "setprefix",
+                "setsuffix",
+                "removeprefix",
+                "removesuffix"
+            ]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["group", "staff", "meta", "set"]),
+            vec!["setprefix", "setsuffix"]
+        );
+        assert!(suggest_with(groups, &online, &["group", "staff", "setweight", ""]).is_empty());
         assert_eq!(
             suggest_with(groups, &online, &["group", "staff", "parent", ""]),
             vec!["add", "remove"]
@@ -1098,5 +1529,152 @@ mod tests {
             perm_command(&perms, &["group", "staff", "delete"]).await,
             vec!["Deleted group staff."]
         );
+    }
+
+    #[tokio::test]
+    async fn e2e_meta_and_setweight() {
+        let (dir, perms) = open_temp_perms().await;
+        let uuid = Uuid::new_v4();
+        perms.load_user(uuid, "Notch").await.unwrap();
+
+        assert_eq!(
+            perm_command(&perms, &["group", "admin", "create"]).await,
+            vec!["Created group admin."]
+        );
+        assert_eq!(
+            perm_command(&perms, &["group", "admin", "setweight", "100"]).await,
+            vec!["Set weight of group admin to 100."]
+        );
+        // Setting a new weight replaces any previous weight.* node on the group.
+        assert_eq!(
+            perm_command(&perms, &["group", "admin", "setweight", "200"]).await,
+            vec!["Set weight of group admin to 200."]
+        );
+        let admin_group = perms.group("admin").unwrap();
+        let weight_nodes: Vec<&str> = admin_group
+            .nodes
+            .iter()
+            .filter(|n| n.key.starts_with("weight."))
+            .map(|n| n.key.as_str())
+            .collect();
+        assert_eq!(weight_nodes, vec!["weight.200"]);
+
+        // Group meta setprefix with quotes and escaped dots, plus replacing same priority.
+        assert_eq!(
+            perm_command(
+                &perms,
+                &[
+                    "group",
+                    "admin",
+                    "meta",
+                    "setprefix",
+                    "100",
+                    "\"&c[Old]",
+                    "\""
+                ],
+            )
+            .await,
+            vec!["Set prefix (priority 100) for group admin to \"&c[Old] \"."]
+        );
+        assert_eq!(
+            perm_command(
+                &perms,
+                &[
+                    "group",
+                    "admin",
+                    "meta",
+                    "setprefix",
+                    "100",
+                    "\"&c[Admin.]",
+                    "\""
+                ],
+            )
+            .await,
+            vec!["Set prefix (priority 100) for group admin to \"&c[Admin.] \"."]
+        );
+
+        let ginfo = perm_command(&perms, &["group", "admin", "meta", "info"]).await;
+        assert_eq!(
+            ginfo,
+            vec![
+                "Group: admin",
+                "Weight: 200",
+                "Prefixes:",
+                "  100: \"&c[Admin.] \"",
+                "Suffixes: none",
+            ]
+        );
+
+        // User inherits admin prefix/weight, adds own suffix, and writes LuckPerms escaped key to DB.
+        assert_eq!(
+            perm_command(&perms, &["user", "Notch", "parent", "set", "admin"]).await,
+            vec!["Set primary group of notch to admin."]
+        );
+        assert_eq!(
+            perm_command(
+                &perms,
+                &["user", "Notch", "meta", "setsuffix", "50", "&7[VIP]"]
+            )
+            .await,
+            vec!["Set suffix (priority 50) for notch to \"&7[VIP]\"."]
+        );
+        assert_eq!(
+            perm_command(
+                &perms,
+                &[
+                    "user",
+                    "Notch",
+                    "meta",
+                    "setprefix",
+                    "10",
+                    "\"&a[helper.]",
+                    "\""
+                ]
+            )
+            .await,
+            vec!["Set prefix (priority 10) for notch to \"&a[helper.] \"."]
+        );
+
+        let uinfo = perm_command(&perms, &["user", "Notch", "meta", "info"]).await;
+        assert_eq!(
+            uinfo,
+            vec![
+                format!("User: notch ({uuid})"),
+                "Primary group: admin".to_string(),
+                "Weight: 200".to_string(),
+                "Prefixes:".to_string(),
+                "  100: \"&c[Admin.] \" (inherited from admin)".to_string(),
+                "  10: \"&a[helper.] \"".to_string(),
+                "Suffixes:".to_string(),
+                "  50: \"&7[VIP]\"".to_string(),
+            ]
+        );
+
+        // Verify the SQLite row key uses LuckPerms' escaped form.
+        let pool =
+            sqlx::AnyPool::connect(&format!("sqlite:{}", dir.path().join("perms.db").display()))
+                .await
+                .unwrap();
+        let row_key: String = sqlx::query_scalar(
+            "SELECT permission FROM luckperms_user_permissions WHERE uuid = ? AND permission LIKE 'prefix.%'",
+        )
+        .bind(uuid.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row_key, r"prefix.10.&a[helper\.] ");
+
+        // Remove prefix and suffix.
+        assert_eq!(
+            perm_command(&perms, &["user", "Notch", "meta", "removeprefix", "10"]).await,
+            vec!["Removed prefix (priority 10) from notch."]
+        );
+        assert_eq!(
+            perm_command(&perms, &["user", "Notch", "meta", "removesuffix", "50"]).await,
+            vec!["Removed suffix (priority 50) from notch."]
+        );
+        let remove_missing =
+            perm_command(&perms, &["user", "Notch", "meta", "removesuffix", "50"]).await;
+        assert!(remove_missing[0].starts_with("Error: "));
     }
 }

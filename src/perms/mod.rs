@@ -12,6 +12,7 @@
 //! [`Permissions`] ties them together: it caches groups and online users so that
 //! checks are synchronous and cheap, and writes every change straight to storage.
 
+pub mod meta;
 pub mod node;
 pub mod resolve;
 pub mod sql;
@@ -25,6 +26,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use uuid::Uuid;
 
+pub use meta::Meta;
 pub use node::Node;
 pub use resolve::Resolved;
 
@@ -225,6 +227,18 @@ impl Permissions {
         Resolved::build(&user, &groups, server, now_unix()).check(permission)
     }
 
+    /// Prefix/suffix/primary group/weight of an online (cached) user on `server`
+    /// (see [`meta::resolve`]). None if the user isn't cached. Cheap enough to call for
+    /// every player once a second.
+    pub fn meta(&self, uuid: Uuid, server: Option<&str>) -> Option<Meta> {
+        let user = {
+            let users = self.users.read().unwrap_or_else(|e| e.into_inner());
+            users.get(&uuid).cloned()?
+        };
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
+        Some(meta::resolve(&user, &groups, server, now_unix()))
+    }
+
     /// All groups, sorted by name.
     pub fn groups(&self) -> Vec<Group> {
         let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
@@ -290,7 +304,7 @@ impl Permissions {
 
     /// Adds `node` to a user, replacing a node with the same key, server and world.
     pub async fn set_user_node(&self, uuid: Uuid, mut node: Node) -> Result<()> {
-        node.key = node.key.to_lowercase();
+        node.key = normalize_node_key(&node.key);
         let mut user = self.load_cached_or_stored_user(uuid).await?;
         user.nodes.retain(|existing| !existing.same_slot(&node));
         user.nodes.push(node);
@@ -435,7 +449,7 @@ impl Permissions {
     /// Adds `node` to a group, replacing one with the same key, server and world.
     pub async fn set_group_node(&self, group: &str, mut node: Node) -> Result<()> {
         let group_name = group.to_lowercase();
-        node.key = node.key.to_lowercase();
+        node.key = normalize_node_key(&node.key);
 
         let mut grp = self
             .group(&group_name)
@@ -496,6 +510,15 @@ impl Permissions {
             .with_context(|| format!("loading user {uuid}"))?
             .with_context(|| format!("user {uuid} does not exist"))
     }
+}
+
+fn normalize_node_key(key: &str) -> String {
+    if let Some((head, rest)) = key.split_once('.')
+        && (head.eq_ignore_ascii_case("prefix") || head.eq_ignore_ascii_case("suffix"))
+    {
+        return format!("{}.{rest}", head.to_ascii_lowercase());
+    }
+    key.to_lowercase()
 }
 
 fn now_unix() -> i64 {
@@ -716,5 +739,45 @@ mod tests {
 
         perms.unload_user(uuid);
         assert_eq!(perms.check(uuid, "sweep.ban", None), Tristate::Undefined);
+        assert_eq!(perms.meta(uuid, None), None);
+    }
+
+    #[tokio::test]
+    async fn permissions_meta_resolves_cached_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PermissionsConfig {
+            storage: "sqlite:meta.sqlite".into(),
+            ..Default::default()
+        };
+        let perms = Permissions::open(&cfg, dir.path()).await.unwrap();
+        let uuid = Uuid::new_v4();
+        assert_eq!(perms.meta(uuid, None), None);
+
+        perms.load_user(uuid, "Bob").await.unwrap();
+        perms.create_group("admin").await.unwrap();
+        perms
+            .set_group_node("admin", Node::new("weight.100"))
+            .await
+            .unwrap();
+        perms
+            .set_group_node(
+                "admin",
+                Node {
+                    key: meta::chat_meta_key("prefix", 100, "&c[Admin.] "),
+                    value: true,
+                    server: None,
+                    world: None,
+                    expiry: None,
+                },
+            )
+            .await
+            .unwrap();
+        perms.set_primary_group(uuid, "admin").await.unwrap();
+
+        let m = perms.meta(uuid, Some("lobby")).unwrap();
+        assert_eq!(m.group, "admin");
+        assert_eq!(m.prefix.as_deref(), Some("&c[Admin.] "));
+        assert_eq!(m.suffix, None);
+        assert_eq!(m.weight, 100);
     }
 }

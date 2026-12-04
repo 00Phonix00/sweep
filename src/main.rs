@@ -37,13 +37,15 @@ async fn main() -> Result<()> {
 
     if sync_secs > 0 {
         let perms_sync = permissions;
+        let hud_proxy = proxy.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(sync_secs));
             interval.tick().await;
             loop {
                 interval.tick().await;
-                if let Err(e) = perms_sync.refresh().await {
-                    tracing::warn!("permissions refresh failed: {e:#}");
+                match perms_sync.refresh().await {
+                    Ok(()) => hud_proxy.mark_hud_dirty(),
+                    Err(e) => tracing::warn!("permissions refresh failed: {e:#}"),
                 }
             }
         });

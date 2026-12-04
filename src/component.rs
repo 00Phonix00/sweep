@@ -7,6 +7,14 @@
 use crate::protocol::{Reader, Writer};
 use crate::versions::p;
 
+/// Extra decorations for [`Text::styled`] (bit flags).
+pub mod style {
+    pub const ITALIC: u8 = 1;
+    pub const UNDERLINED: u8 = 2;
+    pub const STRIKETHROUGH: u8 = 4;
+    pub const OBFUSCATED: u8 = 8;
+}
+
 pub mod color {
     pub const ACCENT: &str = "aqua";
     pub const ACCENT_DARK: &str = "dark_aqua";
@@ -17,16 +25,18 @@ pub mod color {
     pub const OK: &str = "green";
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Span {
     text: String,
     color: &'static str,
     bold: bool,
+    /// [`style`] flags.
+    extra: u8,
     run_command: Option<String>,
     hover: Option<Text>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Part {
     Span(Span),
     /// A JSON component from a backend (pre-1.20.3 clients).
@@ -35,7 +45,7 @@ enum Part {
     NbtCompound(Vec<u8>),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Text(Vec<Part>);
 
 impl Text {
@@ -49,6 +59,14 @@ impl Text {
 
     pub fn bold(self, s: impl Into<String>, color: &'static str) -> Self {
         self.span(s, color, |sp| sp.bold = true)
+    }
+
+    /// A span with bold and any [`style`] flags.
+    pub fn styled(self, s: impl Into<String>, color: &'static str, bold: bool, extra: u8) -> Self {
+        self.span(s, color, |sp| {
+            sp.bold = bold;
+            sp.extra = extra;
+        })
     }
 
     /// Text that runs `command` when clicked and shows `hover` when hovered.
@@ -79,6 +97,7 @@ impl Text {
             text: s.into(),
             color,
             bold: false,
+            extra: 0,
             run_command: None,
             hover: None,
         };
@@ -151,6 +170,16 @@ fn part_tag(part: &Part, protocol: i32) -> Tag {
             ];
             if s.bold {
                 c.push(("bold", Tag::Bool(true)));
+            }
+            for (flag, key) in [
+                (style::ITALIC, "italic"),
+                (style::UNDERLINED, "underlined"),
+                (style::STRIKETHROUGH, "strikethrough"),
+                (style::OBFUSCATED, "obfuscated"),
+            ] {
+                if s.extra & flag != 0 {
+                    c.push((key, Tag::Bool(true)));
+                }
             }
             if let Some(cmd) = &s.run_command {
                 let (key, field) = if modern {

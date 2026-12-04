@@ -515,7 +515,7 @@ async fn insert_nodes(
         let expiry = node.expiry.unwrap_or(0);
         sqlx::query(AssertSqlSafe(insert_sql))
             .bind(owner)
-            .bind(node.key.to_lowercase())
+            .bind(super::node::normalize_key(&node.key))
             .bind(value)
             .bind(server)
             .bind(world)
@@ -556,7 +556,7 @@ fn row_to_node(row: &AnyRow) -> Result<Option<Node>> {
         .context("failed to decode permission expiry")?;
 
     Ok(Some(Node {
-        key: key.to_lowercase(),
+        key: super::node::normalize_key(&key),
         value: value != 0,
         server: parse_scope(server),
         world: parse_scope(world),

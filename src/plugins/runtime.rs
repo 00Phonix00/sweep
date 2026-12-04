@@ -86,9 +86,19 @@ struct RawManifest {
 
 /// Mutable runtime state protected by a per-plugin mutex.
 struct PluginRuntime {
-    store: Store<PluginState>,
+    instance: Option<PluginInstance>,
     failures: u32,
     enabled: bool,
+}
+
+/// Live wasmi store, instance, and typed exports for one plugin instantiation.
+struct PluginInstance {
+    store: Store<PluginState>,
+    _instance: Instance,
+    memory: Memory,
+    sweep_alloc: TypedFunc<i32, i32>,
+    sweep_free: Option<TypedFunc<(i32, i32), ()>>,
+    sweep_event: TypedFunc<(i32, i32), i64>,
 }
 
 /// One loaded WebAssembly plugin.
@@ -100,12 +110,23 @@ pub(super) struct LoadedPlugin {
     pub(super) channels: Vec<String>,
     pub(super) console: bool,
     enabled: AtomicBool,
+    engine: Engine,
+    linker: Linker<PluginState>,
+    module: Module,
     runtime: Mutex<PluginRuntime>,
-    _instance: Instance,
-    memory: Memory,
-    sweep_alloc: TypedFunc<i32, i32>,
-    sweep_free: Option<TypedFunc<(i32, i32), ()>>,
-    sweep_event: TypedFunc<(i32, i32), i64>,
+}
+
+enum EventCallError {
+    Trap(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl EventCallError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Trap(err) | Self::Other(err) => err,
+        }
+    }
 }
 
 /// Builds the shared wasmi [`Engine`] with fuel metering enabled.
@@ -126,6 +147,105 @@ pub(super) fn build_linker(engine: &Engine) -> Result<Linker<PluginState>> {
         .func_wrap("sweep", "log", host_log)
         .context("failed to register sweep.log")?;
     Ok(linker)
+}
+
+impl PluginInstance {
+    /// Instantiates `module` with fresh store limits and fuel, runs `sweep_init`,
+    /// and validates the manifest ABI version.
+    fn instantiate(
+        engine: &Engine,
+        linker: &Linker<PluginState>,
+        module: &Module,
+        plugin_label: &str,
+        host: &dyn Host,
+    ) -> Result<(Self, RawManifest)> {
+        let state = PluginState {
+            name: plugin_label.to_string(),
+            limits: StoreLimitsBuilder::new()
+                .memory_size(MEMORY_LIMIT_BYTES)
+                .memories(1)
+                .build(),
+            host: None,
+        };
+        let mut store = Store::new(engine, state);
+        store.limiter(|s| &mut s.limits);
+        store.set_fuel(FUEL_PER_CALL)?;
+
+        let instance = {
+            let guard = HostGuard::new(&mut store, host);
+            linker
+                .instantiate_and_start(&mut *guard.store, module)
+                .with_context(|| format!("failed to instantiate plugin `{plugin_label}`"))?
+        };
+
+        let memory = instance
+            .get_memory(&store, "memory")
+            .ok_or_else(|| anyhow!("plugin `{plugin_label}` missing exported `memory`"))?;
+        let sweep_alloc = instance
+            .get_typed_func::<i32, i32>(&store, "sweep_alloc")
+            .with_context(|| format!("plugin `{plugin_label}` missing or invalid `sweep_alloc`"))?;
+        let sweep_free = match instance.get_export(&store, "sweep_free") {
+            Some(_) => Some(
+                instance
+                    .get_typed_func::<(i32, i32), ()>(&store, "sweep_free")
+                    .with_context(|| {
+                        format!("plugin `{plugin_label}` has invalid `sweep_free` signature")
+                    })?,
+            ),
+            None => None,
+        };
+        let sweep_init = instance
+            .get_typed_func::<(), i64>(&store, "sweep_init")
+            .with_context(|| format!("plugin `{plugin_label}` missing or invalid `sweep_init`"))?;
+        let sweep_event = instance
+            .get_typed_func::<(i32, i32), i64>(&store, "sweep_event")
+            .with_context(|| format!("plugin `{plugin_label}` missing or invalid `sweep_event`"))?;
+
+        store.set_fuel(FUEL_PER_CALL)?;
+        let manifest_bytes = {
+            let guard = HostGuard::new(&mut store, host);
+            let packed = sweep_init
+                .call(&mut *guard.store, ())
+                .with_context(|| format!("`sweep_init` failed in `{plugin_label}`"))?;
+            let (ptr, len) = unpack_ptr(packed).ok_or_else(|| {
+                anyhow!("`sweep_init` returned null manifest pointer in `{plugin_label}`")
+            })?;
+            let bytes =
+                read_guest_bytes(&memory, &*guard.store, ptr as i32, len as i32).map_err(|_| {
+                    anyhow!(
+                        "`sweep_init` returned out-of-bounds manifest pointer in `{plugin_label}`"
+                    )
+                })?;
+            if let Some(free_fn) = sweep_free {
+                free_fn
+                    .call(&mut *guard.store, (ptr as i32, len as i32))
+                    .with_context(|| {
+                        format!("`sweep_free` failed after init in `{plugin_label}`")
+                    })?;
+            }
+            bytes
+        };
+
+        let manifest: RawManifest = serde_json::from_slice(&manifest_bytes)
+            .with_context(|| format!("invalid manifest JSON in `{plugin_label}`"))?;
+
+        if manifest.abi != 1 {
+            bail!(
+                "unsupported plugin ABI {} in `{plugin_label}` (expected 1)",
+                manifest.abi
+            );
+        }
+
+        let plugin_instance = Self {
+            store,
+            _instance: instance,
+            memory,
+            sweep_alloc,
+            sweep_free,
+            sweep_event,
+        };
+        Ok((plugin_instance, manifest))
+    }
 }
 
 impl LoadedPlugin {
@@ -152,78 +272,9 @@ impl LoadedPlugin {
             }
         }
 
-        let state = PluginState {
-            name: file_name.to_string(),
-            limits: StoreLimitsBuilder::new()
-                .memory_size(MEMORY_LIMIT_BYTES)
-                .memories(1)
-                .build(),
-            host: None,
-        };
-        let mut store = Store::new(engine, state);
-        store.limiter(|s| &mut s.limits);
-        store.set_fuel(FUEL_PER_CALL)?;
+        let (mut instance, manifest) =
+            PluginInstance::instantiate(engine, linker, &module, file_name, host)?;
 
-        let instance = {
-            let guard = HostGuard::new(&mut store, host);
-            linker
-                .instantiate_and_start(&mut *guard.store, &module)
-                .with_context(|| format!("failed to instantiate plugin `{file_name}`"))?
-        };
-
-        let memory = instance
-            .get_memory(&store, "memory")
-            .ok_or_else(|| anyhow!("plugin `{file_name}` missing exported `memory`"))?;
-        let sweep_alloc = instance
-            .get_typed_func::<i32, i32>(&store, "sweep_alloc")
-            .with_context(|| format!("plugin `{file_name}` missing or invalid `sweep_alloc`"))?;
-        let sweep_free = match instance.get_export(&store, "sweep_free") {
-            Some(_) => Some(
-                instance
-                    .get_typed_func::<(i32, i32), ()>(&store, "sweep_free")
-                    .with_context(|| {
-                        format!("plugin `{file_name}` has invalid `sweep_free` signature")
-                    })?,
-            ),
-            None => None,
-        };
-        let sweep_init = instance
-            .get_typed_func::<(), i64>(&store, "sweep_init")
-            .with_context(|| format!("plugin `{file_name}` missing or invalid `sweep_init`"))?;
-        let sweep_event = instance
-            .get_typed_func::<(i32, i32), i64>(&store, "sweep_event")
-            .with_context(|| format!("plugin `{file_name}` missing or invalid `sweep_event`"))?;
-
-        store.set_fuel(FUEL_PER_CALL)?;
-        let manifest_bytes = {
-            let guard = HostGuard::new(&mut store, host);
-            let packed = sweep_init
-                .call(&mut *guard.store, ())
-                .with_context(|| format!("`sweep_init` failed in `{file_name}`"))?;
-            let (ptr, len) = unpack_ptr(packed).ok_or_else(|| {
-                anyhow!("`sweep_init` returned null manifest pointer in `{file_name}`")
-            })?;
-            let bytes =
-                read_guest_bytes(&memory, &*guard.store, ptr as i32, len as i32).map_err(|_| {
-                    anyhow!("`sweep_init` returned out-of-bounds manifest pointer in `{file_name}`")
-                })?;
-            if let Some(free_fn) = sweep_free {
-                free_fn
-                    .call(&mut *guard.store, (ptr as i32, len as i32))
-                    .with_context(|| format!("`sweep_free` failed after init in `{file_name}`"))?;
-            }
-            bytes
-        };
-
-        let manifest: RawManifest = serde_json::from_slice(&manifest_bytes)
-            .with_context(|| format!("invalid manifest JSON in `{file_name}`"))?;
-
-        if manifest.abi != 1 {
-            bail!(
-                "unsupported plugin ABI {} in `{file_name}` (expected 1)",
-                manifest.abi
-            );
-        }
         if !is_valid_plugin_name(&manifest.name) {
             bail!(
                 "invalid plugin name `{}` in `{file_name}` (must match [a-z0-9_-]+)",
@@ -234,7 +285,7 @@ impl LoadedPlugin {
             bail!("duplicate plugin name `{}` in `{file_name}`", manifest.name);
         }
 
-        store.data_mut().name = manifest.name.clone();
+        instance.store.data_mut().name = manifest.name.clone();
 
         let mut accepted_commands = Vec::new();
         let mut seen_local: Vec<String> = Vec::new();
@@ -276,16 +327,14 @@ impl LoadedPlugin {
             channels: accepted_channels,
             console: manifest.console,
             enabled: AtomicBool::new(true),
+            engine: engine.clone(),
+            linker: linker.clone(),
+            module,
             runtime: Mutex::new(PluginRuntime {
-                store,
+                instance: Some(instance),
                 failures: 0,
                 enabled: true,
             }),
-            _instance: instance,
-            memory,
-            sweep_alloc,
-            sweep_free,
-            sweep_event,
         })
     }
 
@@ -305,7 +354,8 @@ impl LoadedPlugin {
         self.channels.iter().any(|c| c == channel)
     }
 
-    /// Invokes `sweep_event` with serialized event JSON, tracking consecutive failures.
+    /// Invokes `sweep_event` with serialized event JSON, tracking consecutive failures
+    /// and restarting the wasm instance from the compiled module after a trap.
     pub(super) fn invoke_event(&self, event_bytes: &[u8], host: &dyn Host) -> Option<Response> {
         if !self.is_enabled() {
             return None;
@@ -314,16 +364,20 @@ impl LoadedPlugin {
         if !rt.enabled {
             return None;
         }
+        let instance = rt.instance.as_mut()?;
 
-        match self.invoke_event_inner(&mut rt.store, event_bytes, host) {
+        match Self::invoke_event_inner(instance, event_bytes, host) {
             Ok(resp) => {
                 rt.failures = 0;
                 resp
             }
             Err(err) => {
+                let is_trap = matches!(err, EventCallError::Trap(_));
+                let err = err.into_anyhow();
                 rt.failures += 1;
                 if rt.failures >= MAX_CONSECUTIVE_FAILURES {
                     rt.enabled = false;
+                    rt.instance = None;
                     self.enabled.store(false, Ordering::Release);
                     tracing::error!(
                         "[plugin {}] disabled after {} consecutive failures (last error: {err:#})",
@@ -337,60 +391,119 @@ impl LoadedPlugin {
                         rt.failures,
                         MAX_CONSECUTIVE_FAILURES
                     );
+                    if is_trap {
+                        // Drop the trapped instance first so its linear memory is freed
+                        // before allocating a fresh Store and Instance.
+                        rt.instance = None;
+                        match self.reinstantiate(host) {
+                            Ok(new_instance) => {
+                                rt.instance = Some(new_instance);
+                                tracing::warn!("[plugin {}] restarted after a trap", self.name);
+                            }
+                            Err(restart_err) => {
+                                rt.enabled = false;
+                                self.enabled.store(false, Ordering::Release);
+                                tracing::error!(
+                                    "[plugin {}] disabled after failed restart following trap: {restart_err:#}",
+                                    self.name
+                                );
+                            }
+                        }
+                    }
                 }
                 None
             }
         }
     }
 
+    fn reinstantiate(&self, host: &dyn Host) -> Result<PluginInstance> {
+        let (instance, manifest) = PluginInstance::instantiate(
+            &self.engine,
+            &self.linker,
+            &self.module,
+            &self.name,
+            host,
+        )?;
+        if manifest.name != self.name {
+            bail!(
+                "manifest name `{}` does not match original name `{}`",
+                manifest.name,
+                self.name
+            );
+        }
+        Ok(instance)
+    }
+
     fn invoke_event_inner(
-        &self,
-        store: &mut Store<PluginState>,
+        instance: &mut PluginInstance,
         event_bytes: &[u8],
         host: &dyn Host,
-    ) -> Result<Option<Response>> {
-        store.set_fuel(FUEL_PER_CALL)?;
-        let guard = HostGuard::new(store, host);
+    ) -> std::result::Result<Option<Response>, EventCallError> {
+        instance
+            .store
+            .set_fuel(FUEL_PER_CALL)
+            .map_err(|err| EventCallError::Other(err.into()))?;
+        let guard = HostGuard::new(&mut instance.store, host);
 
-        let in_len =
-            i32::try_from(event_bytes.len()).map_err(|_| anyhow!("event JSON exceeds i32::MAX"))?;
-        let in_ptr = self
+        let in_len = i32::try_from(event_bytes.len())
+            .map_err(|_| EventCallError::Other(anyhow!("event JSON exceeds i32::MAX")))?;
+        let in_ptr = instance
             .sweep_alloc
             .call(&mut *guard.store, in_len)
-            .context("`sweep_alloc` failed for event input")?;
+            .map_err(|err| {
+                EventCallError::Trap(anyhow!(err).context("`sweep_alloc` failed for event input"))
+            })?;
         if in_ptr == 0 && !event_bytes.is_empty() {
-            bail!("`sweep_alloc` returned null");
+            return Err(EventCallError::Other(anyhow!(
+                "`sweep_alloc` returned null"
+            )));
         }
-        self.memory
+        instance
+            .memory
             .write(&mut *guard.store, (in_ptr as u32) as usize, event_bytes)
-            .map_err(|_| anyhow!("out-of-bounds write for event input"))?;
+            .map_err(|_| EventCallError::Other(anyhow!("out-of-bounds write for event input")))?;
 
-        let packed = self
+        let packed = instance
             .sweep_event
             .call(&mut *guard.store, (in_ptr, in_len))
-            .context("`sweep_event` trapped")?;
+            .map_err(|err| EventCallError::Trap(anyhow!(err).context("`sweep_event` trapped")))?;
 
-        if let Some(free_fn) = self.sweep_free {
+        if let Some(free_fn) = instance.sweep_free {
             free_fn
                 .call(&mut *guard.store, (in_ptr, in_len))
-                .context("`sweep_free` failed on event input")?;
+                .map_err(|err| {
+                    EventCallError::Trap(anyhow!(err).context("`sweep_free` failed on event input"))
+                })?;
         }
 
         let Some((out_ptr, out_len)) = unpack_ptr(packed) else {
             return Ok(None);
         };
-        let out_bytes =
-            read_guest_bytes(&self.memory, &*guard.store, out_ptr as i32, out_len as i32)
-                .map_err(|_| anyhow!("`sweep_event` returned out-of-bounds response pointer"))?;
+        let out_bytes = read_guest_bytes(
+            &instance.memory,
+            &*guard.store,
+            out_ptr as i32,
+            out_len as i32,
+        )
+        .map_err(|_| {
+            EventCallError::Other(anyhow!(
+                "`sweep_event` returned out-of-bounds response pointer"
+            ))
+        })?;
 
-        if let Some(free_fn) = self.sweep_free {
+        if let Some(free_fn) = instance.sweep_free {
             free_fn
                 .call(&mut *guard.store, (out_ptr as i32, out_len as i32))
-                .context("`sweep_free` failed on event output")?;
+                .map_err(|err| {
+                    EventCallError::Trap(
+                        anyhow!(err).context("`sweep_free` failed on event output"),
+                    )
+                })?;
         }
 
-        let response: Response = serde_json::from_slice(&out_bytes)
-            .context("invalid response JSON from `sweep_event`")?;
+        let response: Response = serde_json::from_slice(&out_bytes).map_err(|err| {
+            EventCallError::Other(anyhow!(err).context("invalid response JSON from `sweep_event`"))
+        })?;
         Ok(Some(response))
     }
 }

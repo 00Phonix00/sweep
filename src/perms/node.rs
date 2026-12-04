@@ -15,11 +15,25 @@ pub struct Node {
     pub expiry: Option<i64>,
 }
 
+/// Lowercases a permission key, except chat meta (`prefix.`, `suffix.`, `meta.`) whose text
+/// part is case-sensitive. Permission checks compare keys case-insensitively anyway.
+pub fn normalize_key(key: &str) -> String {
+    let lower = key.to_lowercase();
+    if ["prefix.", "suffix.", "meta."]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        key.to_string()
+    } else {
+        lower
+    }
+}
+
 impl Node {
     /// A permanent, global node set to true.
     pub fn new(key: &str) -> Self {
         Self {
-            key: key.to_lowercase(),
+            key: normalize_key(key),
             value: true,
             server: None,
             world: None,
@@ -182,5 +196,20 @@ mod tests {
             ..b
         };
         assert!(!a.same_slot(&diff_world));
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::normalize_key;
+
+    #[test]
+    fn meta_keys_keep_case() {
+        assert_eq!(normalize_key("Sweep.Admin"), "sweep.admin");
+        assert_eq!(
+            normalize_key("prefix.100.&c[Admin] "),
+            "prefix.100.&c[Admin] "
+        );
+        assert_eq!(normalize_key("SUFFIX.5.&7Pro"), "SUFFIX.5.&7Pro");
     }
 }

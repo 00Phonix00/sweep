@@ -89,6 +89,14 @@ pub struct Ids {
     pub play_cb_boss_bar: i32,
     pub play_cb_title_clear: i32,
     pub play_cb_header_footer: i32,
+
+    // Scoreboard (plugin sidebar) and play keep-alive (ping measurement).
+    pub play_cb_update_objectives: i32,
+    pub play_cb_display_objective: i32,
+    pub play_cb_update_score: i32,
+    pub play_cb_reset_score: Option<i32>,
+    pub play_cb_keepalive: i32,
+    pub play_sb_keepalive: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -284,6 +292,80 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x7A),
             ],
         ),
+
+        // 26.2 (776) keeps the same play packet ids as 26.1 (775); confirmed against
+        // minecraft.wiki's 26.2 (protocol 776) packet table.
+        play_cb_update_objectives: pick(
+            pr,
+            &[
+                (V1_20_2, 0x5A),
+                (V1_20_3, 0x5C),
+                (V1_20_5, 0x5E),
+                (V1_21_2, 0x64),
+                (V1_21_5, 0x63),
+                (V1_21_9, 0x68),
+                (V26_1, 0x6A),
+            ],
+        ),
+        play_cb_display_objective: pick(
+            pr,
+            &[
+                (V1_20_2, 0x53),
+                (V1_20_3, 0x55),
+                (V1_20_5, 0x57),
+                (V1_21_2, 0x5C),
+                (V1_21_5, 0x5B),
+                (V1_21_9, 0x60),
+                (V26_1, 0x62),
+            ],
+        ),
+        play_cb_update_score: pick(
+            pr,
+            &[
+                (V1_20_2, 0x5D),
+                (V1_20_3, 0x5F),
+                (V1_20_5, 0x61),
+                (V1_21_2, 0x68),
+                (V1_21_5, 0x67),
+                (V1_21_9, 0x6C),
+                (V26_1, 0x6E),
+            ],
+        ),
+        play_cb_reset_score: (pr >= V1_20_3).then(|| {
+            pick(
+                pr,
+                &[
+                    (V1_20_3, 0x42),
+                    (V1_20_5, 0x44),
+                    (V1_21_2, 0x49),
+                    (V1_21_5, 0x48),
+                    (V1_21_9, 0x4D),
+                    (V26_1, 0x4F),
+                ],
+            )
+        }),
+        play_cb_keepalive: pick(
+            pr,
+            &[
+                (V1_20_2, 0x24),
+                (V1_20_5, 0x26),
+                (V1_21_2, 0x27),
+                (V1_21_5, 0x26),
+                (V1_21_9, 0x2B),
+                (V26_1, 0x2C),
+            ],
+        ),
+        play_sb_keepalive: pick(
+            pr,
+            &[
+                (V1_20_2, 0x14),
+                (V1_20_3, 0x15),
+                (V1_20_5, 0x18),
+                (V1_21_2, 0x1A),
+                (V1_21_6, 0x1B),
+                (V26_1, 0x1C),
+            ],
+        ),
     })
 }
 
@@ -310,19 +392,56 @@ mod tests {
         assert_eq!(v.play_cb_plugin, 0x19);
         assert_eq!(v.play_sb_plugin, 0x12);
         assert_eq!(v.play_sb_chat, 0x06);
+        let v = ids(764).unwrap(); // 1.20.2
+        assert!(v.play_sb_unsigned_command.is_none());
+        assert_eq!(v.play_cb_plugin, 0x18);
+        assert_eq!(v.play_sb_plugin, 0x0F);
+        assert_eq!(v.play_sb_chat, 0x05);
+        assert_eq!(v.play_cb_update_objectives, 0x5A);
+        assert_eq!(v.play_cb_display_objective, 0x53);
+        assert_eq!(v.play_cb_update_score, 0x5D);
+        assert_eq!(v.play_cb_reset_score, None);
+        assert_eq!(v.play_cb_keepalive, 0x24);
+        assert_eq!(v.play_sb_keepalive, 0x14);
+
+        let v = ids(765).unwrap(); // 1.20.3-1.20.4
+        assert_eq!(v.play_cb_update_objectives, 0x5C);
+        assert_eq!(v.play_cb_display_objective, 0x55);
+        assert_eq!(v.play_cb_update_score, 0x5F);
+        assert_eq!(v.play_cb_reset_score, Some(0x42));
+        assert_eq!(v.play_cb_keepalive, 0x24);
+        assert_eq!(v.play_sb_keepalive, 0x15);
+
+        let v = ids(769).unwrap(); // 1.21.4
+        assert_eq!(v.play_cb_update_objectives, 0x64);
+        assert_eq!(v.play_cb_display_objective, 0x5C);
+        assert_eq!(v.play_cb_update_score, 0x68);
+        assert_eq!(v.play_cb_reset_score, Some(0x49));
+        assert_eq!(v.play_cb_keepalive, 0x27);
+        assert_eq!(v.play_sb_keepalive, 0x1A);
+
         let v = ids(774).unwrap(); // 1.21.11
         assert_eq!(v.play_cb_system_chat, 0x77);
         assert_eq!(v.play_sb_unsigned_command, Some(0x06));
         assert_eq!(v.play_cb_plugin, 0x18);
         assert_eq!(v.play_sb_plugin, 0x15);
         assert_eq!(v.play_sb_chat, 0x08);
+        assert_eq!(v.play_cb_update_objectives, 0x68);
+        assert_eq!(v.play_cb_display_objective, 0x60);
+        assert_eq!(v.play_cb_update_score, 0x6C);
+        assert_eq!(v.play_cb_reset_score, Some(0x4D));
+        assert_eq!(v.play_cb_keepalive, 0x2B);
+        assert_eq!(v.play_sb_keepalive, 0x1B);
+
         let v = ids(776).unwrap(); // 26.2
         assert_eq!(v.play_cb_plugin, 0x18);
         assert_eq!(v.play_sb_plugin, 0x16);
         assert_eq!(v.play_sb_chat, 0x09);
-        assert!(ids(764).unwrap().play_sb_unsigned_command.is_none());
-        assert_eq!(ids(764).unwrap().play_cb_plugin, 0x18);
-        assert_eq!(ids(764).unwrap().play_sb_plugin, 0x0F);
-        assert_eq!(ids(764).unwrap().play_sb_chat, 0x05);
+        assert_eq!(v.play_cb_update_objectives, 0x6A);
+        assert_eq!(v.play_cb_display_objective, 0x62);
+        assert_eq!(v.play_cb_update_score, 0x6E);
+        assert_eq!(v.play_cb_reset_score, Some(0x4F));
+        assert_eq!(v.play_cb_keepalive, 0x2C);
+        assert_eq!(v.play_sb_keepalive, 0x1C);
     }
 }

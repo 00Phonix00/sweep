@@ -151,7 +151,9 @@ impl PacketWriter {
             Some(threshold) if body.len() >= threshold => {
                 let mut out = Vec::with_capacity(body.len() / 2 + 8);
                 write_varint(&mut out, body.len() as i32);
-                let mut enc = ZlibEncoder::new(out, Compression::default());
+                // Level 3: much cheaper than the default (6) for a few percent more bytes;
+                // this runs for every compressed packet of every player.
+                let mut enc = ZlibEncoder::new(out, Compression::new(3));
                 enc.write_all(&body)?;
                 enc.finish()?
             }

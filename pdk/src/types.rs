@@ -13,6 +13,21 @@ pub struct Player {
     /// `None` while the player is still joining (e.g. during `login`).
     pub server: Option<String>,
     pub protocol: i32,
+    /// Keep-alive round trip in ms measured by Sweep (added in 1.2; `None` before the first).
+    #[serde(default)]
+    pub ping: Option<u32>,
+    /// Primary permission group (added in 1.2).
+    #[serde(default)]
+    pub group: String,
+    /// Highest-priority prefix meta with `&` codes (added in 1.2).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// Highest-priority suffix meta with `&` codes (added in 1.2).
+    #[serde(default)]
+    pub suffix: Option<String>,
+    /// `weight.<n>` of the primary group, 0 if none (added in 1.2).
+    #[serde(default)]
+    pub weight: i32,
 }
 
 /// Status of a backend server configured in Sweep.

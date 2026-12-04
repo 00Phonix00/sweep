@@ -1,6 +1,6 @@
 # Example Plugins
 
-The `plugin-examples/` directory contains three working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm` and `plugin-announcer.wasm`) are also attached to GitHub Releases.
+The `plugin-examples/` directory contains four working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm` and `plugin-tab.wasm`) are also attached to GitHub Releases.
 
 ## Welcome (`plugin-examples/welcome`)
 
@@ -30,6 +30,15 @@ Broadcasts a rotating list of announcements to every player on a timer (plugin A
 - On each `Event::Timer`, sends the next message to everyone (`"player": "*"`).
 - `/announcer list`, `/announcer add <text>`, `/announcer remove <n>` and `/announcer interval <seconds>` manage the messages, stored with `data_set`.
 - `/announcer` requires the permission `announcer.admin`.
+
+## Tab (`plugin-examples/tab`)
+
+Provides a configurable tab list, header/footer, shared cross-server tab list, scoreboard sidebar, boss bars, and text animations from `plugins/tab.toml` (plugin API 1.2).
+
+- Subscribes to `Connected`, `Timer`, `Command`, and `TabComplete`.
+- Configures header/footer (with per-server overrides), tab list formatting (with per-group and per-server overrides and weight sorting), `global_groups`, optional sidebar, optional boss bars, and `%animation:<name>%` placeholders.
+- Registers `/tab reload` (permission `tab.admin`) to reload `plugins/tab.toml` live.
+- See [Tab Plugin](./plugins-tab.md) for full configuration, placeholder, and permission details.
 
 ## Building the Examples
 

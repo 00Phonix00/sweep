@@ -8,6 +8,7 @@ pub mod commands;
 pub mod component;
 pub mod config;
 pub mod console;
+pub mod hud;
 pub mod limits;
 #[rustfmt::skip]
 pub mod packets;
@@ -20,6 +21,7 @@ pub mod protocol;
 pub mod proxy_protocol;
 pub mod seamless;
 pub mod session;
+pub mod tab;
 #[cfg(test)]
 mod tests;
 pub mod versions;

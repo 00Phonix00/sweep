@@ -1,6 +1,6 @@
 # sweep-pdk
 
-Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.1, see `../docs/plugins.md`).
+Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.2, see `../docs/plugins.md`).
 
 ## Setup
 
@@ -68,6 +68,57 @@ You can also pass `(manifest, on_event)` functions directly: `sweep_pdk::plugin!
 - **Chat (observe-only):** subscribe to `EventKind::Chat` and match `Event::Chat { player, message }`.
 - **Plugin messages:** declare channels in your manifest with `.channel("myplugin:main")` and subscribe to `EventKind::PluginMessage`. Decode incoming `Event::PluginMessage { player, channel, data, from }` payloads with `sweep_pdk::base64_decode(&data)`, and send messages with `sweep_pdk::plugin_message(&player.name, "myplugin:main", bytes, MessageSide::Server)`.
 - **Console commands:** opt in with `.console(true)` in `Manifest`, then run `sweep_pdk::console("glist")` to get output lines.
+
+## API 1.2 features
+
+- **HUD settings and native templates:** configure Sweep's native template renderer once with `sweep_pdk::hud_settings(&HudSettings::new().refresh_ms(1000).utc_offset_minutes(0).animation(...))`. All text fields (and `TabUpdate::order_template`) are templates rendered per player on Sweep's own timer (`%player%`, `%server%`, `%online%`, `%max%`, `%ping_colored%`, `%prefix%`, `%group%`, `%weight%`, `%time%`, `%date%`, `%animation:<name>%`).
+- **Tab list:** set persistent `"*"` defaults or per-player overrides for header/footer, display names, and sort order (1.21.2+, fixed `.order(i32)` or `.order_template("%weight%")`) with `sweep_pdk::tab(&[TabUpdate::new(...).reset().header(...).footer(...).display(...).order_template(...)])`. Use `clear_*()` (or `Patch::Clear`) to hide a field, and `.reset()` on per-player entries to drop stale overrides.
+- **Global tab list:** share tab entries across backend servers with `sweep_pdk::tab_global(Some(&[vec!["*".into()]]))`, or pass `None` to disable.
+- **Boss bars:** show, update, or remove bars (`"*"` defaults or per-player overrides, with `.reset()` to drop overrides for `id`) via `sweep_pdk::bossbar(&[BossBarUpdate::show(player, id, text).progress(1.0).color(BarColor::Yellow).style(BarStyle::Progress)])`.
+- **Sidebar:** display up to 15 lines without score numbers (1.20.3+) with `sweep_pdk::sidebar(&[SidebarUpdate::show(player, title, lines)])`, `SidebarUpdate::new(player).reset()` to drop per-player overrides, or `SidebarUpdate::remove(player)` to restore the backend's sidebar.
+- **TOML config:** load `plugins/<name>.toml` (creating it from defaults if missing) with `sweep_pdk::config::<MyConfig>(DEFAULT_TOML)`.
+- **Proxy info and wall clock:** query online/max counts and version with `sweep_pdk::proxy_info()`, and UTC milliseconds since epoch with `sweep_pdk::time_ms()`.
+- **Millisecond timers:** schedule repeating or one-shot timers with `sweep_pdk::schedule_every_ms(id, ms)` and `sweep_pdk::schedule_after_ms(id, ms)` (minimum 50 ms).
+
+```rust
+use sweep_pdk::{
+    Animation, BarColor, BarStyle, BossBarUpdate, HudSettings, SidebarUpdate, TabUpdate,
+};
+
+fn setup_defaults() {
+    let _ = sweep_pdk::hud_settings(
+        &HudSettings::new()
+            .refresh_ms(1000)
+            .animation("title", Animation::new(250, vec!["&bMY NETWORK".into(), "&3MY NETWORK".into()])),
+    );
+    let _ = sweep_pdk::tab_global(Some(&[vec!["*".into()]]));
+    let _ = sweep_pdk::tab(&[TabUpdate::new("*")
+        .header("%animation:title%\n&7Online: &f%online%&7/&f%max%")
+        .footer("&7Server: &f%server% &8| &7Ping: %ping_colored%ms")
+        .display("%prefix%%player%%suffix%")
+        .order_template("%weight%")]);
+    let _ = sweep_pdk::bossbar(&[BossBarUpdate::show("*", "news", "&eWelcome, &f%player%&e!")
+        .progress(1.0)
+        .color(BarColor::Yellow)
+        .style(BarStyle::Progress)]);
+    let _ = sweep_pdk::sidebar(&[SidebarUpdate::show(
+        "*",
+        "%animation:title%",
+        vec!["&7Group: &f%group%".into(), "&7Server: &f%server%".into()],
+    )]);
+}
+
+fn on_player_connected(player: &str, server: &str) {
+    // Drop any previous server's overrides, and hide the sidebar on "minigames".
+    let sidebar = if server == "minigames" {
+        SidebarUpdate::remove(player).reset()
+    } else {
+        SidebarUpdate::new(player).reset()
+    };
+    let _ = sweep_pdk::tab(&[TabUpdate::new(player).reset()]);
+    let _ = sweep_pdk::sidebar(&[sidebar]);
+}
+```
 
 ## Building and Installing
 

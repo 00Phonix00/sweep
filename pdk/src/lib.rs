@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.1) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.2) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -33,6 +33,7 @@
 pub mod abi;
 pub mod base64;
 pub mod host;
+pub mod hud;
 pub mod types;
 
 pub use abi::{
@@ -40,9 +41,14 @@ pub use abi::{
 };
 pub use base64::{decode as base64_decode, encode as base64_encode};
 pub use host::{
-    broadcast, cancel, console, data_delete, data_get, data_set, has_permission, kick, log_debug,
-    log_error, log_info, log_warn, message, player, players, plugin_message, schedule_after,
-    schedule_every, send, servers,
+    ProxyInfo, broadcast, cancel, config, console, data_delete, data_get, data_set, has_permission,
+    kick, log_debug, log_error, log_info, log_warn, message, player, players, plugin_message,
+    proxy_info, schedule_after, schedule_after_ms, schedule_every, schedule_every_ms, send,
+    servers, time_ms,
+};
+pub use hud::{
+    Animation, BarColor, BarStyle, BossBarUpdate, HudSettings, Order, Patch, SidebarUpdate,
+    TabUpdate, bossbar, hud_settings, sidebar, tab, tab_global,
 };
 pub use types::{Command, Event, EventKind, Manifest, MessageSide, Player, Response, ServerInfo};
 
@@ -299,6 +305,59 @@ mod tests {
                 "console": true
             })
         );
+    }
+
+    #[test]
+    fn player_deserializes_with_and_without_v1_2_fields() {
+        let legacy: Player = serde_json::from_value(json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": "lobby",
+            "protocol": 774
+        }))
+        .expect("deserialize legacy player");
+        assert_eq!(legacy.ping, None);
+        assert_eq!(legacy.group, "");
+        assert_eq!(legacy.prefix, None);
+        assert_eq!(legacy.suffix, None);
+        assert_eq!(legacy.weight, 0);
+
+        let full: Player = serde_json::from_value(json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": "lobby",
+            "protocol": 774,
+            "ping": 23,
+            "group": "admin",
+            "prefix": "&c[Admin] ",
+            "suffix": null,
+            "weight": 100
+        }))
+        .expect("deserialize v1.2 player");
+        assert_eq!(full.ping, Some(23));
+        assert_eq!(full.group, "admin");
+        assert_eq!(full.prefix.as_deref(), Some("&c[Admin] "));
+        assert_eq!(full.suffix, None);
+        assert_eq!(full.weight, 100);
+
+        let nullable_ping: Player = serde_json::from_value(json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": null,
+            "protocol": 774,
+            "ping": null,
+            "group": "default",
+            "prefix": null,
+            "suffix": null,
+            "weight": 0
+        }))
+        .expect("deserialize v1.2 player with null ping");
+        assert_eq!(nullable_ping.server, None);
+        assert_eq!(nullable_ping.ping, None);
+        assert_eq!(nullable_ping.group, "default");
     }
 
     #[test]

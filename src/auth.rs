@@ -9,7 +9,7 @@ use serde::Deserialize;
 use sha1::Sha1;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Property {
     pub name: String,
     pub value: String,

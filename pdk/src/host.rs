@@ -8,30 +8,105 @@ use crate::abi::{Error, LogLevel, host_call, log};
 use crate::base64;
 use crate::types::{MessageSide, Player, ServerInfo};
 
-fn check_host_error(val: &Value) -> Result<(), Error> {
+pub(crate) fn check_host_error(val: &Value) -> Result<(), Error> {
     if let Some(msg) = val.get("error").and_then(Value::as_str) {
         return Err(Error::Host(msg.to_owned()));
     }
     Ok(())
 }
 
-fn parse_ok(val: Value) -> Result<bool, Error> {
+pub(crate) fn parse_ok(val: Value) -> Result<bool, Error> {
     check_host_error(&val)?;
     val.get("ok")
         .and_then(Value::as_bool)
         .ok_or(Error::UnexpectedResponse("object with boolean `ok` field"))
 }
 
+fn players_request() -> Value {
+    json!({ "op": "players" })
+}
+
+fn player_request(name: &str) -> Value {
+    json!({ "op": "player", "name": name })
+}
+
+fn servers_request() -> Value {
+    json!({ "op": "servers" })
+}
+
+fn message_request(player: &str, text: &str) -> Value {
+    json!({ "op": "message", "player": player, "text": text })
+}
+
+fn send_request(player: &str, server: &str) -> Value {
+    json!({ "op": "send", "player": player, "server": server })
+}
+
+fn kick_request(player: &str, reason: &str) -> Value {
+    json!({ "op": "kick", "player": player, "reason": reason })
+}
+
+fn has_permission_request(player: &str, permission: &str) -> Value {
+    json!({
+        "op": "has_permission",
+        "player": player,
+        "permission": permission,
+    })
+}
+
+fn data_get_request(key: &str) -> Value {
+    json!({ "op": "data_get", "key": key })
+}
+
+fn data_set_request<T: Serialize>(key: &str, value: T) -> Value {
+    json!({ "op": "data_set", "key": key, "value": value })
+}
+
+fn schedule_every_request(id: &str, every_secs: u64) -> Value {
+    json!({
+        "op": "schedule",
+        "id": id,
+        "every_secs": every_secs,
+    })
+}
+
+fn schedule_after_request(id: &str, after_secs: u64) -> Value {
+    json!({
+        "op": "schedule",
+        "id": id,
+        "after_secs": after_secs,
+    })
+}
+
+fn cancel_request(id: &str) -> Value {
+    json!({ "op": "cancel", "id": id })
+}
+
+fn plugin_message_request(player: &str, channel: &str, data: &[u8], to: MessageSide) -> Value {
+    let encoded = base64::encode(data);
+    json!({
+        "op": "plugin_message",
+        "player": player,
+        "channel": channel,
+        "data": encoded,
+        "to": to,
+    })
+}
+
+fn console_request(command: &str) -> Value {
+    json!({ "op": "console", "command": command })
+}
+
 /// Lists all players currently connected to Sweep.
 pub fn players() -> Result<Vec<Player>, Error> {
-    let val = host_call(&json!({ "op": "players" }))?;
+    let val = host_call(&players_request())?;
     check_host_error(&val)?;
     Ok(serde_json::from_value(val)?)
 }
 
 /// Looks up a connected player by name or UUID.
 pub fn player(name: &str) -> Result<Option<Player>, Error> {
-    let val = host_call(&json!({ "op": "player", "name": name }))?;
+    let val = host_call(&player_request(name))?;
     if val.is_null() {
         return Ok(None);
     }
@@ -41,7 +116,7 @@ pub fn player(name: &str) -> Result<Option<Player>, Error> {
 
 /// Lists all backend servers configured in Sweep along with their ping status.
 pub fn servers() -> Result<Vec<ServerInfo>, Error> {
-    let val = host_call(&json!({ "op": "servers" }))?;
+    let val = host_call(&servers_request())?;
     check_host_error(&val)?;
     Ok(serde_json::from_value(val)?)
 }
@@ -50,7 +125,7 @@ pub fn servers() -> Result<Vec<ServerInfo>, Error> {
 ///
 /// Returns `false` if the player is not currently online.
 pub fn message(player: &str, text: &str) -> Result<bool, Error> {
-    let val = host_call(&json!({ "op": "message", "player": player, "text": text }))?;
+    let val = host_call(&message_request(player, text))?;
     parse_ok(val)
 }
 
@@ -61,23 +136,19 @@ pub fn broadcast(text: &str) -> Result<bool, Error> {
 
 /// Transfers `player` to the named backend `server`.
 pub fn send(player: &str, server: &str) -> Result<bool, Error> {
-    let val = host_call(&json!({ "op": "send", "player": player, "server": server }))?;
+    let val = host_call(&send_request(player, server))?;
     parse_ok(val)
 }
 
 /// Disconnects `player` from Sweep with `reason` (supporting `&` color codes).
 pub fn kick(player: &str, reason: &str) -> Result<bool, Error> {
-    let val = host_call(&json!({ "op": "kick", "player": player, "reason": reason }))?;
+    let val = host_call(&kick_request(player, reason))?;
     parse_ok(val)
 }
 
 /// Checks whether `player` holds `permission`.
 pub fn has_permission(player: &str, permission: &str) -> Result<bool, Error> {
-    let val = host_call(&json!({
-        "op": "has_permission",
-        "player": player,
-        "permission": permission,
-    }))?;
+    let val = host_call(&has_permission_request(player, permission))?;
     check_host_error(&val)?;
     val.as_bool()
         .ok_or(Error::UnexpectedResponse("boolean permission result"))
@@ -87,7 +158,7 @@ pub fn has_permission(player: &str, permission: &str) -> Result<bool, Error> {
 ///
 /// Returns `Ok(None)` when `key` is absent or `null`.
 pub fn data_get<T: DeserializeOwned>(key: &str) -> Result<Option<T>, Error> {
-    let val = host_call(&json!({ "op": "data_get", "key": key }))?;
+    let val = host_call(&data_get_request(key))?;
     if val.is_null() {
         return Ok(None);
     }
@@ -98,7 +169,7 @@ pub fn data_get<T: DeserializeOwned>(key: &str) -> Result<Option<T>, Error> {
 ///
 /// Passing `Value::Null` (or `Option::<T>::None`) deletes the key.
 pub fn data_set<T: Serialize>(key: &str, value: T) -> Result<(), Error> {
-    let val = host_call(&json!({ "op": "data_set", "key": key, "value": value }))?;
+    let val = host_call(&data_set_request(key, value))?;
     let _ = parse_ok(val)?;
     Ok(())
 }
@@ -113,11 +184,7 @@ pub fn data_delete(key: &str) -> Result<(), Error> {
 /// Replaces any existing timer with the same `id` owned by this plugin.
 /// Do not call this from `Manifest` / `sweep_init` (call it from an event handler).
 pub fn schedule_every(id: &str, every_secs: u64) -> Result<(), Error> {
-    let val = host_call(&json!({
-        "op": "schedule",
-        "id": id,
-        "every_secs": every_secs,
-    }))?;
+    let val = host_call(&schedule_every_request(id, every_secs))?;
     let _ = parse_ok(val)?;
     Ok(())
 }
@@ -127,11 +194,7 @@ pub fn schedule_every(id: &str, every_secs: u64) -> Result<(), Error> {
 /// Replaces any existing timer with the same `id` owned by this plugin.
 /// Do not call this from `Manifest` / `sweep_init` (call it from an event handler).
 pub fn schedule_after(id: &str, after_secs: u64) -> Result<(), Error> {
-    let val = host_call(&json!({
-        "op": "schedule",
-        "id": id,
-        "after_secs": after_secs,
-    }))?;
+    let val = host_call(&schedule_after_request(id, after_secs))?;
     let _ = parse_ok(val)?;
     Ok(())
 }
@@ -140,7 +203,7 @@ pub fn schedule_after(id: &str, after_secs: u64) -> Result<(), Error> {
 ///
 /// Returns `true` if a timer with `id` was active and cancelled.
 pub fn cancel(id: &str) -> Result<bool, Error> {
-    let val = host_call(&json!({ "op": "cancel", "id": id }))?;
+    let val = host_call(&cancel_request(id))?;
     parse_ok(val)
 }
 
@@ -154,14 +217,7 @@ pub fn plugin_message(
     data: &[u8],
     to: MessageSide,
 ) -> Result<bool, Error> {
-    let encoded = base64::encode(data);
-    let val = host_call(&json!({
-        "op": "plugin_message",
-        "player": player,
-        "channel": channel,
-        "data": encoded,
-        "to": to,
-    }))?;
+    let val = host_call(&plugin_message_request(player, channel, data, to))?;
     parse_ok(val)
 }
 
@@ -169,7 +225,7 @@ pub fn plugin_message(
 ///
 /// Requires `.console(true)` in the plugin's [`Manifest`](crate::Manifest).
 pub fn console(command: &str) -> Result<Vec<String>, Error> {
-    let val = host_call(&json!({ "op": "console", "command": command }))?;
+    let val = host_call(&console_request(command))?;
     check_host_error(&val)?;
     let lines = val
         .get("lines")
@@ -227,4 +283,229 @@ macro_rules! error {
     ($($arg:tt)*) => {
         $crate::log_error(&format!($($arg)*))
     };
+}
+
+// ---------------------------------------------------------------- added in 1.2
+
+/// Proxy-wide numbers (`proxy` op, added in 1.2).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct ProxyInfo {
+    pub online: usize,
+    pub max: usize,
+    pub version: String,
+}
+
+fn proxy_request() -> Value {
+    json!({ "op": "proxy" })
+}
+
+fn parse_proxy_info(val: Value) -> Result<ProxyInfo, Error> {
+    check_host_error(&val)?;
+    Ok(serde_json::from_value(val)?)
+}
+
+/// Returns online/max player counts and Sweep's version (added in 1.2).
+pub fn proxy_info() -> Result<ProxyInfo, Error> {
+    parse_proxy_info(host_call(&proxy_request())?)
+}
+
+fn time_request() -> Value {
+    json!({ "op": "time" })
+}
+
+fn parse_time_ms(val: Value) -> Result<u64, Error> {
+    check_host_error(&val)?;
+    val.get("unix_ms")
+        .and_then(Value::as_u64)
+        .ok_or(Error::UnexpectedResponse(
+            "object with integer `unix_ms` field",
+        ))
+}
+
+/// Wall-clock time in milliseconds since the Unix epoch, UTC (added in 1.2).
+pub fn time_ms() -> Result<u64, Error> {
+    parse_time_ms(host_call(&time_request())?)
+}
+
+fn config_request(default_toml: &str) -> Value {
+    json!({ "op": "config", "default": default_toml })
+}
+
+fn parse_config<T: DeserializeOwned>(val: Value) -> Result<T, Error> {
+    check_host_error(&val)?;
+    Ok(serde_json::from_value(val)?)
+}
+
+/// Reads `plugins/<name>.toml` as `T`, writing `default_toml` there first if the file does
+/// not exist (added in 1.2).
+pub fn config<T: DeserializeOwned>(default_toml: &str) -> Result<T, Error> {
+    parse_config(host_call(&config_request(default_toml))?)
+}
+
+fn schedule_every_ms_request(id: &str, every_ms: u64) -> Value {
+    json!({
+        "op": "schedule",
+        "id": id,
+        "every_ms": every_ms,
+    })
+}
+
+/// Like [`schedule_every`] with a period in milliseconds (minimum 50, added in 1.2).
+pub fn schedule_every_ms(id: &str, every_ms: u64) -> Result<(), Error> {
+    let val = host_call(&schedule_every_ms_request(id, every_ms))?;
+    let _ = parse_ok(val)?;
+    Ok(())
+}
+
+fn schedule_after_ms_request(id: &str, after_ms: u64) -> Value {
+    json!({
+        "op": "schedule",
+        "id": id,
+        "after_ms": after_ms,
+    })
+}
+
+/// Like [`schedule_after`] with a delay in milliseconds (minimum 50, added in 1.2).
+pub fn schedule_after_ms(id: &str, after_ms: u64) -> Result<(), Error> {
+    let val = host_call(&schedule_after_ms_request(id, after_ms))?;
+    let _ = parse_ok(val)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_0_and_v1_1_requests_match_abi_shape() {
+        assert_eq!(players_request(), json!({ "op": "players" }));
+        assert_eq!(
+            player_request("Notch"),
+            json!({ "op": "player", "name": "Notch" })
+        );
+        assert_eq!(servers_request(), json!({ "op": "servers" }));
+        assert_eq!(
+            message_request("Notch", "&aHi"),
+            json!({ "op": "message", "player": "Notch", "text": "&aHi" })
+        );
+        assert_eq!(
+            send_request("Notch", "survival"),
+            json!({ "op": "send", "player": "Notch", "server": "survival" })
+        );
+        assert_eq!(
+            kick_request("Notch", "&cBye"),
+            json!({ "op": "kick", "player": "Notch", "reason": "&cBye" })
+        );
+        assert_eq!(
+            has_permission_request("Notch", "x.y"),
+            json!({ "op": "has_permission", "player": "Notch", "permission": "x.y" })
+        );
+        assert_eq!(
+            data_get_request("k"),
+            json!({ "op": "data_get", "key": "k" })
+        );
+        assert_eq!(
+            data_set_request("k", json!({ "count": 2 })),
+            json!({ "op": "data_set", "key": "k", "value": { "count": 2 } })
+        );
+        assert_eq!(
+            data_set_request("k", Value::Null),
+            json!({ "op": "data_set", "key": "k", "value": null })
+        );
+        assert_eq!(
+            schedule_every_request("tick", 5),
+            json!({ "op": "schedule", "id": "tick", "every_secs": 5 })
+        );
+        assert_eq!(
+            schedule_after_request("once", 10),
+            json!({ "op": "schedule", "id": "once", "after_secs": 10 })
+        );
+        assert_eq!(
+            cancel_request("tick"),
+            json!({ "op": "cancel", "id": "tick" })
+        );
+        assert_eq!(
+            plugin_message_request("Notch", "myplugin:main", &[1, 2, 3], MessageSide::Server),
+            json!({
+                "op": "plugin_message",
+                "player": "Notch",
+                "channel": "myplugin:main",
+                "data": "AQID",
+                "to": "server"
+            })
+        );
+        assert_eq!(
+            console_request("glist"),
+            json!({ "op": "console", "command": "glist" })
+        );
+    }
+
+    #[test]
+    fn v1_2_requests_match_abi_shape() {
+        assert_eq!(proxy_request(), json!({ "op": "proxy" }));
+        assert_eq!(time_request(), json!({ "op": "time" }));
+        assert_eq!(
+            config_request("interval_ms = 1000\n"),
+            json!({ "op": "config", "default": "interval_ms = 1000\n" })
+        );
+        assert_eq!(
+            schedule_every_ms_request("hud", 250),
+            json!({ "op": "schedule", "id": "hud", "every_ms": 250 })
+        );
+        assert_eq!(
+            schedule_after_ms_request("fade", 500),
+            json!({ "op": "schedule", "id": "fade", "after_ms": 500 })
+        );
+    }
+
+    #[test]
+    fn parse_v1_2_responses() {
+        let info = parse_proxy_info(json!({
+            "online": 12,
+            "max": 500,
+            "version": "0.3.0"
+        }))
+        .expect("parse proxy info");
+        assert_eq!(
+            info,
+            ProxyInfo {
+                online: 12,
+                max: 500,
+                version: "0.3.0".to_owned(),
+            }
+        );
+        assert!(matches!(
+            parse_proxy_info(json!({ "error": "unavailable" })),
+            Err(Error::Host(msg)) if msg == "unavailable"
+        ));
+
+        let ts = parse_time_ms(json!({ "unix_ms": 1764851234567u64 })).expect("parse time_ms");
+        assert_eq!(ts, 1764851234567);
+        assert!(matches!(
+            parse_time_ms(json!({ "error": "clock error" })),
+            Err(Error::Host(msg)) if msg == "clock error"
+        ));
+
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct MyCfg {
+            interval_ms: u64,
+            header: String,
+        }
+        let cfg: MyCfg = parse_config(json!({
+            "interval_ms": 1000,
+            "header": "&bMy Network"
+        }))
+        .expect("parse config");
+        assert_eq!(
+            cfg,
+            MyCfg {
+                interval_ms: 1000,
+                header: "&bMy Network".to_owned(),
+            }
+        );
+        assert!(matches!(
+            parse_config::<MyCfg>(json!({ "error": "invalid toml" })),
+            Err(Error::Host(msg)) if msg == "invalid toml"
+        ));
+    }
 }

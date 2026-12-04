@@ -30,10 +30,18 @@ With SQLite, only Sweep uses the database file. LuckPerms on backends cannot saf
 - **Wildcards**: `a.b.*` and `*`.
 - **Server-specific nodes**: `server=<name>`, matched against Sweep's server names in `[servers]`. Name your servers in `sweep.toml` the same as LuckPerms' `server` setting on each backend.
 - **Temporary nodes**: nodes with an `expiry` timestamp.
+- **Meta (`prefix`, `suffix`, `weight`)**: LuckPerms-style `prefix.<priority>.<text>`, `suffix.<priority>.<text>`, and `weight.<n>` nodes. Highest priority wins; ties go to the nearer holder (user, then inherited groups breadth-first).
 
 **Preserved but ignored by Sweep:** world-specific nodes and nodes with other contexts are left untouched in the database.
 
-**Not supported:** tracks, meta/prefix/suffix, and group weights (inheritance is resolved breadth-first in the order parents were added).
+**Not supported:** tracks (inheritance is always resolved breadth-first in the order parents were added).
+
+### Meta node format
+
+Like LuckPerms, meta is stored as ordinary permission nodes in the same tables:
+
+- `prefix.<priority>.<text>` / `suffix.<priority>.<text>` (value `true`). Inside `<text>`, the delimiter characters `.`, `/`, `-`, and `$` are backslash-escaped (`\.`, `\/`, `\-`, `\$`), for example `prefix.100.&c[Admin\.] ` for `&c[Admin.] `. `&` color codes are preserved.
+- `weight.<n>` on a group (the highest active `n` on the player's primary group is exposed to plugins as `weight`; `0` if none).
 
 ## Permission nodes
 
@@ -59,6 +67,11 @@ Run permission commands in game with `/perm ...` or from the console with `perm 
 /perm user <player> parent add <group>
 /perm user <player> parent remove <group>
 /perm user <player> parent set <group>
+/perm user <player> meta info
+/perm user <player> meta setprefix <priority> <text...>
+/perm user <player> meta setsuffix <priority> <text...>
+/perm user <player> meta removeprefix <priority>
+/perm user <player> meta removesuffix <priority>
 
 /perm group <group> create
 /perm group <group> delete
@@ -67,11 +80,19 @@ Run permission commands in game with `/perm ...` or from the console with `perm 
 /perm group <group> permission unset <node> [server=<name>]
 /perm group <group> parent add <group>
 /perm group <group> parent remove <group>
+/perm group <group> setweight <n>
+/perm group <group> meta info
+/perm group <group> meta setprefix <priority> <text...>
+/perm group <group> meta setsuffix <priority> <text...>
+/perm group <group> meta removeprefix <priority>
+/perm group <group> meta removesuffix <priority>
 
 /perm groups
 ```
 
 - `parent set <group>` makes `<group>` the player's primary group and removes other parents.
+- `meta setprefix` / `setsuffix` join the remaining arguments with spaces, strip one pair of surrounding `"..."` quotes (so trailing spaces like `"&c[Admin] "` are kept), keep `&` color codes, and replace any existing global prefix/suffix of the same priority on that user or group.
+- `setweight <n>` replaces any `weight.*` node on the group.
 - Durations accept `s`, `m`, `h`, `d` and combinations such as `30s`, `10m`, `2h`, `7d`, or `1d12h`.
 
 In-game admin commands match the console commands:

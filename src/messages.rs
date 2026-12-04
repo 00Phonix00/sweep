@@ -365,59 +365,50 @@ pub fn command_lines(lines: &[String]) -> Text {
 /// Converts `&0`-`&f` colors, `&l` bold, and `&r` reset into [`Text`] spans.
 /// Other Minecraft formatting codes (`&k`, `&m`, `&n`, `&o`) are ignored.
 pub fn legacy(text: &str) -> Text {
+    use crate::component::style;
+
     let mut out = Text::new();
     let mut color = WHITE;
     let mut bold = false;
+    let mut extra = 0u8;
     let mut buf = String::new();
     let mut chars = text.chars().peekable();
 
-    let flush = |out: Text, buf: &mut String, color: &'static str, bold: bool| -> Text {
+    let flush = |out: Text, buf: &mut String, color: &'static str, bold: bool, extra: u8| {
         if buf.is_empty() {
             return out;
         }
-        let s = std::mem::take(buf);
-        if bold {
-            out.bold(s, color)
-        } else {
-            out.push(s, color)
-        }
+        out.styled(std::mem::take(buf), color, bold, extra)
     };
 
     while let Some(ch) = chars.next() {
         if ch == '&'
             && let Some(&next) = chars.peek()
         {
-            if let Some(next_color) = legacy_color(next) {
+            // Like vanilla: a color code resets the decorations; &r resets everything.
+            let change = if let Some(c) = legacy_color(next) {
+                Some((c, false, 0))
+            } else {
+                match next.to_ascii_lowercase() {
+                    'l' => Some((color, true, extra)),
+                    'o' => Some((color, bold, extra | style::ITALIC)),
+                    'n' => Some((color, bold, extra | style::UNDERLINED)),
+                    'm' => Some((color, bold, extra | style::STRIKETHROUGH)),
+                    'k' => Some((color, bold, extra | style::OBFUSCATED)),
+                    'r' => Some((WHITE, false, 0)),
+                    _ => None,
+                }
+            };
+            if let Some((c, b, e)) = change {
                 chars.next();
-                out = flush(out, &mut buf, color, bold);
-                color = next_color;
-                bold = false;
+                out = flush(out, &mut buf, color, bold, extra);
+                (color, bold, extra) = (c, b, e);
                 continue;
-            }
-            match next.to_ascii_lowercase() {
-                'l' => {
-                    chars.next();
-                    out = flush(out, &mut buf, color, bold);
-                    bold = true;
-                    continue;
-                }
-                'r' => {
-                    chars.next();
-                    out = flush(out, &mut buf, color, bold);
-                    color = WHITE;
-                    bold = false;
-                    continue;
-                }
-                'k' | 'm' | 'n' | 'o' => {
-                    chars.next();
-                    continue;
-                }
-                _ => {}
             }
         }
         buf.push(ch);
     }
-    flush(out, &mut buf, color, bold)
+    flush(out, &mut buf, color, bold, extra)
 }
 
 /// Strips `&` formatting codes for plain console output.
@@ -588,17 +579,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_parses_colors_bold_reset_and_ignores_others() {
+    fn legacy_parses_colors_formats_and_reset() {
         let json: serde_json::Value =
-            serde_json::from_str(&legacy("&a&lHi &kX&r&cBye & B&").to_json(p::V1_21)).unwrap();
+            serde_json::from_str(&legacy("&a&lHi &kX&r&cBye & B&&7&m---&o!").to_json(p::V1_21))
+                .unwrap();
         let extra = json["extra"].as_array().unwrap();
-        assert_eq!(extra.len(), 2);
-        assert_eq!(extra[0]["text"], "Hi X");
+        assert_eq!(extra.len(), 5);
+        assert_eq!(extra[0]["text"], "Hi ");
         assert_eq!(extra[0]["color"], "green");
         assert_eq!(extra[0]["bold"], true);
-        assert_eq!(extra[1]["text"], "Bye & B&");
-        assert_eq!(extra[1]["color"], "red");
-        assert!(extra[1].get("bold").is_none());
+        assert_eq!(extra[1]["text"], "X");
+        assert_eq!(extra[1]["bold"], true);
+        assert_eq!(extra[1]["obfuscated"], true);
+        assert_eq!(extra[2]["text"], "Bye & B&");
+        assert_eq!(extra[2]["color"], "red");
+        assert!(extra[2].get("bold").is_none());
+        assert!(extra[2].get("obfuscated").is_none());
+        assert_eq!(extra[3]["text"], "---");
+        assert_eq!(extra[3]["color"], "gray");
+        assert_eq!(extra[3]["strikethrough"], true);
+        assert_eq!(extra[4]["text"], "!");
+        assert_eq!(extra[4]["strikethrough"], true);
+        assert_eq!(extra[4]["italic"], true);
     }
 
     #[test]

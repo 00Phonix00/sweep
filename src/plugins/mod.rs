@@ -1381,4 +1381,358 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn trap_recovery_resets_memory_recalls_init_and_disables_after_five_traps() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let manifest = r#"{"abi":1,"name":"counter","version":"1.0","events":["connected","disconnect","timer","login"],"commands":[{"name":"cntcmd"}],"channels":["counter:main"],"console":true}"#;
+        let reply_ok = r#"{"reply":"ok"}"#;
+        let init_req = r#"{"op":"init"}"#;
+        let count_req = r#"{"op":"count","n":0}"#;
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{m_esc}")
+                (data (i32.const 1024) "{r_esc}")
+                (data (i32.const 2048) "{init_esc}")
+                (data (i32.const 2100) "{count_esc}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_free") (param $ptr i32) (param $len i32))
+                (func (export "sweep_init") (result i64)
+                    (drop (call $host_call (i32.const 2048) (i32.const {init_len})))
+                    (call $pack (i32.const 16) (i32.const {m_len}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    (local $n i32)
+                    (local $tag i32)
+                    (local $x i32)
+                    (local.set $n (i32.add (i32.load (i32.const 3000)) (i32.const 1)))
+                    (i32.store (i32.const 3000) (local.get $n))
+                    (i32.store8 (i32.const 2118) (i32.add (i32.const 48) (local.get $n)))
+                    (drop (call $host_call (i32.const 2100) (i32.const {count_len})))
+                    ;; Byte at $ptr+10 is 'c' (connected), 'd' (disconnect), 't' (timer), 'l' (login)
+                    (local.set $tag (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))))
+                    ;; 'd' -> unreachable trap
+                    (if (i32.eq (local.get $tag) (i32.const 100))
+                        (then (unreachable))
+                    )
+                    ;; 'l' -> out-of-bounds memory read trap
+                    (if (i32.eq (local.get $tag) (i32.const 108))
+                        (then (drop (i32.load (i32.const 1048576))))
+                    )
+                    ;; 't' -> burn all fuel
+                    (if (i32.eq (local.get $tag) (i32.const 116))
+                        (then
+                            (loop $burn
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (br $burn)
+                            )
+                        )
+                    )
+                    (call $pack (i32.const 1024) (i32.const {r_len}))
+                )
+            )
+            "#,
+            m_esc = wat_escape(manifest),
+            m_len = manifest.len(),
+            r_esc = wat_escape(reply_ok),
+            r_len = reply_ok.len(),
+            init_esc = wat_escape(init_req),
+            init_len = init_req.len(),
+            count_esc = wat_escape(count_req),
+            count_len = count_req.len(),
+        );
+        let wasm = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("counter.wasm", &wasm, &host).unwrap();
+
+        let count_ops = |op: &str| {
+            host.recorded()
+                .into_iter()
+                .filter(|(_, v)| v.get("op").and_then(Value::as_str) == Some(op))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(count_ops("init").len(), 1);
+
+        let connected = Event::Connected {
+            player: json!({"name": "Notch"}),
+            server: "lobby".into(),
+            previous: None,
+        };
+        let disconnect = Event::Disconnect {
+            player: json!({"name": "Notch"}),
+        };
+        let login = Event::Login {
+            player: json!({"name": "Notch"}),
+        };
+        let timer = Event::Timer {
+            id: "tick".to_string(),
+        };
+
+        // Two normal events increment counter in linear memory: 1, then 2.
+        assert_eq!(
+            plugins.dispatch(&connected, &host).reply.as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            plugins.dispatch(&connected, &host).reply.as_deref(),
+            Some("ok")
+        );
+        let counts: Vec<_> = count_ops("count")
+            .into_iter()
+            .map(|(_, v)| v["n"].as_i64().unwrap())
+            .collect();
+        assert_eq!(counts, vec![1, 2]);
+
+        // Unreachable trap: failure 1/5 -> re-instantiates and calls sweep_init again.
+        assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
+        assert_eq!(count_ops("init").len(), 2);
+        assert_eq!(plugins.commands().len(), 1);
+        assert_eq!(plugins.channels().len(), 1);
+        assert!(plugins.console_allowed("counter"));
+
+        // Next event works with fresh memory (counter starts at 1 again) and resets failures.
+        assert_eq!(
+            plugins.dispatch(&connected, &host).reply.as_deref(),
+            Some("ok")
+        );
+        let last_count = count_ops("count").last().unwrap().1["n"].as_i64().unwrap();
+        assert_eq!(last_count, 1);
+
+        // Out-of-fuel trap via dispatch_to(Timer): re-instantiates and calls sweep_init again.
+        assert_eq!(
+            plugins.dispatch_to("counter", &timer, &host),
+            Response::default()
+        );
+        assert_eq!(count_ops("init").len(), 3);
+        assert_eq!(
+            plugins.dispatch(&connected, &host).reply.as_deref(),
+            Some("ok")
+        );
+        let last_count = count_ops("count").last().unwrap().1["n"].as_i64().unwrap();
+        assert_eq!(last_count, 1);
+
+        // Memory out-of-bounds trap: re-instantiates and calls sweep_init again.
+        assert_eq!(plugins.dispatch(&login, &host), Response::default());
+        assert_eq!(count_ops("init").len(), 4);
+        assert_eq!(
+            plugins.dispatch(&connected, &host).reply.as_deref(),
+            Some("ok")
+        );
+        let last_count = count_ops("count").last().unwrap().1["n"].as_i64().unwrap();
+        assert_eq!(last_count, 1);
+
+        // Five consecutive traps disable the plugin (4 via dispatch, 5th via dispatch_to).
+        for i in 0..4 {
+            assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
+            assert!(plugins.plugins[0].is_enabled());
+            assert_eq!(count_ops("init").len(), 5 + i);
+        }
+        assert_eq!(
+            plugins.dispatch_to("counter", &timer, &host),
+            Response::default()
+        );
+        assert!(!plugins.plugins[0].is_enabled());
+        assert!(plugins.commands().is_empty());
+        assert!(plugins.channels().is_empty());
+        assert!(!plugins.console_allowed("counter"));
+        // Disabled on the 5th trap; no extra init call afterwards.
+        assert_eq!(count_ops("init").len(), 8);
+
+        let before_ignored = count_ops("count").len();
+        assert_eq!(plugins.dispatch(&connected, &host), Response::default());
+        assert_eq!(count_ops("count").len(), before_ignored);
+    }
+
+    #[test]
+    fn non_trap_failure_does_not_reinstantiate() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let manifest =
+            r#"{"abi":1,"name":"badresp","version":"1.0","events":["connected","disconnect"]}"#;
+        let reply_ok = r#"{"reply":"ok"}"#;
+        let reply_bad = r#"not valid json{"#;
+        let init_req = r#"{"op":"init"}"#;
+        let count_req = r#"{"op":"count","n":0}"#;
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{m_esc}")
+                (data (i32.const 1024) "{r_ok_esc}")
+                (data (i32.const 1280) "{r_bad_esc}")
+                (data (i32.const 2048) "{init_esc}")
+                (data (i32.const 2100) "{count_esc}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_init") (result i64)
+                    (drop (call $host_call (i32.const 2048) (i32.const {init_len})))
+                    (call $pack (i32.const 16) (i32.const {m_len}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    (local $n i32)
+                    (local.set $n (i32.add (i32.load (i32.const 3000)) (i32.const 1)))
+                    (i32.store (i32.const 3000) (local.get $n))
+                    (i32.store8 (i32.const 2118) (i32.add (i32.const 48) (local.get $n)))
+                    (drop (call $host_call (i32.const 2100) (i32.const {count_len})))
+                    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 100))
+                        (then (return (call $pack (i32.const 1280) (i32.const {r_bad_len}))))
+                    )
+                    (call $pack (i32.const 1024) (i32.const {r_ok_len}))
+                )
+            )
+            "#,
+            m_esc = wat_escape(manifest),
+            m_len = manifest.len(),
+            r_ok_esc = wat_escape(reply_ok),
+            r_ok_len = reply_ok.len(),
+            r_bad_esc = wat_escape(reply_bad),
+            r_bad_len = reply_bad.len(),
+            init_esc = wat_escape(init_req),
+            init_len = init_req.len(),
+            count_esc = wat_escape(count_req),
+            count_len = count_req.len(),
+        );
+        let wasm = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("badresp.wasm", &wasm, &host).unwrap();
+
+        let connected = Event::Connected {
+            player: json!({"name": "Notch"}),
+            server: "lobby".into(),
+            previous: None,
+        };
+        let disconnect = Event::Disconnect {
+            player: json!({"name": "Notch"}),
+        };
+
+        assert_eq!(
+            plugins.dispatch(&connected, &host).reply.as_deref(),
+            Some("ok")
+        );
+        assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
+        assert_eq!(
+            plugins.dispatch(&connected, &host).reply.as_deref(),
+            Some("ok")
+        );
+
+        let recorded = host.recorded();
+        let init_calls = recorded
+            .iter()
+            .filter(|(_, v)| v.get("op").and_then(Value::as_str) == Some("init"))
+            .count();
+        let counts: Vec<_> = recorded
+            .iter()
+            .filter(|(_, v)| v.get("op").and_then(Value::as_str) == Some("count"))
+            .map(|(_, v)| v["n"].as_i64().unwrap())
+            .collect();
+        // No re-instantiation occurred: init was only called once, and memory kept counting.
+        assert_eq!(init_calls, 1);
+        assert_eq!(counts, vec![1, 2, 3]);
+
+        // Five consecutive invalid JSON failures still disable the plugin without re-instantiating.
+        for _ in 0..5 {
+            assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
+        }
+        assert!(!plugins.plugins[0].is_enabled());
+        let init_calls_after = host
+            .recorded()
+            .into_iter()
+            .filter(|(_, v)| v.get("op").and_then(Value::as_str) == Some("init"))
+            .count();
+        assert_eq!(init_calls_after, 1);
+    }
+
+    #[test]
+    fn trap_recovery_disables_plugin_when_reinit_changes_name() {
+        let host = FakeHost::with_reply(json!({
+            "abi": 1,
+            "name": "stable",
+            "version": "1.0",
+            "events": ["disconnect"]
+        }));
+        let mut plugins = Plugins::none();
+
+        let req = r#"{"op":"manifest"}"#;
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{req_esc}")
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_init") (result i64)
+                    (call $host_call (i32.const 16) (i32.const {req_len}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    (unreachable)
+                )
+            )
+            "#,
+            req_esc = wat_escape(req),
+            req_len = req.len(),
+        );
+        let wasm = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("mutable.wasm", &wasm, &host).unwrap();
+        assert!(plugins.plugins[0].is_enabled());
+
+        // Change manifest name returned on re-init after trap.
+        *host.reply.lock().unwrap() = json!({
+            "abi": 1,
+            "name": "changed",
+            "version": "1.0",
+            "events": ["disconnect"]
+        });
+
+        let _ = plugins.dispatch(
+            &Event::Disconnect {
+                player: json!({"name": "Notch"}),
+            },
+            &host,
+        );
+        assert!(!plugins.plugins[0].is_enabled());
+    }
 }

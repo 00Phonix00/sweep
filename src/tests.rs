@@ -173,7 +173,13 @@ async fn backend_conn(
                     .encode(PROTO);
                 c.send(&Packet::new(0x1D, reason)).await?;
                 return Ok(());
+            } else if cmd == "keepalive" {
+                c.send(&Packet::new(0x26, 987_654_321i64.to_be_bytes().to_vec()))
+                    .await?;
             }
+        } else if p.id == 0x18 {
+            let id = p.reader().i64()?;
+            ev.send(format!("{name}:keepalive:{id}"))?;
         }
     }
 }
@@ -1556,4 +1562,994 @@ fn bench_config_loads_and_validates() {
     let cfg = Config::load(&path).unwrap();
     assert_eq!(cfg.try_servers, vec!["lobbies"]);
     assert!(crate::balance::is_group(&cfg.groups, "lobbies"));
+}
+
+/// WAT plugin that calls `host_call` on the request stored at offset 1024 when a command runs,
+/// and replies with the JSON returned by `host_call` (`{"reply": "<json>"}`) by writing
+/// a fixed `reply` wrapper or echoing via `host_call` directly.
+/// For simplicity, this builds a WAT plugin that executes `host_call` on `connected` and/or `command`.
+fn wat_host_caller_plugin(name: &str, cmd_name: &str, host_req_json: &str) -> Vec<u8> {
+    let manifest = format!(
+        r#"{{"abi":1,"name":"{name}","version":"1.2.0","events":["command"],"commands":[{{"name":"{cmd_name}"}}]}}"#
+    );
+    let prefix = r#"{"reply":"#;
+    let suffix = r#"}"#;
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{req_esc}")
+            (data (i32.const 2048) "{pfx_esc}")
+            (data (i32.const 2064) "{sfx_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $res i64)
+                (local $rptr i32)
+                (local $rlen i32)
+                (local $out i32)
+                (local $i i32)
+                (local $b i32)
+                (local.set $res (call $host_call (i32.const 1024) (i32.const {req_len})))
+                (local.set $rptr (i32.wrap_i64 (i64.shr_u (local.get $res) (i64.const 32))))
+                (local.set $rlen (i32.wrap_i64 (local.get $res)))
+                ;; Build {{"reply":"<escaped>"}} with quotes replaced by ' so it stays valid JSON.
+                (local.set $out (global.get $heap))
+                (global.set $heap (i32.add (local.get $out) (i32.add (local.get $rlen) (i32.const 32))))
+                (memory.copy (local.get $out) (i32.const 2048) (i32.const {pfx_len}))
+                (i32.store8 (i32.add (local.get $out) (i32.const {pfx_len})) (i32.const 34))
+                (local.set $i (i32.const 0))
+                (block $done
+                    (loop $loop
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $rlen)))
+                        (local.set $b (i32.load8_u (i32.add (local.get $rptr) (local.get $i))))
+                        (if (i32.eq (local.get $b) (i32.const 34))
+                            (then (local.set $b (i32.const 39)))
+                        )
+                        (i32.store8
+                            (i32.add (local.get $out) (i32.add (i32.const {pfx_plus1}) (local.get $i)))
+                            (local.get $b)
+                        )
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $loop)
+                    )
+                )
+                (i32.store8
+                    (i32.add (local.get $out) (i32.add (i32.const {pfx_plus1}) (local.get $rlen)))
+                    (i32.const 34)
+                )
+                (memory.copy
+                    (i32.add (local.get $out) (i32.add (i32.const {pfx_plus2}) (local.get $rlen)))
+                    (i32.const 2064)
+                    (i32.const {sfx_len})
+                )
+                (call $pack (local.get $out) (i32.add (local.get $rlen) (i32.const {wrap_len})))
+            )
+        )
+        "#,
+        m_esc = wat_escape(&manifest),
+        m_len = manifest.len(),
+        req_esc = wat_escape(host_req_json),
+        req_len = host_req_json.len(),
+        pfx_esc = wat_escape(prefix),
+        pfx_len = prefix.len(),
+        pfx_plus1 = prefix.len() + 1,
+        pfx_plus2 = prefix.len() + 2,
+        sfx_esc = wat_escape(suffix),
+        sfx_len = suffix.len(),
+        wrap_len = prefix.len() + 2 + suffix.len(),
+    );
+    wat::parse_str(&src).expect("valid wat")
+}
+
+#[tokio::test]
+async fn plugins_1_2_players_meta_and_ping_from_keepalive() {
+    use crate::plugins::Host;
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let wasm = wat_host_caller_plugin("p12meta", "checkplayers", r#"{"op":"players"}"#);
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("p12meta.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // Set default group prefix via console command (quoted so trailing space is preserved).
+    let Outcome::Lines(lines) =
+        console::execute(&proxy, r#"perm group default meta setprefix 10 "&7[P] ""#).await
+    else {
+        panic!("expected lines");
+    };
+    assert!(lines.iter().any(|l| l.contains(r#""&7[P] ""#)), "{lines:?}");
+
+    let mut c = join(addr).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    // Before any keep-alive, ping is null and meta fields are populated.
+    let players = proxy.call("p12meta", &serde_json::json!({"op": "players"}));
+    assert_eq!(players[0]["group"], "default");
+    assert_eq!(players[0]["prefix"], "&7[P] ");
+    assert_eq!(players[0]["suffix"], serde_json::Value::Null);
+    assert_eq!(players[0]["weight"], 0);
+    assert_eq!(players[0]["ping"], serde_json::Value::Null);
+
+    // Also verify from inside the WASM plugin via /checkplayers.
+    let Outcome::Lines(lines) = console::execute(&proxy, "checkplayers").await else {
+        panic!("expected lines");
+    };
+    assert!(lines[0].contains("'prefix':'[P] '"), "{lines:?}");
+    assert!(lines[0].contains("'group':'default'"), "{lines:?}");
+    assert!(lines[0].contains("'weight':0"), "{lines:?}");
+    assert!(lines[0].contains("'ping':null"), "{lines:?}");
+
+    // Trigger keepalive from backend -> client waits 10ms -> answers -> players op shows ping.
+    command(&mut c, "keepalive").await;
+    assert_eq!(next_event(&mut ev).await, "a:command:keepalive");
+    let ka = expect(&mut c, 0x26).await;
+    let ka_id = ka.reader().i64().unwrap();
+    assert_eq!(ka_id, 987_654_321);
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    c.send(&Packet::new(0x18, ka_id.to_be_bytes().to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:keepalive:987654321");
+
+    let players = proxy.call("p12meta", &serde_json::json!({"op": "players"}));
+    let ping = players[0]["ping"]
+        .as_u64()
+        .expect("ping should be measured");
+    assert!(ping >= 5, "expected ping >= 5ms, got {ping}");
+}
+
+#[tokio::test]
+async fn plugins_1_2_tab_header_footer_dedup_and_display_look() {
+    use crate::plugins::Host;
+    // Backend that broadcasts ADD_PLAYER for each connecting player to all connected clients.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener.local_addr().unwrap().to_string();
+    let (add_tx, _) = tokio::sync::broadcast::channel::<(uuid::Uuid, String)>(16);
+    let peers: Arc<std::sync::Mutex<Vec<(uuid::Uuid, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    tokio::spawn({
+        let add_tx = add_tx.clone();
+        let peers = peers.clone();
+        async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let add_tx = add_tx.clone();
+                let mut add_rx = add_tx.subscribe();
+                let peers = peers.clone();
+                tokio::spawn(async move {
+                    let mut c = Conn::new(s);
+                    let _hs = c.read().await.unwrap();
+                    let _start = c.read().await.unwrap();
+                    let mut w = Writer::new();
+                    w.varint(16);
+                    c.send(&w.packet(0x03)).await.unwrap();
+                    c.set_compression(16);
+                    let mut w = Writer::new();
+                    w.varint(7).string("velocity:player_info").bytes(&[4]);
+                    c.send(&w.packet(0x04)).await.unwrap();
+                    let resp = c.read().await.unwrap();
+                    let mut r = resp.reader();
+                    r.varint().unwrap();
+                    r.bytes(1).unwrap();
+                    let signed = r.remaining();
+                    let (_, payload) = signed.split_at(32);
+                    let mut r = crate::protocol::Reader::new(payload);
+                    r.varint().unwrap();
+                    let _ip = r.string(64).unwrap();
+                    let uuid = r.uuid().unwrap();
+                    let name = r.string(16).unwrap();
+
+                    c.send(&Packet::new(0x02, vec![])).await.unwrap();
+                    assert_eq!(c.read().await.unwrap().id, 0x03);
+                    let mut w = Writer::new();
+                    w.string("sweep:server").bytes(b"a");
+                    c.send(&w.packet(0x01)).await.unwrap();
+                    c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+                        .await
+                        .unwrap();
+                    while c.read().await.unwrap().id != 0x00 {}
+                    c.send(&Packet::new(0x03, vec![])).await.unwrap();
+                    while c.read().await.unwrap().id != 0x03 {}
+
+                    let mut w = Writer::new();
+                    w.bytes(
+                        &crate::component::Text::new()
+                            .push("welcome to a", "white")
+                            .encode(PROTO),
+                    )
+                    .bytes(&[0]);
+                    c.send(&w.packet(0x6C)).await.unwrap();
+                    let mut w = Writer::new();
+                    w.varint(2)
+                        .bytes(&[0x00])
+                        .varint(1)
+                        .varint(1)
+                        .bytes(&[0x05])
+                        .varint(0)
+                        .string("spawn")
+                        .varint(0);
+                    c.send(&w.packet(0x11)).await.unwrap();
+
+                    let peers_snapshot = {
+                        let mut guard = peers.lock().unwrap();
+                        guard.push((uuid, name.clone()));
+                        guard.clone()
+                    };
+                    // Send existing peers + self ADD_PLAYER to this connection
+                    for (pu, pn) in &peers_snapshot {
+                        let mut w = Writer::new();
+                        w.0.push(0x01 | 0x08);
+                        w.varint(1).uuid(pu).string(pn).varint(0).bool(true);
+                        c.send(&w.packet(0x3E)).await.unwrap();
+                    }
+                    let _ = add_tx.send((uuid, name));
+
+                    loop {
+                        tokio::select! {
+                            Ok((pu, pn)) = add_rx.recv() => {
+                                if pu != uuid {
+                                    let mut w = Writer::new();
+                                    w.0.push(0x01 | 0x08);
+                                    w.varint(1).uuid(&pu).string(&pn).varint(0).bool(true);
+                                    let _ = c.send(&w.packet(0x3E)).await;
+                                }
+                            }
+                            res = c.reader.read() => {
+                                if !matches!(res, Ok(Some(_))) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", addr_b)]).await;
+    let (mut c_alice, _) = join_as(addr, "Alice", "localhost", None).await;
+    let (mut c_bob, _) = join_as(addr, "Bob", "localhost", None).await;
+
+    // Drain backend's ADD_PLAYER packets on both clients.
+    expect(&mut c_alice, 0x3E).await; // Alice
+    expect(&mut c_alice, 0x3E).await; // Bob
+    expect(&mut c_bob, 0x3E).await; // Alice
+    expect(&mut c_bob, 0x3E).await; // Bob
+
+    // 1. tab header/footer with newline
+    let res = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "Alice",
+                "header": "&bLine1\n&7Line2",
+                "footer": "&eFoot"
+            }]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+    let hf = expect(&mut c_alice, 0x6D).await;
+    assert!(contains(&hf.data, "Line1\n"));
+    assert!(contains(&hf.data, "Line2"));
+    assert!(contains(&hf.data, "Foot"));
+
+    // 2. Calling again with identical values sends nothing new
+    let res2 = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "Alice",
+                "header": "&bLine1\n&7Line2",
+                "footer": "&eFoot"
+            }]
+        }),
+    );
+    assert_eq!(res2, serde_json::json!({"ok": true, "updated": 1}));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), c_alice.read())
+            .await
+            .is_err(),
+        "identical tab call should emit no packets"
+    );
+
+    // 3. Setting display sends player_info_update with DISPLAY_NAME to both clients
+    let res3 = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "Alice",
+                "display": "&c[Admin] Alice"
+            }]
+        }),
+    );
+    assert_eq!(res3, serde_json::json!({"ok": true, "updated": 1}));
+    let alice_uuid = crate::auth::offline_uuid("Alice");
+    for client in [&mut c_alice, &mut c_bob] {
+        let pkt = expect(client, 0x3E).await;
+        let mut r = pkt.reader();
+        assert_eq!(r.bytes(1).unwrap()[0], 0x20); // ACT_DISPLAY_NAME
+        assert_eq!(r.varint().unwrap(), 1);
+        assert_eq!(r.uuid().unwrap(), alice_uuid);
+        assert!(r.bool().unwrap());
+        assert!(contains(&pkt.data, "[Admin] Alice"));
+    }
+}
+
+#[tokio::test]
+async fn plugins_1_2_tab_global_across_backends() {
+    use crate::plugins::Host;
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx.clone()).await;
+    let b = fake_backend("b", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            forced_hosts: BTreeMap::from([("b.example.com".into(), vec!["b".into()])]),
+            ..Default::default()
+        },
+        &[("a", a), ("b", b)],
+    )
+    .await;
+
+    let (mut c_alice, srv_a) = join_as(addr, "Alice", "localhost", None).await;
+    let (mut c_bob, srv_b) = join_as(addr, "Bob", "b.example.com", None).await;
+    assert_eq!(srv_a, "a");
+    assert_eq!(srv_b, "b");
+
+    let res = proxy.call(
+        "tabtest",
+        &serde_json::json!({"op": "tab_global", "groups": [["*"]]}),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true}));
+
+    let p_alice = expect(&mut c_alice, 0x3E).await;
+    let mut r = p_alice.reader();
+    assert_ne!(r.bytes(1).unwrap()[0] & 0x01, 0); // ACT_ADD_PLAYER
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.uuid().unwrap(), crate::auth::offline_uuid("Bob"));
+    assert_eq!(r.string(16).unwrap(), "Bob");
+
+    let p_bob = expect(&mut c_bob, 0x3E).await;
+    let mut r = p_bob.reader();
+    assert_ne!(r.bytes(1).unwrap()[0] & 0x01, 0);
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.uuid().unwrap(), crate::auth::offline_uuid("Alice"));
+    assert_eq!(r.string(16).unwrap(), "Alice");
+
+    // null turns it off and removes the extra entries
+    let off = proxy.call(
+        "tabtest",
+        &serde_json::json!({"op": "tab_global", "groups": null}),
+    );
+    assert_eq!(off, serde_json::json!({"ok": true}));
+
+    let rem_alice = expect(&mut c_alice, 0x3D).await;
+    let mut r = rem_alice.reader();
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.uuid().unwrap(), crate::auth::offline_uuid("Bob"));
+
+    let rem_bob = expect(&mut c_bob, 0x3D).await;
+    let mut r = rem_bob.reader();
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.uuid().unwrap(), crate::auth::offline_uuid("Alice"));
+}
+
+#[tokio::test]
+async fn plugins_1_2_bossbar_and_sidebar() {
+    use crate::plugins::Host;
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    let mut c = join(addr).await;
+
+    // Boss bar add
+    let res = proxy.call(
+        "hudplug",
+        &serde_json::json!({
+            "op": "bossbar",
+            "updates": [{
+                "player": "Tester",
+                "id": "news",
+                "text": "&eWelcome!",
+                "progress": 0.5,
+                "color": "yellow",
+                "style": "notched_10"
+            }]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+    let add_bar = expect(&mut c, 0x0A).await;
+    let mut r = add_bar.reader();
+    let bar_uuid = r.uuid().unwrap();
+    assert_eq!(r.varint().unwrap(), 0); // add
+    assert!(contains(&add_bar.data, "Welcome!"));
+
+    // Boss bar remove
+    let res = proxy.call(
+        "hudplug",
+        &serde_json::json!({
+            "op": "bossbar",
+            "updates": [{"player": "Tester", "id": "news", "remove": true}]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+    let rem_bar = expect(&mut c, 0x0A).await;
+    let mut r = rem_bar.reader();
+    assert_eq!(r.uuid().unwrap(), bar_uuid);
+    assert_eq!(r.varint().unwrap(), 1); // remove
+
+    // Sidebar show -> objective create + scores + display slot 1
+    let res = proxy.call(
+        "hudplug",
+        &serde_json::json!({
+            "op": "sidebar",
+            "updates": [{
+                "player": "Tester",
+                "title": "&bBoard",
+                "lines": ["&aFirst", "&7Second"]
+            }]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+
+    let obj = expect(&mut c, 0x5E).await;
+    let mut r = obj.reader();
+    assert_eq!(r.string(32767).unwrap(), "sweep_sidebar");
+    assert_eq!(r.bytes(1).unwrap()[0], 0); // create
+    assert!(contains(&obj.data, "Board"));
+
+    let s0 = expect(&mut c, 0x61).await;
+    let mut r = s0.reader();
+    assert_eq!(r.string(32767).unwrap(), "l0");
+    assert_eq!(r.string(32767).unwrap(), "sweep_sidebar");
+    assert_eq!(r.varint().unwrap(), 15);
+    assert!(contains(&s0.data, "First"));
+
+    let s1 = expect(&mut c, 0x61).await;
+    let mut r = s1.reader();
+    assert_eq!(r.string(32767).unwrap(), "l1");
+    assert_eq!(r.string(32767).unwrap(), "sweep_sidebar");
+    assert_eq!(r.varint().unwrap(), 14);
+    assert!(contains(&s1.data, "Second"));
+
+    let disp = expect(&mut c, 0x57).await;
+    let mut r = disp.reader();
+    assert_eq!(r.varint().unwrap(), 1); // slot 1 = sidebar
+    assert_eq!(r.string(32767).unwrap(), "sweep_sidebar");
+
+    // Sidebar remove
+    let res = proxy.call(
+        "hudplug",
+        &serde_json::json!({
+            "op": "sidebar",
+            "updates": [{"player": "Tester", "title": null}]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+    let rem_obj = expect(&mut c, 0x5E).await;
+    let mut r = rem_obj.reader();
+    assert_eq!(r.string(32767).unwrap(), "sweep_sidebar");
+    assert_eq!(r.bytes(1).unwrap()[0], 1); // remove
+}
+
+#[tokio::test]
+async fn plugins_1_2_config_and_ms_timer() {
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let manifest = r#"{"abi":1,"name":"cfgms","version":"1.2.0","events":["connected","timer","command"],"commands":[{"name":"readcfg"}]}"#;
+    let cfg_req = r#"{"op":"config","default":"greeting = \"hello\"\ninterval_ms = 60\n"}"#;
+    let sched_req = r#"{"op":"schedule","id":"fast","after_ms":60}"#;
+    let timer_msg = r#"{"op":"message","player":"Tester","text":"&aMsTimerFired"}"#;
+    let prefix = r#"{"reply":"#;
+    let suffix = r#"}"#;
+
+    let wat_src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 512) "{cfg_esc}")
+            (data (i32.const 1024) "{sched_esc}")
+            (data (i32.const 1536) "{tmsg_esc}")
+            (data (i32.const 2048) "{pfx_esc}")
+            (data (i32.const 2064) "{sfx_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $b i32)
+                (local $res i64)
+                (local $rptr i32)
+                (local $rlen i32)
+                (local $out i32)
+                (local $i i32)
+                (local $ch i32)
+                ;; event "timer" has 't' (116) at offset 10; "command" has 'm' (109) at offset 12.
+                (local.set $b (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))))
+                (if (i32.eq (local.get $b) (i32.const 116))
+                    (then
+                        (drop (call $host_call (i32.const 1536) (i32.const {tmsg_len})))
+                        (return (i64.const 0))
+                    )
+                )
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 12))) (i32.const 109))
+                    (then
+                        (local.set $res (call $host_call (i32.const 512) (i32.const {cfg_len})))
+                        (local.set $rptr (i32.wrap_i64 (i64.shr_u (local.get $res) (i64.const 32))))
+                        (local.set $rlen (i32.wrap_i64 (local.get $res)))
+                        (local.set $out (global.get $heap))
+                        (global.set $heap (i32.add (local.get $out) (i32.add (local.get $rlen) (i32.const 32))))
+                        (memory.copy (local.get $out) (i32.const 2048) (i32.const {pfx_len}))
+                        (i32.store8 (i32.add (local.get $out) (i32.const {pfx_len})) (i32.const 34))
+                        (local.set $i (i32.const 0))
+                        (block $done
+                            (loop $loop
+                                (br_if $done (i32.ge_u (local.get $i) (local.get $rlen)))
+                                (local.set $ch (i32.load8_u (i32.add (local.get $rptr) (local.get $i))))
+                                (if (i32.eq (local.get $ch) (i32.const 34))
+                                    (then (local.set $ch (i32.const 39)))
+                                )
+                                (i32.store8
+                                    (i32.add (local.get $out) (i32.add (i32.const {pfx_plus1}) (local.get $i)))
+                                    (local.get $ch)
+                                )
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $loop)
+                            )
+                        )
+                        (i32.store8
+                            (i32.add (local.get $out) (i32.add (i32.const {pfx_plus1}) (local.get $rlen)))
+                            (i32.const 34)
+                        )
+                        (memory.copy
+                            (i32.add (local.get $out) (i32.add (i32.const {pfx_plus2}) (local.get $rlen)))
+                            (i32.const 2064)
+                            (i32.const {sfx_len})
+                        )
+                        (return (call $pack (local.get $out) (i32.add (local.get $rlen) (i32.const {wrap_len}))))
+                    )
+                )
+                ;; connected: schedule 60ms timer
+                (drop (call $host_call (i32.const 1024) (i32.const {sched_len})))
+                (i64.const 0)
+            )
+        )
+        "#,
+        m_esc = wat_escape(manifest),
+        m_len = manifest.len(),
+        cfg_esc = wat_escape(cfg_req),
+        cfg_len = cfg_req.len(),
+        sched_esc = wat_escape(sched_req),
+        sched_len = sched_req.len(),
+        tmsg_esc = wat_escape(timer_msg),
+        tmsg_len = timer_msg.len(),
+        pfx_esc = wat_escape(prefix),
+        pfx_len = prefix.len(),
+        pfx_plus1 = prefix.len() + 1,
+        pfx_plus2 = prefix.len() + 2,
+        sfx_esc = wat_escape(suffix),
+        sfx_len = suffix.len(),
+        wrap_len = prefix.len() + 2 + suffix.len(),
+    );
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "cfgms.wasm",
+            &wat::parse_str(&wat_src).unwrap(),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // Command triggers config op: writes default file and returns parsed JSON.
+    let Outcome::Lines(lines) = console::execute(&proxy, "readcfg").await else {
+        panic!("expected lines");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&lines[0].replace('\'', "\"")).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({"greeting": "hello", "interval_ms": 60})
+    );
+    let cfg_path = proxy.plugins_dir().join("cfgms.toml");
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        "greeting = \"hello\"\ninterval_ms = 60\n"
+    );
+
+    // Joining triggers connected -> 60ms timer -> fires well under 500ms.
+    let mut c = join(addr).await;
+    let pkt = tokio::time::timeout(Duration::from_millis(500), c.read())
+        .await
+        .expect("ms timer did not fire within 500ms")
+        .unwrap();
+    assert_eq!(pkt.id, 0x6C);
+    assert!(contains(&pkt.data, "MsTimerFired"));
+
+    // Verify proxy and time ops too.
+    use crate::plugins::Host;
+    let pinfo = proxy.call("cfgms", &serde_json::json!({"op": "proxy"}));
+    assert_eq!(
+        pinfo,
+        serde_json::json!({
+            "online": 1,
+            "max": 10,
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    );
+    let tinfo = proxy.call("cfgms", &serde_json::json!({"op": "time"}));
+    assert!(tinfo["unix_ms"].as_u64().unwrap() > 1_700_000_000_000);
+}
+
+#[tokio::test]
+async fn plugins_1_2_switch_seamless_vs_reconfiguration() {
+    use crate::plugins::Host;
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx.clone()).await;
+    let b = fake_backend("b", ev_tx.clone()).await;
+    let m = fake_backend("modded", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            ..Default::default()
+        },
+        &[("a", a), ("b", b), ("modded", m)],
+    )
+    .await;
+
+    let mut c = join(addr).await;
+
+    // Activate header and sidebar on server a
+    proxy.call(
+        "swplug",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{"player": "Tester", "header": "&bHead", "footer": "&7Foot"}]
+        }),
+    );
+    expect(&mut c, 0x6D).await;
+
+    proxy.call(
+        "swplug",
+        &serde_json::json!({
+            "op": "sidebar",
+            "updates": [{"player": "Tester", "title": "&bSB", "lines": ["&fLine"]}]
+        }),
+    );
+    expect(&mut c, 0x5E).await; // create objective
+    expect(&mut c, 0x61).await; // score
+    expect(&mut c, 0x57).await; // display slot 1
+
+    // 1. Seamless switch to b: re-sends header/footer, does NOT re-create objective
+    command(&mut c, "server b").await;
+    let msg = expect(&mut c, 0x6C).await;
+    assert!(contains(&msg.data, "Connecting to "));
+    expect(&mut c, 0x0F).await; // title clear
+    let hf = expect(&mut c, 0x6D).await; // header/footer re-sent
+    assert!(contains(&hf.data, "Head"));
+    let welcome = expect(&mut c, 0x6C).await; // straight to b's play packets
+    assert!(contains(&welcome.data, "welcome to b"));
+    expect(&mut c, 0x11).await; // command tree
+
+    // 2. Reconfiguration switch to modded: re-creates objective after config finishes
+    command(&mut c, "server modded").await;
+    expect(&mut c, 0x6C).await; // Connecting to modded
+    expect(&mut c, 0x0F).await; // title clear
+    expect(&mut c, 0x69).await; // start configuration
+    c.send(&Packet::new(0x0C, vec![])).await.unwrap(); // config ack
+
+    expect(&mut c, 0x01).await; // sweep:server
+    expect(&mut c, 0x07).await; // registry data
+    expect(&mut c, 0x03).await; // finish configuration
+    c.send(&Packet::new(0x03, vec![])).await.unwrap(); // finish ack -> re-enters PLAY
+
+    let hf2 = expect(&mut c, 0x6D).await;
+    assert!(contains(&hf2.data, "Head"));
+    let obj2 = expect(&mut c, 0x5E).await;
+    let mut r = obj2.reader();
+    assert_eq!(r.string(32767).unwrap(), "sweep_sidebar");
+    assert_eq!(r.bytes(1).unwrap()[0], 0); // create
+    expect(&mut c, 0x61).await; // score
+    expect(&mut c, 0x57).await; // display objective
+    let welcome_m = expect(&mut c, 0x6C).await;
+    assert!(contains(&welcome_m.data, "welcome to modded"));
+    expect(&mut c, 0x11).await;
+}
+
+#[tokio::test]
+async fn plugins_1_2_hud_defaults_overrides_and_reset() {
+    use crate::plugins::Host;
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let (mut c_alice, _) = join_as(addr, "Alice", "localhost", None).await;
+    let (mut c_bob, _) = join_as(addr, "Bob", "localhost", None).await;
+
+    // 1. "*" header/footer with %player% and %online% renders per player
+    let res = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "*",
+                "header": "&bHi %player% (%online%)",
+                "footer": "&7srv:%server%",
+                "order": "%weight%"
+            }]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 2}));
+
+    let hf_a = expect(&mut c_alice, 0x6D).await;
+    assert!(contains(&hf_a.data, "Hi Alice (2)"));
+    assert!(contains(&hf_a.data, "srv:a"));
+
+    let hf_b = expect(&mut c_bob, 0x6D).await;
+    assert!(contains(&hf_b.data, "Hi Bob (2)"));
+    assert!(contains(&hf_b.data, "srv:a"));
+
+    // 2. A player who joins later gets the default (and %online% updates to 3 for everyone)
+    let (mut c_charlie, _) = join_as(addr, "Charlie", "localhost", None).await;
+
+    let hf_c = expect(&mut c_charlie, 0x6D).await;
+    assert!(contains(&hf_c.data, "Hi Charlie (3)"));
+    assert!(contains(&hf_c.data, "srv:a"));
+
+    let hf_a2 = expect(&mut c_alice, 0x6D).await;
+    assert!(contains(&hf_a2.data, "Hi Alice (3)"));
+    let hf_b2 = expect(&mut c_bob, 0x6D).await;
+    assert!(contains(&hf_b2.data, "Hi Bob (3)"));
+
+    // 3. Per-player override wins (and keeps inherited footer), Bob is untouched
+    let res_ov = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "Alice",
+                "header": "&eVIP %player%",
+                "order": "non_integer"
+            }]
+        }),
+    );
+    assert_eq!(res_ov, serde_json::json!({"ok": true, "updated": 1}));
+
+    let hf_a3 = expect(&mut c_alice, 0x6D).await;
+    assert!(contains(&hf_a3.data, "VIP Alice"));
+    assert!(contains(&hf_a3.data, "srv:a"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), c_bob.read())
+            .await
+            .is_err(),
+        "per-player override for Alice must not re-send to Bob"
+    );
+
+    // 4. reset restores the "*" default for Alice
+    let res_rst = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "Alice",
+                "reset": true
+            }]
+        }),
+    );
+    assert_eq!(res_rst, serde_json::json!({"ok": true, "updated": 1}));
+    let hf_a4 = expect(&mut c_alice, 0x6D).await;
+    assert!(contains(&hf_a4.data, "Hi Alice (3)"));
+}
+
+#[tokio::test]
+async fn plugins_1_2_hud_ping_rerenders_without_plugin_call() {
+    use crate::plugins::Host;
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    let mut c = join(addr).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    let res = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "*",
+                "header": "Ping:%ping% Colored:%ping_colored%"
+            }]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+    let hf1 = expect(&mut c, 0x6D).await;
+    assert!(contains(&hf1.data, "Ping:? Colored:?"));
+
+    // Keep-alive measurement updates %ping% and %ping_colored% automatically.
+    command(&mut c, "keepalive").await;
+    assert_eq!(next_event(&mut ev).await, "a:command:keepalive");
+    let ka = expect(&mut c, 0x26).await;
+    let ka_id = ka.reader().i64().unwrap();
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    c.send(&Packet::new(0x18, ka_id.to_be_bytes().to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:keepalive:987654321");
+
+    let hf2 = expect(&mut c, 0x6D).await;
+    assert!(contains(&hf2.data, "Ping:"));
+    assert!(!contains(&hf2.data, "Ping:?"));
+    assert!(!contains(&hf2.data, "Colored:?"));
+}
+
+#[tokio::test]
+async fn plugins_1_2_hud_settings_time_and_animation() {
+    use crate::plugins::Host;
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    let mut c = join(addr).await;
+
+    let bad = proxy.call(
+        "tabtest",
+        &serde_json::json!({"op": "hud_settings", "refresh_ms": 10}),
+    );
+    assert!(
+        bad.get("error").is_some(),
+        "expected validation error: {bad}"
+    );
+
+    let ok = proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "hud_settings",
+            "refresh_ms": 1000,
+            "utc_offset_minutes": 0,
+            "time_format": "%H_%M",
+            "date_format": "%Y.%m.%d",
+            "animations": {
+                "spin": {
+                    "interval_ms": 100,
+                    "frames": ["FRAME_ONE", "FRAME_TWO"]
+                }
+            }
+        }),
+    );
+    assert_eq!(ok, serde_json::json!({"ok": true}));
+
+    proxy.call(
+        "tabtest",
+        &serde_json::json!({
+            "op": "tab",
+            "updates": [{
+                "player": "*",
+                "header": "%animation:spin% T=%time% D=%date%"
+            }]
+        }),
+    );
+
+    let hf1 = expect(&mut c, 0x6D).await;
+    let saw_one = contains(&hf1.data, "FRAME_ONE");
+    let saw_two = contains(&hf1.data, "FRAME_TWO");
+    assert!(saw_one ^ saw_two, "expected first animation frame");
+    assert!(contains(&hf1.data, "T=") && contains(&hf1.data, "_"));
+    assert!(contains(&hf1.data, "D=") && contains(&hf1.data, "."));
+
+    // Animation interval (100ms) drives re-render even with refresh_ms = 1000.
+    let expected_next = if saw_one { "FRAME_TWO" } else { "FRAME_ONE" };
+    let hf2 = expect(&mut c, 0x6D).await;
+    assert!(contains(&hf2.data, expected_next));
+}
+
+#[tokio::test]
+async fn plugins_1_2_hud_sidebar_default_and_null_override() {
+    use crate::plugins::Host;
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let (mut c_alice, _) = join_as(addr, "Alice", "localhost", None).await;
+    let (mut c_bob, _) = join_as(addr, "Bob", "localhost", None).await;
+
+    let res = proxy.call(
+        "hudplug",
+        &serde_json::json!({
+            "op": "sidebar",
+            "updates": [{
+                "player": "*",
+                "title": "&bBoard",
+                "lines": ["&fUser:%player%"]
+            }]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 2}));
+
+    for (client, name) in [(&mut c_alice, "Alice"), (&mut c_bob, "Bob")] {
+        let obj = expect(client, 0x5E).await;
+        assert!(contains(&obj.data, "Board"));
+        let sc = expect(client, 0x61).await;
+        assert!(contains(&sc.data, &format!("User:{name}")));
+        expect(client, 0x57).await;
+    }
+
+    // title: null override for Alice hides it for Alice only
+    let res_hide = proxy.call(
+        "hudplug",
+        &serde_json::json!({
+            "op": "sidebar",
+            "updates": [{"player": "Alice", "title": null}]
+        }),
+    );
+    assert_eq!(res_hide, serde_json::json!({"ok": true, "updated": 1}));
+
+    let rem = expect(&mut c_alice, 0x5E).await;
+    let mut r = rem.reader();
+    assert_eq!(r.string(32767).unwrap(), "sweep_sidebar");
+    assert_eq!(r.bytes(1).unwrap()[0], 1); // remove
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), c_bob.read())
+            .await
+            .is_err(),
+        "hiding Alice's sidebar must not affect Bob"
+    );
+
+    // reset restores the "*" sidebar for Alice
+    let res_rst = proxy.call(
+        "hudplug",
+        &serde_json::json!({
+            "op": "sidebar",
+            "updates": [{"player": "Alice", "reset": true}]
+        }),
+    );
+    assert_eq!(res_rst, serde_json::json!({"ok": true, "updated": 1}));
+    let obj_back = expect(&mut c_alice, 0x5E).await;
+    assert!(contains(&obj_back.data, "Board"));
+    let sc_back = expect(&mut c_alice, 0x61).await;
+    assert!(contains(&sc_back.data, "User:Alice"));
+    expect(&mut c_alice, 0x57).await;
 }

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Generates src/packets.rs from PrismarineJS/minecraft-data protocol definitions.
+
+Usage: tools/gen_packets.py <dir with p-<version>.json files>
+The JSON files are data/pc/<version>/protocol.json from
+https://github.com/PrismarineJS/minecraft-data, saved as p-<version>.json.
+
+Every packet layout the Rust side relies on is checked here; a packet whose layout
+does not match is left out (with a warning) instead of being rewritten wrongly.
+"""
+import json
+import os
+import sys
+
+# protocol number -> minecraft-data version directory
+VERSIONS = {
+    764: "1.20.2", 765: "1.20.3", 766: "1.20.5", 767: "1.21.1", 768: "1.21.3",
+    769: "1.21.4", 770: "1.21.5", 771: "1.21.6", 772: "1.21.8", 773: "1.21.9",
+    774: "1.21.11", 775: "26.1",
+}
+
+# Clientbound packets whose entity ids get rewritten, by layout kind.
+# kind -> list of (packet name, expected leading fields [(name, type)])
+CB_REWRITE = {
+    "VarInt0": [(n, [("entityId", "varint")]) for n in [
+        "animation", "block_break_animation", "debug_entity_value", "entity_effect",
+        "entity_equipment", "entity_head_rotation", "entity_look", "entity_metadata",
+        "entity_move_look", "entity_teleport", "entity_update_attributes", "entity_velocity",
+        "hurt_animation", "move_minecart", "rel_entity_move", "remove_entity_effect",
+        "spawn_entity", "spawn_entity_experience_orb", "sync_entity_position",
+    ]] + [
+        ("camera", [("cameraId", "varint")]),
+        ("death_combat_event", [("playerId", "varint")]),
+        ("set_projectile_power", [("id", "varint")]),
+    ],
+    "Int0": [("entity_status", [("entityId", "i32")])],
+    "IntInt": [("attach_entity", [("entityId", "i32"), ("vehicleId", "i32")])],
+    "VarIntVarInt": [("collect", [("collectedEntityId", "varint"), ("collectorEntityId", "varint")])],
+    "Passengers": [("set_passengers", [("entityId", "varint"), ("passengers", None)])],
+    "Destroy": [("entity_destroy", [("entityIds", None)])],
+    "Damage": [("damage_event", [("entityId", "varint"), ("sourceTypeId", "varint"),
+                                 ("sourceCauseId", "varint"), ("sourceDirectId", "varint")])],
+    "FacePlayer": [("face_player", [("feet_eyes", "varint"), ("x", "f64"), ("y", "f64"),
+                                    ("z", "f64"), ("isEntity", "bool")])],
+}
+
+SB_REWRITE = {
+    "VarInt0": [(n, [("entityId", "varint")]) for n in [
+        "entity_action", "pick_item_from_entity", "update_command_block_minecart",
+        "attack", "spectate_entity",
+    ]] + [("use_entity", [("target", "varint")])],
+    "SecondVarInt": [("query_entity_nbt", [("transactionId", "varint"), ("entityId", "varint")])],
+}
+
+# Packets identified by id only (layouts are parsed by hand in Rust and checked below).
+CB_NAMED = {
+    "login": [("entityId", "i32"), ("isHardcore", "bool")],
+    "respawn": None,
+    "map_chunk": [("x", "i32"), ("z", "i32")],
+    "unload_chunk": [("chunkZ", "i32"), ("chunkX", "i32")],
+    "game_state_change": None,
+    "update_view_distance": [("viewDistance", "varint")],
+    "simulation_distance": [("distance", "varint")],
+    "scoreboard_objective": [("name", "string"), ("action", "i8")],
+    "teams": [("team", "string"), ("mode", None)],
+    "entity_sound_effect": None,
+    "open_horse_window": None,
+    "position": None,
+    "entity_status": [("entityId", "i32"), ("entityStatus", "i8")],
+    "entity_destroy": [("entityIds", None)],
+    "remove_entity_effect": [("entityId", "varint"), ("effectId", "varint")],
+    "entity_effect": [("entityId", "varint"), ("effectId", "varint")],
+    "spawn_entity": [("entityId", "varint")],
+    "spawn_entity_experience_orb": [("entityId", "varint")],
+}
+SB_NAMED = {"player_loaded": [], "teleport_confirm": [("teleportId", "varint")]}
+
+
+def load(directory, version):
+    with open(os.path.join(directory, f"p-{version}.json")) as f:
+        return json.load(f)
+
+
+def packet_ids(proto, direction):
+    types = proto["play"][direction]["types"]
+    mappings = types["packet"][1][0]["type"][1]["mappings"]
+    return {name: int(i, 16) for i, name in mappings.items()}
+
+
+def packet_fields(proto, direction, name):
+    t = proto["play"][direction]["types"].get("packet_" + name)
+    if not t or t[0] != "container":
+        return None
+    return [(f.get("name"), f["type"]) for f in t[1]]
+
+
+def matches(fields, expected):
+    if expected is None:
+        return True
+    if fields is None or len(fields) < len(expected):
+        return False
+    for (name, typ), (ename, etype) in zip(fields, expected):
+        if name != ename:
+            return False
+        if etype is not None:
+            if isinstance(typ, list) and typ[0] == "mapper":
+                typ = typ[1]["type"]
+            if typ != etype:
+                return False
+    return True
+
+
+def container_id_is_varint(proto):
+    t = proto["types"].get("ContainerID")
+    return t == "varint"
+
+
+def main():
+    directory = sys.argv[1]
+    out = []
+    w = out.append
+    w("// @generated by tools/gen_packets.py from PrismarineJS/minecraft-data. Do not edit.")
+    w("//! Per-version play packet ids for seamless switching (entity id rewriting and world swap).")
+    w("")
+    w("#![allow(clippy::all)]")
+    w("")
+    w("/// Where entity ids sit in a packet.")
+    w("#[derive(Debug, Clone, Copy, PartialEq, Eq)]")
+    w("pub enum Layout {")
+    for kind in sorted(set(CB_REWRITE) | set(SB_REWRITE) | {"SoundEntity", "HorseU8", "HorseVarInt"}):
+        w(f"    {kind},")
+    w("}")
+    w("")
+    w("pub struct PlayPackets {")
+    w("    /// Clientbound packets carrying entity ids.")
+    w("    pub cb_entity: &'static [(i32, Layout)],")
+    w("    /// Serverbound packets carrying entity ids.")
+    w("    pub sb_entity: &'static [(i32, Layout)],")
+    for name in CB_NAMED:
+        w(f"    pub cb_{name}: Option<i32>,")
+    for name in SB_NAMED:
+        w(f"    pub sb_{name}: Option<i32>,")
+    w("}")
+    w("")
+    w("pub fn play_packets(protocol: i32) -> Option<&'static PlayPackets> {")
+    w("    match protocol {")
+    for proto_num in VERSIONS:
+        w(f"        {proto_num} => Some(&P{proto_num}),")
+    w("        _ => None,")
+    w("    }")
+    w("}")
+
+    warnings = []
+    for proto_num, version in VERSIONS.items():
+        proto = load(directory, version)
+        cb_ids, sb_ids = packet_ids(proto, "toClient"), packet_ids(proto, "toServer")
+
+        def collect(table, ids, direction):
+            entries = []
+            for kind, packets in table.items():
+                for name, expected in packets:
+                    if name not in ids:
+                        continue
+                    if not matches(packet_fields(proto, direction, name), expected):
+                        warnings.append(f"{version}: {direction} {name} layout changed; skipped")
+                        continue
+                    entries.append((ids[name], kind, name))
+            return entries
+
+        cb = collect(CB_REWRITE, cb_ids, "toClient")
+        sb = collect(SB_REWRITE, sb_ids, "toServer")
+        # Hand-parsed special cases
+        if "entity_sound_effect" in cb_ids:
+            cb.append((cb_ids["entity_sound_effect"], "SoundEntity", "entity_sound_effect"))
+        if "open_horse_window" in cb_ids:
+            kind = "HorseVarInt" if container_id_is_varint(proto) else "HorseU8"
+            fields = packet_fields(proto, "toClient", "open_horse_window")
+            if [f[0] for f in fields[:3]] == ["windowId", "nbSlots", "entityId"]:
+                cb.append((cb_ids["open_horse_window"], kind, "open_horse_window"))
+            else:
+                warnings.append(f"{version}: open_horse_window layout changed; skipped")
+
+        w("")
+        w(f"/// Minecraft {version} (protocol {proto_num})")
+        w(f"static P{proto_num}: PlayPackets = PlayPackets {{")
+        w("    cb_entity: &[")
+        for pid, kind, name in sorted(cb):
+            w(f"        (0x{pid:02X}, Layout::{kind}), // {name}")
+        w("    ],")
+        w("    sb_entity: &[")
+        for pid, kind, name in sorted(sb):
+            w(f"        (0x{pid:02X}, Layout::{kind}), // {name}")
+        w("    ],")
+        for name, expected in CB_NAMED.items():
+            pid = cb_ids.get(name)
+            if pid is not None and not matches(packet_fields(proto, "toClient", name), expected):
+                warnings.append(f"{version}: toClient {name} layout changed; left out")
+                pid = None
+            w(f"    cb_{name}: {f'Some(0x{pid:02X})' if pid is not None else 'None'},")
+        for name, expected in SB_NAMED.items():
+            pid = sb_ids.get(name)
+            if pid is not None and not matches(packet_fields(proto, "toServer", name), expected):
+                warnings.append(f"{version}: toServer {name} layout changed; left out")
+                pid = None
+            w(f"    sb_{name}: {f'Some(0x{pid:02X})' if pid is not None else 'None'},")
+        w("};")
+
+    print("\n".join(out))
+    for warning in warnings:
+        print("warning:", warning, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

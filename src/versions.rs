@@ -1,0 +1,220 @@
+//! Supported protocol versions and the packet ids Sweep needs to understand.
+//!
+//! Sweep only parses a handful of packets; everything else is relayed untouched, so
+//! supporting a new version usually means adding one column of ids here.
+//! Ids were taken from the protocol tables (cross-checked against Velocity's StateRegistry).
+
+pub const MIN_PROTOCOL: i32 = 764; // 1.20.2: first version with the configuration phase
+pub const MAX_PROTOCOL: i32 = 776; // 26.2
+
+pub const VERSION_RANGE: &str = "1.20.2-26.2";
+
+/// Protocol numbers that mark a version boundary.
+pub mod p {
+    pub const V1_20_2: i32 = 764;
+    pub const V1_20_3: i32 = 765;
+    pub const V1_20_5: i32 = 766;
+    pub const V1_21: i32 = 767;
+    pub const V1_21_2: i32 = 768;
+    pub const V1_21_5: i32 = 770;
+    pub const V1_21_6: i32 = 771;
+    pub const V1_21_9: i32 = 773;
+    pub const V26_1: i32 = 775;
+    pub const V26_2: i32 = 776;
+}
+
+pub fn name(protocol: i32) -> &'static str {
+    match protocol {
+        764 => "1.20.2",
+        765 => "1.20.3-1.20.4",
+        766 => "1.20.5-1.20.6",
+        767 => "1.21-1.21.1",
+        768 => "1.21.2-1.21.3",
+        769 => "1.21.4",
+        770 => "1.21.5",
+        771 => "1.21.6",
+        772 => "1.21.7-1.21.8",
+        773 => "1.21.9-1.21.10",
+        774 => "1.21.11",
+        775 => "26.1",
+        776 => "26.2",
+        _ => "unknown",
+    }
+}
+
+/// Packet ids for one protocol version. `sb` = serverbound, `cb` = clientbound.
+#[derive(Debug, Clone, Copy)]
+pub struct Ids {
+    pub cfg_sb_client_info: i32,
+    pub cfg_sb_plugin: i32,
+    pub cfg_sb_finish_ack: i32,
+    pub cfg_cb_disconnect: i32,
+
+    pub play_sb_chat_ack: i32,
+    pub play_sb_signed_command: i32,
+    pub play_sb_unsigned_command: Option<i32>,
+    pub play_sb_client_info: i32,
+    pub play_sb_config_ack: i32,
+    pub play_cb_disconnect: i32,
+    pub play_cb_system_chat: i32,
+    pub play_cb_start_config: i32,
+    pub play_cb_commands: i32,
+    pub play_cb_suggestions: i32,
+    pub play_sb_suggestions_request: i32,
+
+    // Used by seamless switching: the proxy runs the new server's configuration itself.
+    pub cfg_cb_cookie_request: Option<i32>,
+    pub cfg_sb_cookie_response: Option<i32>,
+    pub cfg_cb_keepalive: i32,
+    pub cfg_sb_keepalive: i32,
+    pub cfg_cb_ping: i32,
+    pub cfg_sb_pong: i32,
+    pub cfg_cb_registry: i32,
+    pub cfg_cb_feature_flags: i32,
+    pub cfg_cb_tags: i32,
+    pub cfg_cb_finish: i32,
+    pub cfg_cb_known_packs: Option<i32>,
+    pub cfg_sb_known_packs: Option<i32>,
+    pub cfg_cb_resource_pack: i32,
+    pub cfg_cb_show_dialog: Option<i32>,
+    pub cfg_cb_code_of_conduct: Option<i32>,
+
+    // Tracked so leftovers from the previous server can be cleared on a switch.
+    pub play_cb_player_info_update: i32,
+    pub play_cb_player_info_remove: i32,
+    pub play_cb_boss_bar: i32,
+    pub play_cb_title_clear: i32,
+    pub play_cb_header_footer: i32,
+}
+
+/// Picks the id of the last entry whose version is <= `protocol`.
+fn pick(protocol: i32, table: &[(i32, i32)]) -> i32 {
+    table.iter().rev().find(|(v, _)| protocol >= *v).map(|(_, id)| *id).unwrap()
+}
+
+pub fn ids(protocol: i32) -> Option<Ids> {
+    use p::*;
+    if !(MIN_PROTOCOL..=MAX_PROTOCOL).contains(&protocol) {
+        return None;
+    }
+    let pr = protocol;
+    Some(Ids {
+        cfg_sb_client_info: 0x00,
+        cfg_sb_plugin: pick(pr, &[(V1_20_2, 0x01), (V1_20_5, 0x02)]),
+        cfg_sb_finish_ack: pick(pr, &[(V1_20_2, 0x02), (V1_20_5, 0x03)]),
+        cfg_cb_disconnect: pick(pr, &[(V1_20_2, 0x01), (V1_20_5, 0x02)]),
+
+        play_sb_chat_ack: pick(pr, &[(V1_20_2, 0x03), (V1_21_2, 0x04), (V1_21_6, 0x05), (V26_1, 0x06)]),
+        play_sb_signed_command: pick(
+            pr,
+            &[(V1_20_2, 0x04), (V1_20_5, 0x05), (V1_21_2, 0x06), (V1_21_6, 0x07), (V26_1, 0x08)],
+        ),
+        play_sb_unsigned_command: (pr >= V1_20_5)
+            .then(|| pick(pr, &[(V1_20_5, 0x04), (V1_21_2, 0x05), (V1_21_6, 0x06), (V26_1, 0x07)])),
+        play_sb_client_info: pick(
+            pr,
+            &[(V1_20_2, 0x09), (V1_20_5, 0x0A), (V1_21_2, 0x0C), (V1_21_6, 0x0D), (V26_1, 0x0E)],
+        ),
+        play_sb_config_ack: pick(
+            pr,
+            &[(V1_20_2, 0x0B), (V1_20_5, 0x0C), (V1_21_2, 0x0E), (V1_21_6, 0x0F), (V26_1, 0x10)],
+        ),
+        play_cb_disconnect: pick(pr, &[(V1_20_2, 0x1B), (V1_20_5, 0x1D), (V1_21_5, 0x1C), (V1_21_9, 0x20)]),
+        play_cb_system_chat: pick(
+            pr,
+            &[
+                (V1_20_2, 0x67),
+                (V1_20_3, 0x69),
+                (V1_20_5, 0x6C),
+                (V1_21_2, 0x73),
+                (V1_21_5, 0x72),
+                (V1_21_9, 0x77),
+                (V26_1, 0x79),
+            ],
+        ),
+        play_cb_start_config: pick(
+            pr,
+            &[
+                (V1_20_2, 0x65),
+                (V1_20_3, 0x67),
+                (V1_20_5, 0x69),
+                (V1_21_2, 0x70),
+                (V1_21_5, 0x6F),
+                (V1_21_9, 0x74),
+                (V26_1, 0x76),
+            ],
+        ),
+        play_cb_commands: pick(pr, &[(V1_20_2, 0x11), (V1_21_5, 0x10)]),
+        play_cb_suggestions: pick(pr, &[(V1_20_2, 0x10), (V1_21_5, 0x0F)]),
+        play_sb_suggestions_request: pick(
+            pr,
+            &[(V1_20_2, 0x0A), (V1_20_5, 0x0B), (V1_21_2, 0x0D), (V1_21_6, 0x0E), (V26_1, 0x0F)],
+        ),
+
+        cfg_cb_cookie_request: (pr >= V1_20_5).then_some(0x00),
+        cfg_sb_cookie_response: (pr >= V1_20_5).then_some(0x01),
+        cfg_cb_keepalive: pick(pr, &[(V1_20_2, 0x03), (V1_20_5, 0x04)]),
+        cfg_sb_keepalive: pick(pr, &[(V1_20_2, 0x03), (V1_20_5, 0x04)]),
+        cfg_cb_ping: pick(pr, &[(V1_20_2, 0x04), (V1_20_5, 0x05)]),
+        cfg_sb_pong: pick(pr, &[(V1_20_2, 0x04), (V1_20_5, 0x05)]),
+        cfg_cb_registry: pick(pr, &[(V1_20_2, 0x05), (V1_20_5, 0x07)]),
+        cfg_cb_feature_flags: pick(pr, &[(V1_20_2, 0x07), (V1_20_3, 0x08), (V1_20_5, 0x0C)]),
+        cfg_cb_tags: pick(pr, &[(V1_20_2, 0x08), (V1_20_3, 0x09), (V1_20_5, 0x0D)]),
+        cfg_cb_finish: pick(pr, &[(V1_20_2, 0x02), (V1_20_5, 0x03)]),
+        cfg_cb_known_packs: (pr >= V1_20_5).then_some(0x0E),
+        cfg_sb_known_packs: (pr >= V1_20_5).then_some(0x07),
+        cfg_cb_resource_pack: pick(pr, &[(V1_20_2, 0x06), (V1_20_3, 0x07), (V1_20_5, 0x09)]),
+        cfg_cb_show_dialog: (pr >= V1_21_6).then_some(0x12),
+        cfg_cb_code_of_conduct: (pr >= V1_21_9).then_some(0x13),
+
+        play_cb_player_info_update: pick(
+            pr,
+            &[(V1_20_2, 0x3C), (V1_20_5, 0x3E), (V1_21_2, 0x40), (V1_21_5, 0x3F), (V1_21_9, 0x44), (V26_1, 0x46)],
+        ),
+        play_cb_player_info_remove: pick(
+            pr,
+            &[(V1_20_2, 0x3B), (V1_20_5, 0x3D), (V1_21_2, 0x3F), (V1_21_5, 0x3E), (V1_21_9, 0x43), (V26_1, 0x45)],
+        ),
+        play_cb_boss_bar: pick(pr, &[(V1_20_2, 0x0A), (V1_21_5, 0x09)]),
+        play_cb_title_clear: pick(pr, &[(V1_20_2, 0x0F), (V1_21_5, 0x0E)]),
+        play_cb_header_footer: pick(
+            pr,
+            &[
+                (V1_20_2, 0x68),
+                (V1_20_3, 0x6A),
+                (V1_20_5, 0x6D),
+                (V1_21_2, 0x74),
+                (V1_21_5, 0x73),
+                (V1_21_9, 0x78),
+                (V26_1, 0x7A),
+            ],
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_supported_version_has_ids() {
+        for pr in MIN_PROTOCOL..=MAX_PROTOCOL {
+            assert!(ids(pr).is_some());
+            assert_ne!(name(pr), "unknown");
+        }
+        assert!(ids(763).is_none());
+        assert!(ids(777).is_none());
+    }
+
+    #[test]
+    fn spot_check() {
+        let v = ids(767).unwrap(); // 1.21.1
+        assert_eq!(v.play_cb_start_config, 0x69);
+        assert_eq!(v.play_sb_config_ack, 0x0C);
+        assert_eq!(v.play_sb_unsigned_command, Some(0x04));
+        let v = ids(774).unwrap(); // 1.21.11
+        assert_eq!(v.play_cb_system_chat, 0x77);
+        assert_eq!(v.play_sb_unsigned_command, Some(0x06));
+        assert!(ids(764).unwrap().play_sb_unsigned_command.is_none());
+    }
+}

@@ -1,0 +1,489 @@
+//! Screen-free server switching.
+//!
+//! The client never receives the new server's Login packet (which would make it build a
+//! new world and show the terrain screen). Instead Sweep keeps the client's world and:
+//! - unloads the old server's chunks and entities, effects, scoreboards;
+//! - applies what the Login packet would have set (game mode, view distance, ...);
+//! - swaps the player's entity id in every packet that carries entity ids, since each
+//!   server gave the player a different one and the client keeps its original id.
+
+use std::collections::HashSet;
+
+use anyhow::{bail, Result};
+
+use crate::packets::{Layout, PlayPackets};
+use crate::protocol::{write_varint, Packet, Reader, Writer};
+use crate::versions::p;
+
+/// Swaps the client's own entity id with the one the current server uses.
+/// Swapping (rather than mapping one way) keeps a server entity that happens to have the
+/// client's id distinct from the player.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EntityMap {
+    pub client: i32,
+    pub server: i32,
+}
+
+impl EntityMap {
+    pub fn identity(id: i32) -> Self {
+        Self { client: id, server: id }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.client == self.server
+    }
+
+    /// The swap is symmetric, so this works in both directions.
+    pub fn map(&self, id: i32) -> i32 {
+        if id == self.server {
+            self.client
+        } else if id == self.client {
+            self.server
+        } else {
+            id
+        }
+    }
+
+    fn map_plus_one(&self, v: i32) -> i32 {
+        // Damage sources are encoded as id + 1, 0 meaning "none".
+        if v == 0 { 0 } else { self.map(v - 1) + 1 }
+    }
+}
+
+/// Lookup table from packet id to entity-id layout.
+pub struct LayoutTable([Option<Layout>; 256]);
+
+impl LayoutTable {
+    pub fn new(entries: &[(i32, Layout)]) -> Self {
+        let mut t = [None; 256];
+        for (id, layout) in entries {
+            t[*id as usize & 0xFF] = Some(*layout);
+        }
+        Self(t)
+    }
+
+    pub fn get(&self, id: i32) -> Option<Layout> {
+        if (0..256).contains(&id) { self.0[id as usize] } else { None }
+    }
+}
+
+/// Rewrites the entity ids in `pk` according to `layout`. Unparseable packets are left alone.
+pub fn rewrite(pk: &mut Packet, layout: Layout, map: &EntityMap) {
+    if map.is_identity() {
+        return;
+    }
+    if let Ok(Some(data)) = rewritten(&pk.data, layout, map) {
+        pk.data = data;
+    }
+}
+
+fn varint_bytes(v: i32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(5);
+    write_varint(&mut b, v);
+    b
+}
+
+/// Returns the new payload, or None if nothing changed.
+fn rewritten(data: &[u8], layout: Layout, m: &EntityMap) -> Result<Option<Vec<u8>>> {
+    let mut r = Reader::new(data);
+    let mut out = Vec::with_capacity(data.len() + 4);
+    let mut changed = false;
+    let mut varint = |r: &mut Reader<'_>, out: &mut Vec<u8>, map: &dyn Fn(i32) -> i32| -> Result<()> {
+        let v = r.varint()?;
+        let n = map(v);
+        changed |= n != v;
+        out.extend_from_slice(&varint_bytes(n));
+        Ok(())
+    };
+    let id = |v: i32| m.map(v);
+    let keep = |v: i32| v;
+    match layout {
+        Layout::VarInt0 => varint(&mut r, &mut out, &id)?,
+        Layout::SecondVarInt => {
+            varint(&mut r, &mut out, &keep)?;
+            varint(&mut r, &mut out, &id)?;
+        }
+        Layout::VarIntVarInt => {
+            varint(&mut r, &mut out, &id)?;
+            varint(&mut r, &mut out, &id)?;
+        }
+        Layout::Passengers => {
+            varint(&mut r, &mut out, &id)?;
+            let n = r.varint()?;
+            out.extend_from_slice(&varint_bytes(n));
+            for _ in 0..n {
+                varint(&mut r, &mut out, &id)?;
+            }
+        }
+        Layout::Destroy => {
+            let n = r.varint()?;
+            out.extend_from_slice(&varint_bytes(n));
+            for _ in 0..n {
+                varint(&mut r, &mut out, &id)?;
+            }
+        }
+        Layout::Damage => {
+            varint(&mut r, &mut out, &id)?;
+            varint(&mut r, &mut out, &keep)?; // damage type
+            varint(&mut r, &mut out, &|v| m.map_plus_one(v))?;
+            varint(&mut r, &mut out, &|v| m.map_plus_one(v))?;
+        }
+        Layout::FacePlayer => {
+            varint(&mut r, &mut out, &keep)?;
+            out.extend_from_slice(r.bytes(24)?); // x, y, z
+            let is_entity = r.bytes(1)?[0];
+            out.push(is_entity);
+            if is_entity != 0 {
+                varint(&mut r, &mut out, &id)?;
+            }
+        }
+        Layout::SoundEntity => {
+            let sound = r.varint()?;
+            out.extend_from_slice(&varint_bytes(sound));
+            if sound == 0 {
+                // inline sound event: identifier + optional fixed range
+                let start = r.remaining();
+                r.string(32767)?;
+                if r.bytes(1)?[0] != 0 {
+                    r.bytes(4)?;
+                }
+                let used = start.len() - r.remaining().len();
+                out.extend_from_slice(&start[..used]);
+            }
+            varint(&mut r, &mut out, &keep)?; // category
+            varint(&mut r, &mut out, &id)?;
+        }
+        Layout::Int0 | Layout::IntInt | Layout::HorseU8 | Layout::HorseVarInt => {
+            match layout {
+                Layout::HorseU8 => {
+                    out.extend_from_slice(r.bytes(1)?);
+                    varint(&mut r, &mut out, &keep)?;
+                }
+                Layout::HorseVarInt => {
+                    varint(&mut r, &mut out, &keep)?;
+                    varint(&mut r, &mut out, &keep)?;
+                }
+                _ => {}
+            }
+            let ints = if layout == Layout::IntInt { 2 } else { 1 };
+            for _ in 0..ints {
+                let v = r.i32()?;
+                let n = m.map(v);
+                changed |= n != v;
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    out.extend_from_slice(r.remaining());
+    Ok(Some(out))
+}
+
+/// What a Login packet says that we need.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginInfo {
+    pub entity_id: i32,
+    pub view_distance: i32,
+    pub simulation_distance: i32,
+    pub reduced_debug: bool,
+    pub respawn_screen: bool,
+    pub limited_crafting: bool,
+    pub dimension: Dimension,
+    pub game_mode: u8,
+}
+
+/// Dimension type (raw encoding: string before 1.20.5, registry id after) and level name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dimension {
+    pub kind: Vec<u8>,
+    pub name: String,
+}
+
+fn read_dimension(r: &mut Reader<'_>, protocol: i32) -> Result<Dimension> {
+    let start = r.remaining();
+    if protocol >= p::V1_20_5 {
+        r.varint()?;
+    } else {
+        r.string(32767)?;
+    }
+    let kind = start[..start.len() - r.remaining().len()].to_vec();
+    Ok(Dimension { kind, name: r.string(32767)? })
+}
+
+pub fn parse_login(data: &[u8], protocol: i32) -> Result<LoginInfo> {
+    let mut r = Reader::new(data);
+    let entity_id = r.i32()?;
+    r.bool()?; // hardcore
+    for _ in 0..r.varint()? {
+        r.string(32767)?; // dimension names
+    }
+    r.varint()?; // max players
+    let view_distance = r.varint()?;
+    let simulation_distance = r.varint()?;
+    let reduced_debug = r.bool()?;
+    let respawn_screen = r.bool()?;
+    let limited_crafting = r.bool()?;
+    let dimension = read_dimension(&mut r, protocol)?;
+    r.i64()?; // hashed seed
+    let game_mode = r.bytes(1)?[0];
+    Ok(LoginInfo {
+        entity_id,
+        view_distance,
+        simulation_distance,
+        reduced_debug,
+        respawn_screen,
+        limited_crafting,
+        dimension,
+        game_mode,
+    })
+}
+
+pub fn parse_respawn_dimension(data: &[u8], protocol: i32) -> Result<Dimension> {
+    read_dimension(&mut Reader::new(data), protocol)
+}
+
+/// Client-side world state created by the current server.
+#[derive(Default)]
+pub struct WorldTracker {
+    pub dimension: Option<Dimension>,
+    entities: HashSet<i32>,
+    chunks: HashSet<(i32, i32)>,
+    self_effects: HashSet<i32>,
+    objectives: HashSet<String>,
+    teams: HashSet<String>,
+}
+
+impl WorldTracker {
+    /// Looks at a clientbound play packet after entity ids were rewritten.
+    pub fn observe(&mut self, pp: &PlayPackets, protocol: i32, client_id: i32, pk: &Packet) {
+        if let Err(e) = self.observe_inner(pp, protocol, client_id, pk) {
+            tracing::debug!("world tracking failed for 0x{:02X}: {e:#}", pk.id);
+        }
+    }
+
+    fn observe_inner(&mut self, pp: &PlayPackets, protocol: i32, client_id: i32, pk: &Packet) -> Result<()> {
+        let id = Some(pk.id);
+        let mut r = pk.reader();
+        if id == pp.cb_spawn_entity || id == pp.cb_spawn_entity_experience_orb {
+            self.entities.insert(r.varint()?);
+        } else if id == pp.cb_entity_destroy {
+            for _ in 0..r.varint()? {
+                self.entities.remove(&r.varint()?);
+            }
+        } else if id == pp.cb_map_chunk {
+            let (x, z) = (r.i32()?, r.i32()?);
+            self.chunks.insert((x, z));
+        } else if id == pp.cb_unload_chunk {
+            let (z, x) = (r.i32()?, r.i32()?);
+            self.chunks.remove(&(x, z));
+        } else if id == pp.cb_entity_effect {
+            if r.varint()? == client_id {
+                self.self_effects.insert(r.varint()?);
+            }
+        } else if id == pp.cb_remove_entity_effect {
+            if r.varint()? == client_id {
+                self.self_effects.remove(&r.varint()?);
+            }
+        } else if id == pp.cb_scoreboard_objective {
+            let name = r.string(32767)?;
+            match r.bytes(1)?[0] {
+                0 => self.objectives.insert(name),
+                1 => self.objectives.remove(&name),
+                _ => false,
+            };
+        } else if id == pp.cb_teams {
+            let name = r.string(32767)?;
+            match r.bytes(1)?[0] {
+                0 => self.teams.insert(name),
+                1 => self.teams.remove(&name),
+                _ => false,
+            };
+        } else if id == pp.cb_login {
+            // A real Login: the client rebuilds everything.
+            let dimension = parse_login(&pk.data, protocol)?.dimension;
+            *self = Self { dimension: Some(dimension), ..Self::default() };
+        } else if id == pp.cb_respawn {
+            let dimension = parse_respawn_dimension(&pk.data, protocol)?;
+            if self.dimension.as_ref() != Some(&dimension) {
+                // New level on the client: chunks and entities are gone.
+                self.entities.clear();
+                self.chunks.clear();
+            }
+            self.dimension = Some(dimension);
+        }
+        Ok(())
+    }
+
+    /// The client is entering configuration: it drops its world.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Packets that turn the old server's world into an empty one the new server can fill,
+    /// and apply the new server's Login settings. Clears what was tracked.
+    pub fn swap_packets(&mut self, pp: &PlayPackets, protocol: i32, client_id: i32, login: &LoginInfo) -> Result<Vec<Packet>> {
+        let (Some(destroy), Some(unload), Some(remove_effect), Some(game_event), Some(status), Some(view), Some(sim)) = (
+            pp.cb_entity_destroy,
+            pp.cb_unload_chunk,
+            pp.cb_remove_entity_effect,
+            pp.cb_game_state_change,
+            pp.cb_entity_status,
+            pp.cb_update_view_distance,
+            pp.cb_simulation_distance,
+        ) else {
+            bail!("packet table incomplete for protocol {protocol}");
+        };
+        let mut out = Vec::new();
+
+        if !self.entities.is_empty() {
+            let mut w = Writer::new();
+            w.varint(self.entities.len() as i32);
+            for e in &self.entities {
+                w.varint(*e);
+            }
+            out.push(w.packet(destroy));
+        }
+        for (x, z) in &self.chunks {
+            let mut w = Writer::new();
+            w.bytes(&z.to_be_bytes()).bytes(&x.to_be_bytes());
+            out.push(w.packet(unload));
+        }
+        for effect in &self.self_effects {
+            let mut w = Writer::new();
+            w.varint(client_id).varint(*effect);
+            out.push(w.packet(remove_effect));
+        }
+        if let Some(objective) = pp.cb_scoreboard_objective {
+            for name in &self.objectives {
+                let mut w = Writer::new();
+                w.string(name).bytes(&[1]);
+                out.push(w.packet(objective));
+            }
+        }
+        if let Some(teams) = pp.cb_teams {
+            for name in &self.teams {
+                let mut w = Writer::new();
+                w.string(name).bytes(&[1]);
+                out.push(w.packet(teams));
+            }
+        }
+
+        let event = |kind: u8, value: f32| {
+            let mut w = Writer::new();
+            w.bytes(&[kind]).bytes(&value.to_be_bytes());
+            w.packet(game_event)
+        };
+        out.push(event(2, 0.0)); // stop raining (the new server re-sends rain if needed)
+        out.push(event(7, 0.0)); // rain level
+        out.push(event(8, 0.0)); // thunder level
+        out.push(event(3, login.game_mode as f32)); // game mode
+        out.push(event(11, if login.respawn_screen { 0.0 } else { 1.0 })); // immediate respawn
+        if protocol >= p::V1_20_2 {
+            out.push(event(12, if login.limited_crafting { 1.0 } else { 0.0 }));
+        }
+        let mut w = Writer::new();
+        w.bytes(&client_id.to_be_bytes()).bytes(&[if login.reduced_debug { 22 } else { 23 }]);
+        out.push(w.packet(status));
+        let mut w = Writer::new();
+        w.varint(login.view_distance);
+        out.push(w.packet(view));
+        let mut w = Writer::new();
+        w.varint(login.simulation_distance);
+        out.push(w.packet(sim));
+
+        let dimension = self.dimension.take();
+        *self = Self { dimension, ..Self::default() };
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pk(data: Vec<u8>) -> Packet {
+        Packet::new(0, data)
+    }
+
+    const M: EntityMap = EntityMap { client: 5, server: 300 };
+
+    #[test]
+    fn swaps_varint_ids_both_ways() {
+        let mut w = Writer::new();
+        w.varint(300).bytes(&[1, 2, 3]);
+        let mut a = pk(w.0);
+        rewrite(&mut a, Layout::VarInt0, &M);
+        let mut r = a.reader();
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.remaining(), &[1, 2, 3]);
+
+        // a server entity that happens to use the client's id becomes the server's player id
+        let mut w = Writer::new();
+        w.varint(5);
+        let mut b = pk(w.0);
+        rewrite(&mut b, Layout::VarInt0, &M);
+        assert_eq!(b.reader().varint().unwrap(), 300);
+
+        let mut w = Writer::new();
+        w.varint(42);
+        let mut c = pk(w.0.clone());
+        rewrite(&mut c, Layout::VarInt0, &M);
+        assert_eq!(c.data, w.0);
+    }
+
+    #[test]
+    fn rewrites_special_layouts() {
+        // entity status: int
+        let mut a = pk([300i32.to_be_bytes().to_vec(), vec![24]].concat());
+        rewrite(&mut a, Layout::Int0, &M);
+        assert_eq!(a.data, [5i32.to_be_bytes().to_vec(), vec![24]].concat());
+
+        // passengers: vehicle 7 carrying the player
+        let mut w = Writer::new();
+        w.varint(7).varint(2).varint(9).varint(300);
+        let mut b = pk(w.0);
+        rewrite(&mut b, Layout::Passengers, &M);
+        let mut r = b.reader();
+        let v: Vec<i32> = (0..4).map(|_| r.varint().unwrap()).collect();
+        assert_eq!(v, vec![7, 2, 9, 5]);
+
+        // damage: player hurt by an entity, source ids are id + 1
+        let mut w = Writer::new();
+        w.varint(300).varint(1).varint(301).varint(0).bytes(&[0]);
+        let mut c = pk(w.0);
+        rewrite(&mut c, Layout::Damage, &M);
+        let mut r = c.reader();
+        let v: Vec<i32> = (0..4).map(|_| r.varint().unwrap()).collect();
+        assert_eq!(v, vec![5, 1, 6, 0]);
+        assert_eq!(r.remaining(), &[0]);
+
+        // entity sound with an inline sound event
+        let mut w = Writer::new();
+        w.varint(0).string("minecraft:x").bytes(&[1, 0, 0, 0, 0]).varint(3).varint(300).bytes(&[9; 16]);
+        let mut d = pk(w.0);
+        rewrite(&mut d, Layout::SoundEntity, &M);
+        let mut r = d.reader();
+        r.varint().unwrap();
+        r.string(64).unwrap();
+        r.bytes(5).unwrap();
+        r.varint().unwrap();
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.remaining(), &[9; 16]);
+    }
+
+    #[test]
+    fn parses_login() {
+        let mut w = Writer::new();
+        w.bytes(&77i32.to_be_bytes()).bool(false).varint(1).string("minecraft:overworld");
+        w.varint(20).varint(10).varint(8).bool(false).bool(true).bool(false);
+        w.varint(0).string("minecraft:overworld").bytes(&[0; 8]).bytes(&[1, 255]);
+        let l = parse_login(&w.0, 774).unwrap();
+        assert_eq!(l.entity_id, 77);
+        assert_eq!((l.view_distance, l.simulation_distance), (10, 8));
+        assert!(l.respawn_screen);
+        assert_eq!(l.dimension, Dimension { kind: vec![0], name: "minecraft:overworld".into() });
+        assert_eq!(l.game_mode, 1);
+    }
+}

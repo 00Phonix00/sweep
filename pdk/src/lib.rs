@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.1) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -31,17 +31,20 @@
 //! ```
 
 pub mod abi;
+pub mod base64;
 pub mod host;
 pub mod types;
 
 pub use abi::{
     ABI_VERSION, Error, LogLevel, host_call, log, pack_ptr, sweep_alloc, sweep_free, unpack_ptr,
 };
+pub use base64::{decode as base64_decode, encode as base64_encode};
 pub use host::{
-    broadcast, data_delete, data_get, data_set, has_permission, kick, log_debug, log_error,
-    log_info, log_warn, message, player, players, send, servers,
+    broadcast, cancel, console, data_delete, data_get, data_set, has_permission, kick, log_debug,
+    log_error, log_info, log_warn, message, player, players, plugin_message, schedule_after,
+    schedule_every, send, servers,
 };
-pub use types::{Command, Event, EventKind, Manifest, Player, Response, ServerInfo};
+pub use types::{Command, Event, EventKind, Manifest, MessageSide, Player, Response, ServerInfo};
 
 /// Trait implemented by Sweep plugins using [`plugin!`].
 pub trait Plugin {
@@ -227,6 +230,15 @@ mod tests {
             json!({ "event": "disconnect", "player": player_json }),
             json!({ "event": "command", "player": null, "command": "maintenance", "args": ["on"] }),
             json!({ "event": "tab_complete", "player": player_json, "command": "maintenance", "args": [""] }),
+            json!({ "event": "chat", "player": player_json, "message": "hello world" }),
+            json!({
+                "event": "plugin_message",
+                "player": player_json,
+                "channel": "myplugin:main",
+                "data": "AQID",
+                "from": "client"
+            }),
+            json!({ "event": "timer", "id": "announce" }),
         ];
 
         for case in cases {
@@ -264,5 +276,58 @@ mod tests {
         .expect("deserialize server info");
         assert_eq!(info.online, None);
         assert_eq!(info.players, 3);
+    }
+
+    #[test]
+    fn manifest_v1_1_fields_serialize_when_present() {
+        let manifest = Manifest::new("bridge", "1.1.0")
+            .events([EventKind::Chat, EventKind::PluginMessage, EventKind::Timer])
+            .channel("myplugin:main")
+            .channels(["other:sub/path"])
+            .console(true);
+
+        let value = serde_json::to_value(&manifest).expect("serialize manifest");
+        assert_eq!(
+            value,
+            json!({
+                "abi": 1,
+                "name": "bridge",
+                "version": "1.1.0",
+                "events": ["chat", "plugin_message", "timer"],
+                "commands": [],
+                "channels": ["myplugin:main", "other:sub/path"],
+                "console": true
+            })
+        );
+    }
+
+    #[test]
+    fn base64_encode_and_decode_roundtrip_and_errors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_decode("").unwrap(), b"");
+
+        let vectors: &[(&[u8], &str)] = &[
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for &(raw, expected) in vectors {
+            assert_eq!(base64_encode(raw), expected);
+            assert_eq!(base64_decode(expected).unwrap(), raw);
+        }
+
+        let all_bytes: Vec<u8> = (0..=255).collect();
+        let encoded = base64_encode(&all_bytes);
+        assert_eq!(base64_decode(&encoded).unwrap(), all_bytes);
+
+        for bad in ["abc", "ab=d", "a===", "Zg=a", "Zm9=", "Zg?=", "===="] {
+            assert!(
+                matches!(base64_decode(bad), Err(Error::Base64(_))),
+                "expected base64 error for `{bad}`"
+            );
+        }
     }
 }

@@ -26,6 +26,14 @@ pub struct ServerInfo {
     pub players: usize,
 }
 
+/// Origin or destination side for a plugin message (`"server"` or `"client"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSide {
+    Server,
+    Client,
+}
+
 /// Event names a plugin can subscribe to in its [`Manifest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +46,9 @@ pub enum EventKind {
     Disconnect,
     Command,
     TabComplete,
+    Chat,
+    PluginMessage,
+    Timer,
 }
 
 impl EventKind {
@@ -52,6 +63,9 @@ impl EventKind {
             EventKind::Disconnect => "disconnect",
             EventKind::Command => "command",
             EventKind::TabComplete => "tab_complete",
+            EventKind::Chat => "chat",
+            EventKind::PluginMessage => "plugin_message",
+            EventKind::Timer => "timer",
         }
     }
 }
@@ -95,6 +109,10 @@ impl Command {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Plugin metadata returned by `sweep_init`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -105,6 +123,10 @@ pub struct Manifest {
     pub events: Vec<String>,
     #[serde(default)]
     pub commands: Vec<Command>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub console: bool,
 }
 
 impl Manifest {
@@ -116,6 +138,8 @@ impl Manifest {
             version: version.into(),
             events: Vec::new(),
             commands: Vec::new(),
+            channels: Vec::new(),
+            console: false,
         }
     }
 
@@ -147,6 +171,28 @@ impl Manifest {
         I: IntoIterator<Item = Command>,
     {
         self.commands.extend(commands);
+        self
+    }
+
+    /// Declares a plugin-message channel to intercept (added in 1.1).
+    pub fn channel(mut self, channel: impl Into<String>) -> Self {
+        self.channels.push(channel.into());
+        self
+    }
+
+    /// Declares multiple plugin-message channels to intercept (added in 1.1).
+    pub fn channels<I, S>(mut self, channels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.channels.extend(channels.into_iter().map(Into::into));
+        self
+    }
+
+    /// Grants or denies permission to invoke the `console` operation (added in 1.1).
+    pub fn console(mut self, allowed: bool) -> Self {
+        self.console = allowed;
         self
     }
 }
@@ -190,6 +236,23 @@ pub enum Event {
         player: Player,
         command: String,
         args: Vec<String>,
+    },
+    /// Observe-only player chat message (added in 1.1).
+    Chat {
+        player: Player,
+        message: String,
+    },
+    /// Custom payload message on a declared channel (added in 1.1).
+    PluginMessage {
+        player: Player,
+        channel: String,
+        /// Standard Base64 payload; decode with [`crate::base64::decode`].
+        data: String,
+        from: MessageSide,
+    },
+    /// Scheduled timer tick owned by this plugin (added in 1.1).
+    Timer {
+        id: String,
     },
 }
 

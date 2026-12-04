@@ -3,7 +3,7 @@
 
 use crate::component::Text;
 use crate::component::color::*;
-use crate::protocol::Reader;
+use crate::protocol::{Reader, Writer};
 use crate::versions::{VERSION_RANGE, p};
 
 /// A disconnect screen: bold red title, then gray details below.
@@ -193,6 +193,157 @@ pub fn no_server_permission(server: &str) -> Text {
 
 pub fn permissions_load_failed() -> Text {
     screen("Couldn't load your permissions, try again later.", &[])
+}
+
+pub fn login_rejected(reason: &str) -> Text {
+    screen(reason, &[])
+}
+
+/// Encodes a raw Minecraft JSON chat component through [`Text::raw`] for `protocol`.
+pub fn raw_json(json: &str, protocol: i32) -> Text {
+    if protocol < p::V1_20_3 {
+        let mut w = Writer::new();
+        w.string(json);
+        return Text::new().raw(&w.0, protocol);
+    }
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::String(s)) => {
+            let mut buf = vec![0x08];
+            write_nbt_str(&mut buf, &s);
+            Text::new().raw(&buf, protocol)
+        }
+        Ok(serde_json::Value::Object(map)) => {
+            let mut buf = vec![0x0A];
+            write_json_compound(&mut buf, &map);
+            Text::new().raw(&buf, protocol)
+        }
+        Ok(serde_json::Value::Array(arr)) => {
+            let mut map = serde_json::Map::new();
+            map.insert("text".into(), serde_json::Value::String(String::new()));
+            map.insert("extra".into(), serde_json::Value::Array(arr));
+            let mut buf = vec![0x0A];
+            write_json_compound(&mut buf, &map);
+            Text::new().raw(&buf, protocol)
+        }
+        Ok(other) => Text::new().push(other.to_string(), WHITE),
+        Err(_) => Text::new().push(json, WHITE),
+    }
+}
+
+fn write_nbt_str(buf: &mut Vec<u8>, s: &str) {
+    let mut len = s.len().min(u16::MAX as usize);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    buf.extend_from_slice(&(len as u16).to_be_bytes());
+    buf.extend_from_slice(&s.as_bytes()[..len]);
+}
+
+fn json_nbt_tag(v: &serde_json::Value) -> Option<u8> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(_) => Some(0x01),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i32::try_from(i).is_ok() {
+                    Some(0x03)
+                } else {
+                    Some(0x04)
+                }
+            } else if let Some(u) = n.as_u64() {
+                if i32::try_from(u).is_ok() {
+                    Some(0x03)
+                } else if i64::try_from(u).is_ok() {
+                    Some(0x04)
+                } else {
+                    Some(0x06)
+                }
+            } else {
+                Some(0x06)
+            }
+        }
+        serde_json::Value::String(_) => Some(0x08),
+        serde_json::Value::Array(_) => Some(0x09),
+        serde_json::Value::Object(_) => Some(0x0A),
+    }
+}
+
+fn write_json_nbt_payload(buf: &mut Vec<u8>, tag: u8, v: &serde_json::Value) {
+    match (tag, v) {
+        (0x01, serde_json::Value::Bool(b)) => buf.push(*b as u8),
+        (0x03, serde_json::Value::Number(n)) => {
+            let val = n
+                .as_i64()
+                .and_then(|i| i32::try_from(i).ok())
+                .or_else(|| n.as_u64().and_then(|u| i32::try_from(u).ok()))
+                .unwrap_or(0);
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+        (0x04, serde_json::Value::Number(n)) => {
+            let val = n
+                .as_i64()
+                .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+                .unwrap_or(0);
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+        (0x06, serde_json::Value::Number(n)) => {
+            let val = n.as_f64().unwrap_or(0.0);
+            buf.extend_from_slice(&val.to_be_bytes());
+        }
+        (0x08, serde_json::Value::String(s)) => write_nbt_str(buf, s),
+        (0x09, serde_json::Value::Array(arr)) => write_json_list(buf, arr),
+        (0x0A, serde_json::Value::Object(map)) => write_json_compound(buf, map),
+        _ => {}
+    }
+}
+
+fn write_json_compound(buf: &mut Vec<u8>, map: &serde_json::Map<String, serde_json::Value>) {
+    for (k, v) in map {
+        let Some(tag) = json_nbt_tag(v) else {
+            continue;
+        };
+        buf.push(tag);
+        write_nbt_str(buf, k);
+        write_json_nbt_payload(buf, tag, v);
+    }
+    buf.push(0x00);
+}
+
+fn write_json_list(buf: &mut Vec<u8>, arr: &[serde_json::Value]) {
+    let items: Vec<(u8, &serde_json::Value)> = arr
+        .iter()
+        .filter_map(|v| json_nbt_tag(v).map(|t| (t, v)))
+        .collect();
+    let Some(&(first_tag, _)) = items.first() else {
+        buf.push(0x00);
+        buf.extend_from_slice(&0i32.to_be_bytes());
+        return;
+    };
+    if items.iter().all(|(t, _)| *t == first_tag) {
+        buf.push(first_tag);
+        buf.extend_from_slice(&(items.len() as i32).to_be_bytes());
+        for (tag, v) in items {
+            write_json_nbt_payload(buf, tag, v);
+        }
+    } else {
+        buf.push(0x0A);
+        buf.extend_from_slice(&(items.len() as i32).to_be_bytes());
+        for (_, v) in items {
+            match v {
+                serde_json::Value::Object(map) => write_json_compound(buf, map),
+                serde_json::Value::String(s) => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("text".into(), serde_json::Value::String(s.clone()));
+                    write_json_compound(buf, &map);
+                }
+                other => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("text".into(), serde_json::Value::String(other.to_string()));
+                    write_json_compound(buf, &map);
+                }
+            }
+        }
+    }
 }
 
 pub fn command_lines(lines: &[String]) -> Text {
@@ -468,5 +619,15 @@ mod tests {
             .bold("world", WHITE)
             .encode(p::V1_20_2);
         assert_eq!(component_to_plain(&json_encoded, p::V1_20_2), "bye world");
+    }
+
+    #[test]
+    fn raw_json_works_for_nbt_and_legacy_json_protocols() {
+        let json = r#"{"text":"Hello","color":"aqua"}"#;
+        let nbt = raw_json(json, p::V1_21).encode(p::V1_21);
+        assert_eq!(component_to_plain(&nbt, p::V1_21), "Hello");
+
+        let old = raw_json(json, p::V1_20_2).encode(p::V1_20_2);
+        assert_eq!(component_to_plain(&old, p::V1_20_2), "Hello");
     }
 }

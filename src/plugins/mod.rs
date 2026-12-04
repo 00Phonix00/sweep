@@ -1,9 +1,10 @@
 //! WebAssembly plugins, run with the wasmi interpreter.
-//! The contract with plugins is docs/plugins.md (ABI version 1).
+//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.1).
 //!
-//! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] with
-//! an event and gets the merged response, and plugins reach the proxy only through the
-//! [`Host`] passed to each call.
+//! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] (or
+//! [`Plugins::dispatch_to`] for plugin-owned events such as timers) with an event and
+//! gets the merged response, and plugins reach the proxy only through the [`Host`]
+//! passed to each call.
 
 mod runtime;
 
@@ -35,6 +36,14 @@ pub struct CommandInfo {
     /// Filled in by the loader: the plugin that owns it.
     #[serde(skip_deserializing)]
     pub plugin: String,
+}
+
+/// Origin or destination side for a plugin message (`"server"` or `"client"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSide {
+    Server,
+    Client,
 }
 
 /// An event for plugins (serialized as the event JSON of docs/plugins.md).
@@ -77,6 +86,24 @@ pub enum Event {
         player: Value,
         command: String,
         args: Vec<String>,
+    },
+    /// Observe-only player chat message (added in 1.1).
+    Chat {
+        player: Value,
+        message: String,
+    },
+    /// Custom payload message on a declared channel (added in 1.1).
+    PluginMessage {
+        player: Value,
+        channel: String,
+        /// Base64-encoded payload bytes.
+        data: String,
+        from: MessageSide,
+    },
+    /// Scheduled timer tick owned by a single plugin (added in 1.1).
+    /// Route with [`Plugins::dispatch_to`].
+    Timer {
+        id: String,
     },
 }
 
@@ -199,21 +226,41 @@ impl Plugins {
             .collect()
     }
 
+    /// `(plugin, channel)` pairs declared by enabled plugins, in load order.
+    ///
+    /// The host uses this list to decide which custom-payload channels to intercept
+    /// instead of forwarding automatically.
+    pub fn channels(&self) -> Vec<(String, String)> {
+        self.plugins
+            .iter()
+            .filter(|p| p.is_enabled())
+            .flat_map(|p| p.channels.iter().map(|c| (p.name.clone(), c.clone())))
+            .collect()
+    }
+
+    /// Returns `true` if `plugin` is enabled and declared `"console": true` in its manifest.
+    pub fn console_allowed(&self, plugin: &str) -> bool {
+        self.plugins
+            .iter()
+            .any(|p| p.name == plugin && p.is_enabled() && p.console)
+    }
+
     /// Sends `event` to every enabled plugin subscribed to it, in load order, and merges
     /// their responses (first value set for each field wins). `Command` and
-    /// `TabComplete` events go only to the plugin owning that command.
+    /// `TabComplete` events go only to the plugin owning that command; `PluginMessage`
+    /// goes only to plugins that declared that channel. `Timer` events are plugin-owned
+    /// and must be sent with [`Plugins::dispatch_to`].
     pub fn dispatch(&self, event: &Event, host: &dyn Host) -> Response {
-        let (event_name, target_cmd) = event_meta(event);
+        if matches!(event, Event::Timer { .. }) {
+            tracing::warn!("Event::Timer must be dispatched with Plugins::dispatch_to");
+            return Response::default();
+        }
+        let meta = event_meta(event);
         let mut encoded: Option<Vec<u8>> = None;
         let mut merged = Response::default();
 
         for plugin in &self.plugins {
-            if !plugin.is_enabled() || !plugin.subscribes_to(event_name) {
-                continue;
-            }
-            if let Some(cmd) = target_cmd
-                && !plugin.owns_command(cmd)
-            {
+            if !plugin_accepts_event(plugin, meta) {
                 continue;
             }
             let bytes = match encoded {
@@ -221,7 +268,7 @@ impl Plugins {
                 None => match serde_json::to_vec(event) {
                     Ok(bytes) => encoded.insert(bytes),
                     Err(err) => {
-                        tracing::error!("failed to serialize plugin event `{event_name}`: {err}");
+                        tracing::error!("failed to serialize plugin event `{}`: {err}", meta.name);
                         return merged;
                     }
                 },
@@ -233,19 +280,112 @@ impl Plugins {
 
         merged
     }
+
+    /// Sends `event` only to the named `plugin` if it is loaded, enabled, and subscribed
+    /// to the event (also enforcing command ownership and channel declaration).
+    ///
+    /// Used by the host for plugin-owned events such as [`Event::Timer`].
+    pub fn dispatch_to(&self, plugin: &str, event: &Event, host: &dyn Host) -> Response {
+        let meta = event_meta(event);
+        let Some(target) = self.plugins.iter().find(|p| p.name == plugin) else {
+            return Response::default();
+        };
+        if !plugin_accepts_event(target, meta) {
+            return Response::default();
+        }
+        let bytes = match serde_json::to_vec(event) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::error!("failed to serialize plugin event `{}`: {err}", meta.name);
+                return Response::default();
+            }
+        };
+        target.invoke_event(&bytes, host).unwrap_or_default()
+    }
 }
 
-fn event_meta(event: &Event) -> (&'static str, Option<&str>) {
+#[derive(Clone, Copy)]
+struct EventMeta<'a> {
+    name: &'static str,
+    command: Option<&'a str>,
+    channel: Option<&'a str>,
+}
+
+fn event_meta(event: &Event) -> EventMeta<'_> {
     match event {
-        Event::Login { .. } => ("login", None),
-        Event::ChooseServer { .. } => ("choose_server", None),
-        Event::Switch { .. } => ("switch", None),
-        Event::Kicked { .. } => ("kicked", None),
-        Event::Connected { .. } => ("connected", None),
-        Event::Disconnect { .. } => ("disconnect", None),
-        Event::Command { command, .. } => ("command", Some(command.as_str())),
-        Event::TabComplete { command, .. } => ("tab_complete", Some(command.as_str())),
+        Event::Login { .. } => EventMeta {
+            name: "login",
+            command: None,
+            channel: None,
+        },
+        Event::ChooseServer { .. } => EventMeta {
+            name: "choose_server",
+            command: None,
+            channel: None,
+        },
+        Event::Switch { .. } => EventMeta {
+            name: "switch",
+            command: None,
+            channel: None,
+        },
+        Event::Kicked { .. } => EventMeta {
+            name: "kicked",
+            command: None,
+            channel: None,
+        },
+        Event::Connected { .. } => EventMeta {
+            name: "connected",
+            command: None,
+            channel: None,
+        },
+        Event::Disconnect { .. } => EventMeta {
+            name: "disconnect",
+            command: None,
+            channel: None,
+        },
+        Event::Command { command, .. } => EventMeta {
+            name: "command",
+            command: Some(command.as_str()),
+            channel: None,
+        },
+        Event::TabComplete { command, .. } => EventMeta {
+            name: "tab_complete",
+            command: Some(command.as_str()),
+            channel: None,
+        },
+        Event::Chat { .. } => EventMeta {
+            name: "chat",
+            command: None,
+            channel: None,
+        },
+        Event::PluginMessage { channel, .. } => EventMeta {
+            name: "plugin_message",
+            command: None,
+            channel: Some(channel.as_str()),
+        },
+        Event::Timer { .. } => EventMeta {
+            name: "timer",
+            command: None,
+            channel: None,
+        },
     }
+}
+
+fn plugin_accepts_event(plugin: &LoadedPlugin, meta: EventMeta<'_>) -> bool {
+    if !plugin.is_enabled() || !plugin.subscribes_to(meta.name) {
+        return false;
+    }
+    if let Some(cmd) = meta.command
+        && !plugin.owns_command(cmd)
+    {
+        return false;
+    }
+    if let Some(ch) = meta.channel
+        && !plugin.declares_channel(ch)
+    {
+        return false;
+    }
+    true
 }
 
 fn merge_response(acc: &mut Response, next: Response) {
@@ -583,6 +723,37 @@ mod tests {
             })
             .unwrap(),
             json!({"event": "tab_complete", "player": player, "command": "hello", "args": [""]})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Chat {
+                player: player.clone(),
+                message: "hello chat".into(),
+            })
+            .unwrap(),
+            json!({"event": "chat", "player": player, "message": "hello chat"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::PluginMessage {
+                player: player.clone(),
+                channel: "myplugin:main".into(),
+                data: "AQID".into(),
+                from: MessageSide::Client,
+            })
+            .unwrap(),
+            json!({
+                "event": "plugin_message",
+                "player": player,
+                "channel": "myplugin:main",
+                "data": "AQID",
+                "from": "client"
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Event::Timer {
+                id: "announce".into(),
+            })
+            .unwrap(),
+            json!({"event": "timer", "id": "announce"})
         );
     }
 
@@ -1028,6 +1199,186 @@ mod tests {
                 ("a_plug".to_string(), "1.0".to_string()),
                 ("b_plug".to_string(), "1.0".to_string()),
             ]
+        );
+    }
+
+    /// Builds a WAT plugin that forwards every received `sweep_event` payload to `host_call`.
+    fn echo_event_wat(manifest_json: &str) -> Vec<u8> {
+        let m_len = manifest_json.len();
+        let m_esc = wat_escape(manifest_json);
+        let src = format!(
+            r#"
+            (module
+                (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+                (import "sweep" "log" (func $log (param i32 i32 i32)))
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{m_esc}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_free") (param $ptr i32) (param $len i32))
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {m_len}))
+                )
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    (drop (call $host_call (local.get $ptr) (local.get $len)))
+                    (i64.const 0)
+                )
+            )
+            "#
+        );
+        wat::parse_str(&src).expect("valid wat")
+    }
+
+    #[test]
+    fn dispatch_to_routes_timer_only_to_owning_subscribed_plugin() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let p_a = echo_event_wat(r#"{"abi":1,"name":"alpha","version":"1.0","events":["timer"]}"#);
+        let p_b = echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.0","events":["timer"]}"#);
+        let p_c = echo_event_wat(r#"{"abi":1,"name":"gamma","version":"1.0","events":[]}"#);
+
+        plugins.load_bytes("a.wasm", &p_a, &host).unwrap();
+        plugins.load_bytes("b.wasm", &p_b, &host).unwrap();
+        plugins.load_bytes("c.wasm", &p_c, &host).unwrap();
+
+        let ev = Event::Timer {
+            id: "tick".to_string(),
+        };
+
+        // dispatch() must never broadcast Event::Timer.
+        let _ = plugins.dispatch(&ev, &host);
+        assert!(host.recorded().is_empty());
+
+        // dispatch_to("beta", ...) delivers only to beta.
+        let _ = plugins.dispatch_to("beta", &ev, &host);
+        // Unknown or unsubscribed plugins receive nothing.
+        let _ = plugins.dispatch_to("gamma", &ev, &host);
+        let _ = plugins.dispatch_to("missing", &ev, &host);
+
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "beta");
+        assert_eq!(recorded[0].1, json!({"event": "timer", "id": "tick"}));
+    }
+
+    #[test]
+    fn chat_subscription_routes_only_to_subscribed_plugins() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let sub = echo_event_wat(r#"{"abi":1,"name":"logger","version":"1.0","events":["chat"]}"#);
+        let nosub =
+            echo_event_wat(r#"{"abi":1,"name":"other","version":"1.0","events":["connected"]}"#);
+
+        plugins.load_bytes("01_logger.wasm", &sub, &host).unwrap();
+        plugins.load_bytes("02_other.wasm", &nosub, &host).unwrap();
+
+        let player = json!({"name": "Notch"});
+        let _ = plugins.dispatch(
+            &Event::Chat {
+                player: player.clone(),
+                message: "hi everyone".to_string(),
+            },
+            &host,
+        );
+
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "logger");
+        assert_eq!(
+            recorded[0].1,
+            json!({"event": "chat", "player": player, "message": "hi everyone"})
+        );
+    }
+
+    #[test]
+    fn channels_validation_listing_routing_and_console_flag() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        for bad in [
+            "nocolon",
+            ":path",
+            "ns:",
+            "Bad:path",
+            "ns:Bad",
+            "ns/sub:path",
+            "a:b:c",
+        ] {
+            let manifest =
+                format!(r#"{{"abi":1,"name":"badch","version":"1.0","channels":["{bad}"]}}"#);
+            let wasm = simple_plugin_wat(&manifest, None);
+            assert!(
+                plugins.load_bytes("bad.wasm", &wasm, &host).is_err(),
+                "expected invalid channel `{bad}` to fail"
+            );
+        }
+
+        let p_one = echo_event_wat(
+            r#"{"abi":1,"name":"one","version":"1.0","events":["plugin_message"],"channels":["myplugin:main","bungee_1.0:sub/path-2","myplugin:main"],"console":true}"#,
+        );
+        let p_two = echo_event_wat(
+            r#"{"abi":1,"name":"two","version":"1.0","events":["plugin_message"],"channels":["other:chan"]}"#,
+        );
+        // Declares channel but not subscribed to "plugin_message" event.
+        let p_unsub = echo_event_wat(
+            r#"{"abi":1,"name":"three","version":"1.0","events":[],"channels":["myplugin:main"]}"#,
+        );
+
+        plugins.load_bytes("01_one.wasm", &p_one, &host).unwrap();
+        plugins.load_bytes("02_two.wasm", &p_two, &host).unwrap();
+        plugins
+            .load_bytes("03_three.wasm", &p_unsub, &host)
+            .unwrap();
+
+        assert_eq!(
+            plugins.channels(),
+            vec![
+                ("one".to_string(), "myplugin:main".to_string()),
+                ("one".to_string(), "bungee_1.0:sub/path-2".to_string()),
+                ("two".to_string(), "other:chan".to_string()),
+                ("three".to_string(), "myplugin:main".to_string()),
+            ]
+        );
+        assert!(plugins.console_allowed("one"));
+        assert!(!plugins.console_allowed("two"));
+        assert!(!plugins.console_allowed("missing"));
+
+        let player = json!({"name": "Notch"});
+        let _ = plugins.dispatch(
+            &Event::PluginMessage {
+                player: player.clone(),
+                channel: "myplugin:main".to_string(),
+                data: "aGVsbG8=".to_string(),
+                from: MessageSide::Server,
+            },
+            &host,
+        );
+
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "one");
+        assert_eq!(
+            recorded[0].1,
+            json!({
+                "event": "plugin_message",
+                "player": player,
+                "channel": "myplugin:main",
+                "data": "aGVsbG8=",
+                "from": "server"
+            })
         );
     }
 }

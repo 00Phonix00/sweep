@@ -18,6 +18,8 @@ pub enum Error {
     Host(String),
     /// The host returned a JSON value that did not match the expected shape.
     UnexpectedResponse(&'static str),
+    /// Failed to decode a Base64 payload.
+    Base64(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -28,6 +30,7 @@ impl fmt::Display for Error {
             Error::UnexpectedResponse(expected) => {
                 write!(f, "unexpected host response (expected {expected})")
             }
+            Error::Base64(msg) => write!(f, "base64 error: {msg}"),
         }
     }
 }
@@ -36,7 +39,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Json(err) => Some(err),
-            Error::Host(_) | Error::UnexpectedResponse(_) => None,
+            Error::Host(_) | Error::UnexpectedResponse(_) | Error::Base64(_) => None,
         }
     }
 }

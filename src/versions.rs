@@ -46,15 +46,19 @@ pub fn name(protocol: i32) -> &'static str {
 #[derive(Debug, Clone, Copy)]
 pub struct Ids {
     pub cfg_sb_client_info: i32,
+    pub cfg_cb_plugin: i32,
     pub cfg_sb_plugin: i32,
     pub cfg_sb_finish_ack: i32,
     pub cfg_cb_disconnect: i32,
 
+    pub play_sb_chat: i32,
     pub play_sb_chat_ack: i32,
     pub play_sb_signed_command: i32,
     pub play_sb_unsigned_command: Option<i32>,
+    pub play_sb_plugin: i32,
     pub play_sb_client_info: i32,
     pub play_sb_config_ack: i32,
+    pub play_cb_plugin: i32,
     pub play_cb_disconnect: i32,
     pub play_cb_system_chat: i32,
     pub play_cb_start_config: i32,
@@ -105,10 +109,21 @@ pub fn ids(protocol: i32) -> Option<Ids> {
     let pr = protocol;
     Some(Ids {
         cfg_sb_client_info: 0x00,
+        cfg_cb_plugin: pick(pr, &[(V1_20_2, 0x00), (V1_20_5, 0x01)]),
         cfg_sb_plugin: pick(pr, &[(V1_20_2, 0x01), (V1_20_5, 0x02)]),
         cfg_sb_finish_ack: pick(pr, &[(V1_20_2, 0x02), (V1_20_5, 0x03)]),
         cfg_cb_disconnect: pick(pr, &[(V1_20_2, 0x01), (V1_20_5, 0x02)]),
 
+        play_sb_chat: pick(
+            pr,
+            &[
+                (V1_20_2, 0x05),
+                (V1_20_5, 0x06),
+                (V1_21_2, 0x07),
+                (V1_21_6, 0x08),
+                (V26_1, 0x09),
+            ],
+        ),
         play_sb_chat_ack: pick(
             pr,
             &[
@@ -139,6 +154,17 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 ],
             )
         }),
+        play_sb_plugin: pick(
+            pr,
+            &[
+                (V1_20_2, 0x0F),
+                (V1_20_3, 0x10),
+                (V1_20_5, 0x12),
+                (V1_21_2, 0x14),
+                (V1_21_6, 0x15),
+                (V26_1, 0x16),
+            ],
+        ),
         play_sb_client_info: pick(
             pr,
             &[
@@ -159,6 +185,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x10),
             ],
         ),
+        play_cb_plugin: pick(pr, &[(V1_20_2, 0x18), (V1_20_5, 0x19), (V1_21_5, 0x18)]),
         play_cb_disconnect: pick(
             pr,
             &[
@@ -280,9 +307,22 @@ mod tests {
         assert_eq!(v.play_cb_start_config, 0x69);
         assert_eq!(v.play_sb_config_ack, 0x0C);
         assert_eq!(v.play_sb_unsigned_command, Some(0x04));
+        assert_eq!(v.play_cb_plugin, 0x19);
+        assert_eq!(v.play_sb_plugin, 0x12);
+        assert_eq!(v.play_sb_chat, 0x06);
         let v = ids(774).unwrap(); // 1.21.11
         assert_eq!(v.play_cb_system_chat, 0x77);
         assert_eq!(v.play_sb_unsigned_command, Some(0x06));
+        assert_eq!(v.play_cb_plugin, 0x18);
+        assert_eq!(v.play_sb_plugin, 0x15);
+        assert_eq!(v.play_sb_chat, 0x08);
+        let v = ids(776).unwrap(); // 26.2
+        assert_eq!(v.play_cb_plugin, 0x18);
+        assert_eq!(v.play_sb_plugin, 0x16);
+        assert_eq!(v.play_sb_chat, 0x09);
         assert!(ids(764).unwrap().play_sb_unsigned_command.is_none());
+        assert_eq!(ids(764).unwrap().play_cb_plugin, 0x18);
+        assert_eq!(ids(764).unwrap().play_sb_plugin, 0x0F);
+        assert_eq!(ids(764).unwrap().play_sb_chat, 0x05);
     }
 }

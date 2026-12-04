@@ -1,14 +1,18 @@
 pub mod admin;
 pub mod auth;
 pub mod backend;
+pub mod balance;
+pub mod bungeecord;
 pub mod codec;
 pub mod commands;
 pub mod component;
 pub mod config;
 pub mod console;
+pub mod limits;
 #[rustfmt::skip]
 pub mod packets;
 pub mod messages;
+pub mod metrics;
 pub mod perms;
 pub mod ping;
 pub mod plugins;

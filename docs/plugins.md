@@ -8,7 +8,8 @@ the operations below, and each call has a time and memory limit.
 Any language that compiles to `wasm32-unknown-unknown` works. For Rust there is a small
 kit, `sweep-pdk` (in `pdk/`), that hides the details on this page.
 
-This page is the contract between Sweep and plugins (ABI version **1**).
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.1**).
+All features marked **added in 1.1** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -48,6 +49,16 @@ This page is the contract between Sweep and plugins (ABI version **1**).
   the player they lack permission otherwise (the console always may). Names must not clash
   with Sweep's own commands (`server`, `send`, `glist`, `alert`, `perm`) or another plugin's;
   a clashing command is skipped with a warning.
+- `channels` *(added in 1.1)*: optional array of Minecraft plugin-message channel names
+  matching `[a-z0-9_.-]+:[a-z0-9_/.-]+` (for example `["myplugin:main"]`). Sweep
+  intercepts plugin messages on declared channels in both directions (from the backend
+  server and from the client) and sends them as `plugin_message` events instead of
+  forwarding them automatically. Invalid channel names fail plugin loading.
+- `console` *(added in 1.1)*: optional boolean (`false` by default). Must be `true` for
+  the plugin to use the `console` operation.
+
+Do not call `schedule` or `data_*` inside `sweep_init`: the plugin's manifest `name` is
+not registered until `sweep_init` returns.
 
 ## What Sweep provides (imports, module `sweep`)
 
@@ -85,6 +96,22 @@ file names and the **first** one that sets a field wins.
 | `disconnect` | `player` | none |
 | `command` | `player` (`null` from the console), `command`, `args` (array of strings) | `{"reply": "text"}` is shown to the player (or printed on the console). |
 | `tab_complete` | `player`, `command`, `args` (the last one is being typed, maybe `""`) | `{"suggestions": ["a", "b"]}` |
+| `chat` *(added in 1.1)* | `player`, `message` (plain text) | none (observe-only) |
+| `plugin_message` *(added in 1.1)* | `player`, `channel`, `data` (base64 string), `from` (`"server"` or `"client"`) | none |
+| `timer` *(added in 1.1)* | `id` | none |
+
+Notes on 1.1 events:
+
+- `chat` is **observe-only**: cancelling or modifying signed chat on the proxy breaks the
+  client's signed chat chain (introduced in Minecraft 1.19) and causes kicks. Plugins that
+  need to block or rewrite chat must run on the backend server.
+- `plugin_message` is sent only to enabled plugins that both list `"plugin_message"` in
+  `events` and declare the matching channel in `channels`. The proxy does not forward
+  messages on declared channels unless a plugin explicitly sends them with the
+  `plugin_message` operation.
+- `timer` is sent only to the single plugin that scheduled `id` (via `Plugins::dispatch_to`),
+  provided that plugin is enabled and lists `"timer"` in `events`. Timers are tracked by
+  the host, not the wasm runtime.
 
 ## Operations (`host_call` request)
 
@@ -101,6 +128,10 @@ Every request has an `"op"` field.
 | `{"op": "has_permission", "player": "Notch", "permission": "x.y"}` | `true` / `false`. Works during `login` too (the player's permissions are loaded before that event). Unset permissions are `false`. |
 | `{"op": "data_get", "key": "k"}` | the stored JSON value or `null` |
 | `{"op": "data_set", "key": "k", "value": <any JSON, null deletes>}` | `{"ok": true}` |
+| `{"op": "schedule", "id": "name", "every_secs": N}` or `"after_secs": N` *(added in 1.1)* | `{"ok": true}` (`N` >= 1 second; replaces any existing timer owned by this plugin with the same `id`; `every_secs` repeats, `after_secs` fires once). |
+| `{"op": "cancel", "id": "name"}` *(added in 1.1)* | `{"ok": true}` (`false` if no active timer with that `id` belongs to this plugin) |
+| `{"op": "plugin_message", "player": "Notch", "channel": "myplugin:main", "data": "<base64>", "to": "server"}` (`"to"` is `"server"` or `"client"`) *(added in 1.1)* | `{"ok": true}` (`false` if the player is offline, or `"to": "server"` while the player has no active backend connection; `{"error": "..."}` if `channel`, `data`, or `to` is invalid). |
+| `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
 

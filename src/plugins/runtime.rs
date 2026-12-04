@@ -78,6 +78,10 @@ struct RawManifest {
     events: Vec<String>,
     #[serde(default)]
     commands: Vec<CommandInfo>,
+    #[serde(default)]
+    channels: Vec<String>,
+    #[serde(default)]
+    console: bool,
 }
 
 /// Mutable runtime state protected by a per-plugin mutex.
@@ -93,6 +97,8 @@ pub(super) struct LoadedPlugin {
     pub(super) version: String,
     events: Vec<String>,
     pub(super) commands: Vec<CommandInfo>,
+    pub(super) channels: Vec<String>,
+    pub(super) console: bool,
     enabled: AtomicBool,
     runtime: Mutex<PluginRuntime>,
     _instance: Instance,
@@ -250,11 +256,25 @@ impl LoadedPlugin {
             accepted_commands.push(cmd);
         }
 
+        let mut accepted_channels = Vec::new();
+        for channel in manifest.channels {
+            if !is_valid_channel(&channel) {
+                bail!(
+                    "invalid plugin channel `{channel}` in `{file_name}` (must match [a-z0-9_.-]+:[a-z0-9_/.-]+)"
+                );
+            }
+            if !accepted_channels.contains(&channel) {
+                accepted_channels.push(channel);
+            }
+        }
+
         Ok(Self {
             name: manifest.name,
             version: manifest.version,
             events: manifest.events,
             commands: accepted_commands,
+            channels: accepted_channels,
+            console: manifest.console,
             enabled: AtomicBool::new(true),
             runtime: Mutex::new(PluginRuntime {
                 store,
@@ -279,6 +299,10 @@ impl LoadedPlugin {
 
     pub(super) fn owns_command(&self, command: &str) -> bool {
         self.commands.iter().any(|c| c.name == command)
+    }
+
+    pub(super) fn declares_channel(&self, channel: &str) -> bool {
+        self.channels.iter().any(|c| c == channel)
     }
 
     /// Invokes `sweep_event` with serialized event JSON, tracking consecutive failures.
@@ -376,6 +400,20 @@ fn is_valid_plugin_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+fn is_valid_channel(channel: &str) -> bool {
+    let Some((namespace, path)) = channel.split_once(':') else {
+        return false;
+    };
+    !namespace.is_empty()
+        && !path.is_empty()
+        && namespace
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+        && path
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'/' | b'.' | b'-'))
 }
 
 fn pack_ptr(ptr: u32, len: u32) -> i64 {

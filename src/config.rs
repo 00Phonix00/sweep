@@ -50,9 +50,25 @@ pub struct Config {
     /// Folder with `.wasm` plugins, relative to the config file.
     #[serde(default = "default_plugins_dir")]
     pub plugins_dir: String,
+    /// Answer the BungeeCord plugin messaging channel for backend plugins.
+    #[serde(default = "yes")]
+    pub bungee_plugin_channel: bool,
+    /// Login protection.
+    #[serde(default)]
+    pub limits: crate::limits::LimitsConfig,
+    /// Server groups for load balancing.
+    #[serde(default)]
+    pub groups: crate::balance::GroupsConfig,
+    /// Prometheus metrics.
+    #[serde(default)]
+    pub metrics: crate::metrics::MetricsConfig,
     /// The favicon as a data URL, read from `favicon` when loading.
     #[serde(skip)]
     pub favicon_data: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_plugins_dir() -> String {
@@ -99,6 +115,10 @@ seamless_switch = true
 # connection comes through such a proxy: otherwise anyone could fake their IP.
 proxy_protocol = false
 
+# Answer the BungeeCord plugin messaging channel, used by server selector and hub
+# plugins on the backends (Connect, PlayerCount, GetServers, ...).
+bungee_plugin_channel = true
+
 # Folder with .wasm plugins (see docs/plugins.md), relative to this file.
 plugins_dir = "plugins"
 
@@ -116,6 +136,28 @@ survival = "127.0.0.1:30067"
 # If those servers are down, players go to the `try` list instead.
 [forced_hosts]
 # "survival.example.com" = ["survival"]
+
+# Server groups: a group name works anywhere a server name does (try, forced_hosts,
+# /server), and Sweep picks one of its servers that is online.
+# strategy: "least-players" (default), "random" or "first".
+[groups]
+strategy = "least-players"
+# lobbies = ["lobby", "lobby2"]
+
+# Login protection. 0 disables a check.
+[limits]
+connections_per_ip_per_sec = 5
+logins_per_ip_per_min = 10
+logins_per_sec = 50
+max_connections_per_ip = 8
+login_timeout_secs = 30
+# IPs or CIDR ranges that bypass limits (e.g. ["127.0.0.1", "10.0.0.0/8", "::1"]).
+exempt = []
+
+# Prometheus metrics at http://<bind>/metrics. Keep it private.
+[metrics]
+enabled = false
+bind = "127.0.0.1:9225"
 
 # Permissions are stored in LuckPerms' database format. Point this at the same
 # database as LuckPerms on your backends to share ranks across the whole network.
@@ -182,15 +224,21 @@ impl Config {
         list
     }
 
+    /// Returns `true` if `name` is a configured server or group.
+    pub fn has_target(&self, name: &str) -> bool {
+        self.servers.contains_key(name) || crate::balance::is_group(&self.groups, name)
+    }
+
     fn validate(&self) -> Result<()> {
         if self.servers.is_empty() {
             bail!("no servers configured");
         }
+        crate::balance::validate(&self.groups, &self.servers)?;
         if self.try_servers.is_empty() {
             bail!("`try` must list at least one server");
         }
         for name in &self.try_servers {
-            if !self.servers.contains_key(name) {
+            if !self.has_target(name) {
                 bail!("`try` lists unknown server '{name}'");
             }
         }
@@ -208,7 +256,7 @@ impl Config {
                 bail!("forced host '{host}' lists no servers");
             }
             for name in names {
-                if !self.servers.contains_key(name) {
+                if !self.has_target(name) {
                     bail!("forced host '{host}' lists unknown server '{name}'");
                 }
             }

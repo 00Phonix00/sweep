@@ -128,20 +128,26 @@ pub fn cmd_send(proxy: &Proxy, rest: &str) -> Vec<String> {
     if args.len() != 2 {
         return vec!["usage: send <player|all> <server>".into()];
     }
-    let (target, server) = (args[0], args[1]);
-    if !proxy.cfg().servers.contains_key(server) {
-        return vec![format!("unknown server {server}")];
+    let (target, dest) = (args[0], args[1]);
+    if !proxy.cfg().has_target(dest) {
+        return vec![format!("unknown server {dest}")];
     }
     if target.eq_ignore_ascii_case("all") {
         let mut sent = 0;
         for (name, current) in proxy.player_list() {
-            if current != server && proxy.control(&name, Control::Send(server.to_string())) {
+            let Some(server) = proxy.pick_target(dest) else {
+                continue;
+            };
+            if current != server && proxy.control(&name, Control::Send(server)) {
                 sent += 1;
             }
         }
-        return vec![format!("sent {sent} players to {server}")];
+        return vec![format!("sent {sent} players to {dest}")];
     }
-    if proxy.control(target, Control::Send(server.to_string())) {
+    let Some(server) = proxy.pick_target(dest) else {
+        return vec![format!("unknown server {dest}")];
+    };
+    if proxy.control(target, Control::Send(server.clone())) {
         vec![format!("sent {target} to {server}")]
     } else {
         vec![format!("{target} is not online")]

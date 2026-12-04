@@ -1,0 +1,42 @@
+# Sweep benchmark configuration.
+# Matches the Velocity setup in bench/README.md.
+
+bind = "127.0.0.1:25600"
+motd = "Sweep benchmark"
+max_players = 5000
+online_mode = false
+compression_threshold = 256
+
+forwarding = "modern"
+forwarding_secret = "bench-forwarding-secret"
+
+seamless_switch = true
+proxy_protocol = false
+bungee_plugin_channel = true
+plugins_dir = "plugins"
+
+try = ["lobbies"]
+
+[servers]
+lobby = "127.0.0.1:30066"
+survival = "127.0.0.1:30067"
+
+[forced_hosts]
+
+[groups]
+strategy = "least-players"
+lobbies = ["lobby", "survival"]
+
+# The swarm connects from loopback: exempt it from the login limits.
+[limits]
+exempt = ["127.0.0.0/8", "::1"]
+login_timeout_secs = 30
+
+[metrics]
+enabled = false
+bind = "127.0.0.1:9225"
+
+[permissions]
+storage = "sqlite:luckperms-sqlite.db"
+table_prefix = "luckperms_"
+sync_interval_secs = 0

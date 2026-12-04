@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use sweep::{config, console, perms, ping, plugins, session, versions};
+use sweep::{config, console, metrics, perms, ping, plugins, session, versions};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -33,6 +33,7 @@ async fn main() -> Result<()> {
     let plugin_count = loaded_plugins.list().len();
     proxy.set_plugins(loaded_plugins);
     tracing::info!("loaded {plugin_count} plugin(s)");
+    proxy.spawn_background();
 
     if sync_secs > 0 {
         let perms_sync = permissions;
@@ -48,7 +49,18 @@ async fn main() -> Result<()> {
         });
     }
 
+    let limiter_cleanup = proxy.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            limiter_cleanup.limiter.cleanup(Instant::now());
+        }
+    });
+
     let cfg = proxy.cfg();
+    let metrics_cfg = cfg.metrics.clone();
     let listener = TcpListener::bind(&cfg.bind).await?;
     let pp = if cfg.proxy_protocol {
         ", proxy protocol"
@@ -64,6 +76,16 @@ async fn main() -> Result<()> {
     );
     tracing::info!("type help for console commands");
     drop(cfg);
+
+    if metrics_cfg.enabled {
+        let metrics_ref = proxy.metrics.clone();
+        let snap: Arc<dyn metrics::Snapshot + Send + Sync> = proxy.clone();
+        tokio::spawn(async move {
+            if let Err(e) = metrics::serve(metrics_cfg, metrics_ref, snap).await {
+                tracing::error!("metrics server failed: {e:#}");
+            }
+        });
+    }
 
     tokio::spawn(ping::run(proxy.clone()));
     tokio::spawn(console::run(proxy.clone()));

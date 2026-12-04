@@ -230,6 +230,13 @@ async fn full_session() {
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
+        bungee_plugin_channel: true,
+        limits: crate::limits::LimitsConfig {
+            exempt: vec!["127.0.0.0/8".into(), "::1".into()],
+            ..Default::default()
+        },
+        groups: Default::default(),
+        metrics: Default::default(),
     };
     let perms_dir = tempfile::tempdir().unwrap();
     let perms = test_perms(perms_dir.path()).await;
@@ -358,6 +365,9 @@ struct ProxyOpts {
     seamless: bool,
     forced_hosts: BTreeMap<String, Vec<String>>,
     proxy_protocol: bool,
+    try_servers: Option<Vec<String>>,
+    groups: crate::balance::GroupsConfig,
+    limits: Option<crate::limits::LimitsConfig>,
 }
 
 async fn start_proxy_with(
@@ -365,6 +375,10 @@ async fn start_proxy_with(
     servers: &[(&str, String)],
 ) -> (std::net::SocketAddr, Arc<Proxy>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
+    let limits = opts.limits.unwrap_or_else(|| crate::limits::LimitsConfig {
+        exempt: vec!["127.0.0.0/8".into(), "::1".into()],
+        ..Default::default()
+    });
     let mut cfg = Config {
         bind: String::new(),
         motd: "test".into(),
@@ -375,7 +389,9 @@ async fn start_proxy_with(
         forwarding_secret: SECRET.into(),
         favicon: None,
         seamless_switch: opts.seamless,
-        try_servers: vec![servers[0].0.to_string()],
+        try_servers: opts
+            .try_servers
+            .unwrap_or_else(|| vec![servers[0].0.to_string()]),
         servers: servers
             .iter()
             .map(|(n, a)| (n.to_string(), a.clone()))
@@ -385,10 +401,15 @@ async fn start_proxy_with(
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
+        bungee_plugin_channel: true,
+        limits,
+        groups: opts.groups,
+        metrics: Default::default(),
     };
     cfg.prepare(Path::new(".")).unwrap();
     let perms = test_perms(dir.path()).await;
     let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());
+    proxy.spawn_background();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let p_accept = proxy.clone();
@@ -419,10 +440,9 @@ async fn start_proxy(
     (addr, dir)
 }
 
-/// Logs in through the proxy with `host` and optional raw prefix bytes, returning
-/// the connection and the server name it landed on.
-async fn join_with(
+async fn join_as(
     proxy: std::net::SocketAddr,
+    name: &str,
     host: &str,
     prefix: Option<&[u8]>,
 ) -> (Conn, String) {
@@ -435,7 +455,7 @@ async fn join_with(
     w.varint(PROTO).string(host).u16(25565).varint(2);
     c.send(&w.packet(0x00)).await.unwrap();
     let mut w = Writer::new();
-    w.string("Tester").uuid(&uuid::Uuid::nil());
+    w.string(name).uuid(&uuid::Uuid::nil());
     c.send(&w.packet(0x00)).await.unwrap();
     expect(&mut c, 0x03).await;
     c.set_compression(64);
@@ -444,6 +464,16 @@ async fn join_with(
     c.send(&Packet::new(0x00, vec![1, 2, 3])).await.unwrap(); // client information
     let server = client_configure(&mut c).await;
     (c, server)
+}
+
+/// Logs in through the proxy with `host` and optional raw prefix bytes, returning
+/// the connection and the server name it landed on.
+async fn join_with(
+    proxy: std::net::SocketAddr,
+    host: &str,
+    prefix: Option<&[u8]>,
+) -> (Conn, String) {
+    join_as(proxy, "Tester", host, prefix).await
 }
 
 /// Logs in through the proxy and finishes the first server's configuration.
@@ -657,6 +687,13 @@ async fn console_commands() {
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
+        bungee_plugin_channel: true,
+        limits: crate::limits::LimitsConfig {
+            exempt: vec!["127.0.0.0/8".into(), "::1".into()],
+            ..Default::default()
+        },
+        groups: Default::default(),
+        metrics: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let perms = test_perms(dir.path()).await;
@@ -1101,4 +1138,422 @@ async fn host_ops_and_data_persistence() {
         ),
         serde_json::Value::Bool(true)
     );
+}
+
+#[tokio::test]
+async fn limits_drop_rapid_connections_reject_login_and_allow_exempt() {
+    use crate::limits::LimitsConfig;
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+
+    // 1. Tight connection rate limit: burst = 2 (rate * 2), 3rd rapid connection is dropped silently.
+    let (addr, _proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            limits: Some(LimitsConfig {
+                connections_per_ip_per_sec: 1,
+                logins_per_ip_per_min: 0,
+                logins_per_sec: 0,
+                max_connections_per_ip: 10,
+                login_timeout_secs: 5,
+                exempt: vec![],
+            }),
+            ..Default::default()
+        },
+        &[("a", a.clone())],
+    )
+    .await;
+
+    let _s1 = TcpStream::connect(addr).await.unwrap();
+    let _s2 = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut dropped = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(1);
+    let _ = dropped.send(&w.packet(0x00)).await;
+    let res = tokio::time::timeout(Duration::from_secs(2), dropped.read())
+        .await
+        .expect("dropped connection must close promptly");
+    assert!(res.is_err());
+
+    // 2. Login rate limit: 2nd login gets Login Disconnect with the rate-limit message.
+    let (addr2, proxy2, _dir2) = start_proxy_with(
+        ProxyOpts {
+            limits: Some(LimitsConfig {
+                connections_per_ip_per_sec: 0,
+                logins_per_ip_per_min: 1,
+                logins_per_sec: 50,
+                max_connections_per_ip: 0,
+                login_timeout_secs: 5,
+                exempt: vec![],
+            }),
+            ..Default::default()
+        },
+        &[("a", a)],
+    )
+    .await;
+
+    let _c1 = join(addr2).await;
+
+    let mut c2 = Conn::new(TcpStream::connect(addr2).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c2.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Bob").uuid(&uuid::Uuid::nil());
+    c2.send(&w.packet(0x00)).await.unwrap();
+    let disc = expect(&mut c2, 0x00).await;
+    assert!(contains(&disc.data, "You are connecting too fast."));
+
+    // 3. Exempt CIDR bypasses all checks even with limit = 1.
+    proxy2.limiter.set_config(&LimitsConfig {
+        connections_per_ip_per_sec: 1,
+        logins_per_ip_per_min: 1,
+        logins_per_sec: 1,
+        max_connections_per_ip: 1,
+        login_timeout_secs: 5,
+        exempt: vec!["127.0.0.0/8".into()],
+    });
+    let (_c2_ok, srv2) = join_as(addr2, "Bob", "localhost", None).await;
+    let (_c3_ok, srv3) = join_as(addr2, "Charlie", "localhost", None).await;
+    assert_eq!(srv2, "a");
+    assert_eq!(srv3, "a");
+}
+
+#[tokio::test]
+async fn groups_load_balance_and_server_command() {
+    use crate::balance::{GroupsConfig, Strategy};
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let b = fake_backend("b", tx).await;
+
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            try_servers: Some(vec!["lobbies".into()]),
+            groups: GroupsConfig {
+                strategy: Strategy::LeastPlayers,
+                groups: BTreeMap::from([("lobbies".into(), vec!["a".into(), "b".into()])]),
+            },
+            ..Default::default()
+        },
+        &[("a", a), ("b", b)],
+    )
+    .await;
+
+    let (mut c_alice, srv1) = join_as(addr, "Alice", "localhost", None).await;
+    assert_eq!(srv1, "a");
+
+    let (c_bob, srv2) = join_as(addr, "Bob", "localhost", None).await;
+    assert_eq!(srv2, "b");
+
+    let mut w = Writer::new();
+    w.varint(7).string("/server ");
+    c_alice.send(&w.packet(0x0B)).await.unwrap();
+    let sugg = expect(&mut c_alice, 0x10).await;
+    assert!(contains(&sugg.data, "lobbies"));
+
+    drop(c_bob);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while proxy.online() > 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    command(&mut c_alice, "server lobbies").await;
+    let msg = expect(&mut c_alice, 0x6C).await;
+    assert!(contains(&msg.data, "Connecting to ") && contains(&msg.data, "b"));
+    expect(&mut c_alice, 0x0F).await;
+    expect(&mut c_alice, 0x69).await;
+    c_alice.send(&Packet::new(0x0C, vec![])).await.unwrap();
+    assert_eq!(client_configure(&mut c_alice).await, "b");
+}
+
+#[tokio::test]
+async fn metrics_endpoint_reports_players_and_logins() {
+    use tokio::io::AsyncReadExt;
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    let metrics_task = tokio::spawn(crate::metrics::serve_listener(
+        metrics_listener,
+        proxy.metrics.clone(),
+        proxy.clone(),
+    ));
+
+    let _c = join(addr).await;
+
+    let mut http = TcpStream::connect(metrics_addr).await.unwrap();
+    http.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut body = String::new();
+    http.read_to_string(&mut body).await.unwrap();
+
+    assert!(body.contains("sweep_players_total 1\n"), "{body}");
+    assert!(
+        body.contains("sweep_logins_total{result=\"ok\"} 1\n"),
+        "{body}"
+    );
+    assert!(body.contains("sweep_players{server=\"a\"} 1\n"), "{body}");
+
+    metrics_task.abort();
+}
+
+async fn bungee_backend(name: &'static str, ev: mpsc::UnboundedSender<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let ev = ev.clone();
+            tokio::spawn(async move {
+                let mut c = Conn::new(s);
+                let _hs = c.read().await.unwrap();
+                let _start = c.read().await.unwrap();
+                let mut w = Writer::new();
+                w.varint(16);
+                c.send(&w.packet(0x03)).await.unwrap();
+                c.set_compression(16);
+                c.send(&Packet::new(0x02, vec![])).await.unwrap();
+                assert_eq!(c.read().await.unwrap().id, 0x03);
+                let mut w = Writer::new();
+                w.string("sweep:server").bytes(name.as_bytes());
+                c.send(&w.packet(0x01)).await.unwrap();
+                c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+                    .await
+                    .unwrap();
+                loop {
+                    let p = c.read().await.unwrap();
+                    if p.id == 0x00 {
+                        break;
+                    }
+                }
+                c.send(&Packet::new(0x03, vec![])).await.unwrap();
+                while c.read().await.unwrap().id != 0x03 {}
+
+                let mut w = Writer::new();
+                w.bytes(
+                    &crate::component::Text::new()
+                        .push(format!("welcome to {name}"), "white")
+                        .encode(PROTO),
+                )
+                .bytes(&[0]);
+                c.send(&w.packet(0x6C)).await.unwrap();
+                let mut w = Writer::new();
+                w.varint(2)
+                    .bytes(&[0x00])
+                    .varint(1)
+                    .varint(1)
+                    .bytes(&[0x05])
+                    .varint(0)
+                    .string("spawn")
+                    .varint(0);
+                c.send(&w.packet(0x11)).await.unwrap();
+
+                while let Ok(Some(p)) = c.reader.read().await {
+                    if p.id == 0x04 {
+                        let cmd = p.reader().string(256).unwrap();
+                        if cmd == "bungee_probe" {
+                            let mut payload = Vec::new();
+                            crate::bungeecord::write_utf(&mut payload, "PlayerCount").unwrap();
+                            crate::bungeecord::write_utf(&mut payload, "ALL").unwrap();
+                            let mut w = Writer::new();
+                            w.string("bungeecord:main").bytes(&payload);
+                            c.send(&w.packet(0x19)).await.unwrap();
+
+                            let mut payload = Vec::new();
+                            crate::bungeecord::write_utf(&mut payload, "GetServers").unwrap();
+                            let mut w = Writer::new();
+                            w.string("bungeecord:main").bytes(&payload);
+                            c.send(&w.packet(0x19)).await.unwrap();
+                        } else if cmd == "bungee_connect_b" {
+                            let mut payload = Vec::new();
+                            crate::bungeecord::write_utf(&mut payload, "Connect").unwrap();
+                            crate::bungeecord::write_utf(&mut payload, "b").unwrap();
+                            let mut w = Writer::new();
+                            w.string("bungeecord:main").bytes(&payload);
+                            c.send(&w.packet(0x19)).await.unwrap();
+                        }
+                    } else if p.id == 0x12 {
+                        let mut r = p.reader();
+                        let ch = r.string(32767).unwrap();
+                        if ch == "bungeecord:main" {
+                            let mut cur = r.remaining();
+                            let sub = crate::bungeecord::read_utf(&mut cur).unwrap();
+                            match sub.as_str() {
+                                "PlayerCount" => {
+                                    let target = crate::bungeecord::read_utf(&mut cur).unwrap();
+                                    let count = i32::from_be_bytes(cur[..4].try_into().unwrap());
+                                    let _ = ev.send(format!("PlayerCount:{target}:{count}"));
+                                }
+                                "GetServers" => {
+                                    let list = crate::bungeecord::read_utf(&mut cur).unwrap();
+                                    let _ = ev.send(format!("GetServers:{list}"));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn bungeecord_channel_queries_and_connect() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = bungee_backend("a", ev_tx.clone()).await;
+    let b = fake_backend("b", ev_tx).await;
+    let (addr, _proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+
+    let mut c = join(addr).await;
+
+    command(&mut c, "bungee_probe").await;
+    assert_eq!(next_event(&mut ev).await, "PlayerCount:ALL:1");
+    assert_eq!(next_event(&mut ev).await, "GetServers:a, b");
+
+    command(&mut c, "bungee_connect_b").await;
+    let msg = expect(&mut c, 0x6C).await;
+    assert!(contains(&msg.data, "Connecting to ") && contains(&msg.data, "b"));
+    expect(&mut c, 0x0F).await;
+    expect(&mut c, 0x69).await;
+    c.send(&Packet::new(0x0C, vec![])).await.unwrap();
+    assert_eq!(client_configure(&mut c).await, "b");
+}
+
+#[tokio::test]
+async fn plugins_1_1_timer_chat_plugin_message_and_console() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let manifest = r#"{"abi":1,"name":"p11","version":"1.1.0","events":["connected","timer","chat","plugin_message"],"channels":["test:chan"],"console":true}"#;
+    let sched_req = r#"{"op":"schedule","id":"t1","after_secs":1}"#;
+    let timer_msg = r#"{"op":"message","player":"Tester","text":"&aTimer fired!"}"#;
+    let console_req = r#"{"op":"console","command":"alert ConsoleOk"}"#;
+    let chat_msg = r#"{"op":"message","player":"Tester","text":"&bSawChat"}"#;
+    let pm_req = r#"{"op":"plugin_message","player":"Tester","channel":"test:chan","data":"AQID","to":"client"}"#;
+
+    let wat_src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 512) "{sched_esc}")
+            (data (i32.const 1024) "{tmsg_esc}")
+            (data (i32.const 1536) "{con_esc}")
+            (data (i32.const 2048) "{cmsg_esc}")
+            (data (i32.const 2560) "{pm_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $b0 i32)
+                (local.set $b0 (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))))
+                (if (i32.eq (local.get $b0) (i32.const 116))
+                    (then
+                        (drop (call $host_call (i32.const 1024) (i32.const {tmsg_len})))
+                        (drop (call $host_call (i32.const 1536) (i32.const {con_len})))
+                        (return (i64.const 0))
+                    )
+                )
+                (if (i32.eq (local.get $b0) (i32.const 112))
+                    (then
+                        (drop (call $host_call (i32.const 2560) (i32.const {pm_len})))
+                        (return (i64.const 0))
+                    )
+                )
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 11))) (i32.const 111))
+                    (then
+                        (drop (call $host_call (i32.const 512) (i32.const {sched_len})))
+                    )
+                    (else
+                        (drop (call $host_call (i32.const 2048) (i32.const {cmsg_len})))
+                    )
+                )
+                (i64.const 0)
+            )
+        )
+        "#,
+        m_esc = wat_escape(manifest),
+        sched_esc = wat_escape(sched_req),
+        tmsg_esc = wat_escape(timer_msg),
+        con_esc = wat_escape(console_req),
+        cmsg_esc = wat_escape(chat_msg),
+        pm_esc = wat_escape(pm_req),
+        m_len = manifest.len(),
+        sched_len = sched_req.len(),
+        tmsg_len = timer_msg.len(),
+        con_len = console_req.len(),
+        cmsg_len = chat_msg.len(),
+        pm_len = pm_req.len(),
+    );
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "p11.wasm",
+            &wat::parse_str(&wat_src).unwrap(),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let mut c = join(addr).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    let mut w = Writer::new();
+    w.string("hello chat");
+    c.send(&w.packet(0x06)).await.unwrap();
+    let saw_chat = expect(&mut c, 0x6C).await;
+    assert!(contains(&saw_chat.data, "SawChat"));
+
+    let mut w = Writer::new();
+    w.string("test:chan").bytes(&[4, 5]);
+    c.send(&w.packet(0x12)).await.unwrap();
+    let pm_reply = expect(&mut c, 0x19).await;
+    let mut r = pm_reply.reader();
+    assert_eq!(r.string(64).unwrap(), "test:chan");
+    assert_eq!(r.remaining(), &[1, 2, 3]);
+
+    let mut got_timer = false;
+    let mut got_console = false;
+    for _ in 0..2 {
+        let pkt = expect(&mut c, 0x6C).await;
+        if contains(&pkt.data, "Timer fired!") {
+            got_timer = true;
+        }
+        if contains(&pkt.data, "ConsoleOk") {
+            got_console = true;
+        }
+    }
+    assert!(got_timer && got_console);
+}
+
+#[test]
+fn bench_config_loads_and_validates() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/sweep.toml");
+    let cfg = Config::load(&path).unwrap();
+    assert_eq!(cfg.try_servers, vec!["lobbies"]);
+    assert!(crate::balance::is_group(&cfg.groups, "lobbies"));
 }

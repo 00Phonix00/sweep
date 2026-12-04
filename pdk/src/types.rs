@@ -64,6 +64,7 @@ pub enum EventKind {
     Chat,
     PluginMessage,
     Timer,
+    HttpResponse,
 }
 
 impl EventKind {
@@ -81,6 +82,7 @@ impl EventKind {
             EventKind::Chat => "chat",
             EventKind::PluginMessage => "plugin_message",
             EventKind::Timer => "timer",
+            EventKind::HttpResponse => "http_response",
         }
     }
 }
@@ -142,6 +144,8 @@ pub struct Manifest {
     pub channels: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub console: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http: Vec<String>,
 }
 
 impl Manifest {
@@ -155,6 +159,7 @@ impl Manifest {
             commands: Vec::new(),
             channels: Vec::new(),
             console: false,
+            http: Vec::new(),
         }
     }
 
@@ -208,6 +213,16 @@ impl Manifest {
     /// Grants or denies permission to invoke the `console` operation (added in 1.1).
     pub fn console(mut self, allowed: bool) -> Self {
         self.console = allowed;
+        self
+    }
+
+    /// Declares allowed host names for the `http` operation (added in 1.3).
+    pub fn http<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.http.extend(hosts.into_iter().map(Into::into));
         self
     }
 }
@@ -269,6 +284,15 @@ pub enum Event {
     Timer {
         id: String,
     },
+    /// Response from an asynchronous `http` request (added in 1.3).
+    HttpResponse {
+        id: u64,
+        status: u16,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
 /// Optional response returned from `sweep_event`.
@@ -277,6 +301,8 @@ pub enum Event {
 pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -300,6 +326,11 @@ impl Response {
     /// Denies a `login` event with `message`.
     pub fn deny(message: impl Into<String>) -> Self {
         Self::new().with_deny(message)
+    }
+
+    /// Holds a `login` event for up to `ms` milliseconds until `login_decision` is called (added in 1.3).
+    pub fn hold(ms: u64) -> Self {
+        Self::new().with_hold(ms)
     }
 
     /// Overrides the target server for a `choose_server` event.
@@ -339,6 +370,12 @@ impl Response {
     /// Sets the `deny` field on this response.
     pub fn with_deny(mut self, message: impl Into<String>) -> Self {
         self.deny = Some(message.into());
+        self
+    }
+
+    /// Sets the `hold` field on this response (added in 1.3).
+    pub fn with_hold(mut self, ms: u64) -> Self {
+        self.hold = Some(ms);
         self
     }
 

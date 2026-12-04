@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -50,6 +50,8 @@ pub struct Proxy {
     config_path: Option<PathBuf>,
     pub keys: KeyPair,
     pub http: reqwest::Client,
+    plugin_http: reqwest::Client,
+    self_ref: OnceLock<Weak<Proxy>>,
     /// Sent in Login Success since 26.2.
     pub session_id: Uuid,
     pub perms: Arc<Permissions>,
@@ -58,9 +60,12 @@ pub struct Proxy {
     plugins: OnceLock<Plugins>,
     players: Mutex<HashMap<Uuid, PlayerEntry>>,
     joining: Mutex<HashMap<Uuid, JoiningEntry>>,
+    login_holds: Mutex<HashMap<Uuid, LoginHold>>,
     /// Latest ping result per server name (filled by crate::ping).
     pub statuses: Mutex<BTreeMap<String, ping::Status>>,
     timers: Mutex<HashMap<String, HashMap<String, TimerEntry>>>,
+    next_http_id: AtomicU64,
+    http_inflight: Mutex<HashMap<String, usize>>,
     console_tx: mpsc::UnboundedSender<String>,
     console_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
     data_lock: Mutex<()>,
@@ -104,6 +109,18 @@ struct JoiningEntry {
     protocol: i32,
 }
 
+struct LoginHold {
+    pending: Vec<String>,
+    deny: Option<String>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+const DEFAULT_HTTP_TIMEOUT_MS: u64 = 5_000;
+const MAX_HTTP_TIMEOUT_MS: u64 = 30_000;
+const MAX_HTTP_INFLIGHT_PER_PLUGIN: usize = 32;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+const MAX_LOGIN_HOLD_MS: u64 = 10_000;
+
 /// Orders the console gives a player's session.
 pub enum Control {
     Send(String),
@@ -138,6 +155,11 @@ impl Proxy {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()?,
+            plugin_http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()?,
+            self_ref: OnceLock::new(),
             session_id: Uuid::new_v4(),
             perms,
             limiter,
@@ -145,8 +167,11 @@ impl Proxy {
             plugins: OnceLock::new(),
             players: Mutex::new(HashMap::new()),
             joining: Mutex::new(HashMap::new()),
+            login_holds: Mutex::new(HashMap::new()),
             statuses: Mutex::new(BTreeMap::new()),
             timers: Mutex::new(HashMap::new()),
+            next_http_id: AtomicU64::new(1),
+            http_inflight: Mutex::new(HashMap::new()),
             console_tx,
             console_rx: Mutex::new(Some(console_rx)),
             data_lock: Mutex::new(()),
@@ -206,8 +231,13 @@ impl Proxy {
         Ok(warnings)
     }
 
+    pub fn bind_self(self: &Arc<Self>) {
+        let _ = self.self_ref.set(Arc::downgrade(self));
+    }
+
     /// Spawns background tasks for plugin timers, global tab list, and queued plugin console commands.
     pub fn spawn_background(self: &Arc<Self>) {
+        self.bind_self();
         let timer_proxy = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(50));
@@ -1042,6 +1072,181 @@ impl Proxy {
         self.mark_hud_dirty();
         serde_json::json!({"ok": true})
     }
+
+    fn op_http(&self, plugin: &str, request: &Value) -> Value {
+        let Some(url_str) = request.get("url").and_then(Value::as_str) else {
+            return err_json("missing 'url'");
+        };
+        let Ok(url) = reqwest::Url::parse(url_str) else {
+            return err_json("invalid 'url'");
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return err_json("only http:// and https:// URLs are allowed");
+        }
+        let Some(host) = url.host_str() else {
+            return err_json("URL missing host");
+        };
+        if !self.plugins().http_allowed(plugin, host) {
+            return err_json(&format!("host '{host}' is not allowed"));
+        }
+
+        let method = match request.get("method") {
+            None | Some(Value::Null) => reqwest::Method::GET,
+            Some(Value::String(s)) => match s.to_ascii_uppercase().as_str() {
+                "GET" => reqwest::Method::GET,
+                "POST" => reqwest::Method::POST,
+                "PUT" => reqwest::Method::PUT,
+                "PATCH" => reqwest::Method::PATCH,
+                "DELETE" => reqwest::Method::DELETE,
+                "HEAD" => reqwest::Method::HEAD,
+                _ => return err_json("unsupported HTTP 'method'"),
+            },
+            Some(_) => return err_json("invalid 'method'"),
+        };
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(raw_headers) = request.get("headers")
+            && !raw_headers.is_null()
+        {
+            let Some(map) = raw_headers.as_object() else {
+                return err_json("'headers' must be an object");
+            };
+            for (k, v) in map {
+                let Some(val_str) = v.as_str() else {
+                    return err_json(&format!("header '{k}' value must be a string"));
+                };
+                let Ok(name) = reqwest::header::HeaderName::from_bytes(k.as_bytes()) else {
+                    return err_json(&format!("invalid header name '{k}'"));
+                };
+                let Ok(val) = reqwest::header::HeaderValue::from_str(val_str) else {
+                    return err_json(&format!("invalid header value for '{k}'"));
+                };
+                headers.insert(name, val);
+            }
+        }
+
+        let body = match request.get("body") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return err_json("'body' must be a string"),
+        };
+
+        let timeout_ms = match request.get("timeout_ms") {
+            None | Some(Value::Null) => DEFAULT_HTTP_TIMEOUT_MS,
+            Some(v) => match v.as_u64() {
+                Some(ms) if (1..=MAX_HTTP_TIMEOUT_MS).contains(&ms) => ms,
+                _ => return err_json("'timeout_ms' must be an integer between 1 and 30000"),
+            },
+        };
+
+        let Some(proxy) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return err_json("http runtime unavailable");
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return err_json("tokio runtime unavailable");
+        };
+
+        {
+            let mut inflight = self.http_inflight.lock().unwrap();
+            let count = inflight.entry(plugin.to_string()).or_insert(0);
+            if *count >= MAX_HTTP_INFLIGHT_PER_PLUGIN {
+                return err_json("too many in-flight HTTP requests (max 32)");
+            }
+            *count += 1;
+        }
+
+        let id = self.next_http_id.fetch_add(1, Ordering::Relaxed);
+        let plugin_name = plugin.to_string();
+        handle.spawn(async move {
+            let guard = HttpInflightGuard {
+                proxy: Arc::clone(&proxy),
+                plugin: plugin_name.clone(),
+            };
+
+            let timeout_dur = Duration::from_millis(timeout_ms);
+            let mut builder = proxy
+                .plugin_http
+                .request(method, url)
+                .headers(headers)
+                .timeout(timeout_dur);
+            if let Some(body) = body {
+                builder = builder.body(body);
+            }
+
+            let event = match tokio::time::timeout(timeout_dur, run_plugin_http(builder)).await {
+                Ok(Ok((status, body))) => Event::HttpResponse {
+                    id,
+                    status,
+                    body,
+                    error: None,
+                },
+                Ok(Err(err)) => Event::HttpResponse {
+                    id,
+                    status: 0,
+                    body: String::new(),
+                    error: Some(err.to_string()),
+                },
+                Err(_) => Event::HttpResponse {
+                    id,
+                    status: 0,
+                    body: String::new(),
+                    error: Some("request timed out".to_string()),
+                },
+            };
+
+            drop(guard);
+            proxy
+                .plugins()
+                .dispatch_to(&plugin_name, &event, proxy.as_ref());
+        });
+
+        serde_json::json!({"id": id})
+    }
+
+    fn op_login_decision(&self, plugin: &str, request: &Value) -> Value {
+        let Some(player) = request.get("player").and_then(Value::as_str) else {
+            return err_json("missing 'player'");
+        };
+        let deny = match request.get("deny") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return err_json("invalid 'deny'"),
+        };
+
+        let target_uuid = if let Ok(uuid) = Uuid::parse_str(player) {
+            Some(uuid)
+        } else {
+            let joining = self.joining.lock().unwrap();
+            joining
+                .iter()
+                .find(|(_, j)| j.name.eq_ignore_ascii_case(player))
+                .map(|(u, _)| *u)
+        };
+        let Some(uuid) = target_uuid else {
+            return serde_json::json!({"ok": false});
+        };
+
+        let notify = {
+            let mut holds = self.login_holds.lock().unwrap();
+            let Some(entry) = holds.get_mut(&uuid) else {
+                return serde_json::json!({"ok": false});
+            };
+            let Some(pos) = entry.pending.iter().position(|p| p == plugin) else {
+                return serde_json::json!({"ok": false});
+            };
+            entry.pending.remove(pos);
+            if let Some(reason) = deny
+                && entry.deny.is_none()
+            {
+                entry.deny = Some(reason);
+            }
+            entry.pending.is_empty().then(|| Arc::clone(&entry.notify))
+        };
+        if let Some(n) = notify {
+            n.notify_one();
+        }
+        serde_json::json!({"ok": true})
+    }
 }
 
 fn shares_group(groups: &[Vec<String>], a: &str, b: &str) -> bool {
@@ -1399,6 +1604,8 @@ impl Host for Proxy {
             "bossbar" => self.op_bossbar(plugin, request),
             "sidebar" => self.op_sidebar(request),
             "hud_settings" => self.op_hud_settings(request),
+            "http" => self.op_http(plugin, request),
+            "login_decision" => self.op_login_decision(plugin, request),
             "console" => {
                 if !self.plugins().console_allowed(plugin) {
                     return err_json("console op requires \"console\": true in plugin manifest");
@@ -1511,6 +1718,65 @@ fn is_valid_channel(channel: &str) -> bool {
         && path
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'/' | b'.' | b'-'))
+}
+
+/// Decrements a plugin's in-flight HTTP counter on every exit path.
+struct HttpInflightGuard {
+    proxy: Arc<Proxy>,
+    plugin: String,
+}
+
+impl Drop for HttpInflightGuard {
+    fn drop(&mut self) {
+        let mut inflight = self.proxy.http_inflight.lock().unwrap();
+        if let Some(count) = inflight.get_mut(&self.plugin) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                inflight.remove(&self.plugin);
+            }
+        }
+    }
+}
+
+async fn run_plugin_http(
+    builder: reqwest::RequestBuilder,
+) -> std::result::Result<(u16, String), reqwest::Error> {
+    let mut resp = builder.send().await?;
+    let status = resp.status().as_u16();
+    let mut buf = Vec::new();
+    while buf.len() < MAX_HTTP_BODY_BYTES {
+        match resp.chunk().await? {
+            Some(chunk) => {
+                let remaining = MAX_HTTP_BODY_BYTES - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            None => break,
+        }
+    }
+    Ok((status, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Removes a pending login hold if the login future aborts or finishes early.
+struct LoginHoldGuard<'a>(&'a Proxy, Uuid, bool);
+
+impl LoginHoldGuard<'_> {
+    fn take(&mut self) -> Option<LoginHold> {
+        if self.2 {
+            self.2 = false;
+            self.0.login_holds.lock().unwrap().remove(&self.1)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for LoginHoldGuard<'_> {
+    fn drop(&mut self) {
+        if self.2 {
+            self.0.login_holds.lock().unwrap().remove(&self.1);
+        }
+    }
 }
 
 /// Removes the player from the joining map when login finishes or aborts.
@@ -1771,7 +2037,7 @@ async fn login(
 
         let login_player =
             proxy.make_player_json(profile.uuid, &profile.name, &ip, None, protocol, u32::MAX);
-        let login_resp = proxy.plugins().dispatch(
+        let (login_resp, holds) = proxy.plugins().dispatch_login(
             &Event::Login {
                 player: login_player,
             },
@@ -1781,6 +2047,67 @@ async fn login(
             proxy.metrics.rejected("plugin_deny");
             login_disconnect(&mut conn, &messages::legacy(&reason), protocol).await?;
             return Ok(None);
+        } else if !holds.is_empty() {
+            let max_hold_ms = holds
+                .iter()
+                .map(|(_, ms)| (*ms).min(MAX_LOGIN_HOLD_MS))
+                .max()
+                .unwrap_or(0);
+            let pending: Vec<String> = holds.into_iter().map(|(name, _)| name).collect();
+            let notify = Arc::new(tokio::sync::Notify::new());
+            {
+                let mut map = proxy.login_holds.lock().unwrap();
+                map.insert(
+                    profile.uuid,
+                    LoginHold {
+                        pending,
+                        deny: None,
+                        notify: Arc::clone(&notify),
+                    },
+                );
+            }
+            let mut hold_guard = LoginHoldGuard(proxy, profile.uuid, true);
+            let hold_deadline = tokio::time::Instant::now() + Duration::from_millis(max_hold_ms);
+
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let done = {
+                    let map = proxy.login_holds.lock().unwrap();
+                    map.get(&profile.uuid).is_none_or(|h| h.pending.is_empty())
+                };
+                if done {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep_until(hold_deadline) => break,
+                    pkt = conn.read() => {
+                        match pkt {
+                            Ok(p) => bail!("unexpected packet 0x{:02X} during login hold", p.id),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+
+            if let Some(entry) = hold_guard.take() {
+                if !entry.pending.is_empty() {
+                    tracing::warn!(
+                        "login hold timed out for {} ({}) waiting on: {}",
+                        profile.name,
+                        profile.uuid,
+                        entry.pending.join(", ")
+                    );
+                }
+                if let Some(reason) = entry.deny {
+                    proxy.metrics.rejected("plugin_deny");
+                    login_disconnect(&mut conn, &messages::legacy(&reason), protocol).await?;
+                    return Ok(None);
+                }
+            }
         }
 
         let (control_tx, control_rx) = mpsc::unbounded_channel();

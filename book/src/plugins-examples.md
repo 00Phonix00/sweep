@@ -1,6 +1,6 @@
 # Example Plugins
 
-The `plugin-examples/` directory contains four working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm` and `plugin-tab.wasm`) are also attached to GitHub Releases.
+The `plugin-examples/` directory contains five working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm`, `plugin-tab.wasm` and `plugin-antivpn.wasm`) are also attached to GitHub Releases.
 
 ## Welcome (`plugin-examples/welcome`)
 
@@ -39,6 +39,15 @@ Provides a configurable tab list, header/footer, shared cross-server tab list, s
 - Configures header/footer (with per-server overrides), tab list formatting (with per-group and per-server overrides and weight sorting), `global_groups`, optional sidebar, optional boss bars, and `%animation:<name>%` placeholders.
 - Registers `/tab reload` (permission `tab.admin`) to reload `plugins/tab.toml` live.
 - See [Tab Plugin](./plugins-tab.md) for full configuration, placeholder, and permission details.
+
+## Anti-VPN (`plugin-examples/antivpn`)
+
+Blocks VPNs, proxies, datacenter/hosting IPs, and optionally restricted countries at login time from `plugins/antivpn.toml` (plugin API 1.3).
+
+- Subscribes to `Login`, `HttpResponse`, `Command`, and `TabComplete`, and declares `["proxycheck.io", "ip-api.com"]` in `Manifest::http`.
+- Skips local/private/CGNAT IPs, whitelisted players or CIDRs, and players with `antivpn.bypass`, decides cached IPs immediately, and holds uncached logins while querying the configured provider asynchronously.
+- Registers `/antivpn` (permission `antivpn.admin`) with `check`, `whitelist add|remove`, `reload`, and `stats`, and notifies online staff with `antivpn.alerts`.
+- See [Anti-VPN Plugin](./plugins-antivpn.md) for configuration, privacy notes, commands, and permissions.
 
 ## Building the Examples
 

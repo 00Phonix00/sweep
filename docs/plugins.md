@@ -8,8 +8,8 @@ the operations below, and each call has a time and memory limit.
 Any language that compiles to `wasm32-unknown-unknown` works. For Rust there is a small
 kit, `sweep-pdk` (in `pdk/`), that hides the details on this page.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.2**).
-All features marked **added in 1.1** or **added in 1.2** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.3**).
+All features marked **added in 1.1**, **1.2** or **1.3** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -56,6 +56,9 @@ All features marked **added in 1.1** or **added in 1.2** are optional; existing 
   forwarding them automatically. Invalid channel names fail plugin loading.
 - `console` *(added in 1.1)*: optional boolean (`false` by default). Must be `true` for
   the plugin to use the `console` operation.
+- `http` *(added in 1.3)*: optional array of host names the plugin may send HTTP requests
+  to (for example `["proxycheck.io", "ip-api.com"]`). Exact, case-insensitive match on the
+  URL's host; no wildcards. Without it the `http` operation is refused.
 
 Do not call `schedule` or `data_*` inside `sweep_init`: the plugin's manifest `name` is
 not registered until `sweep_init` returns.
@@ -102,7 +105,7 @@ file names and the **first** one that sets a field wins.
 
 | Event | Fields | Response |
 | --- | --- | --- |
-| `login` | `player` (with `server: null`) | `{"deny": "message"}` refuses the login with that message. |
+| `login` | `player` (with `server: null`) | `{"deny": "message"}` refuses the login with that message. `{"hold": ms}` *(added in 1.3)* pauses the login until the plugin calls `login_decision` (see below). |
 | `choose_server` | `player`, `server`: where Sweep would send them first | `{"server": "name"}` sends them there instead (must exist). |
 | `switch` | `player`, `from`, `to`: before a `/server` or `send` switch | `{"cancel": "message"}` stops it and tells the player why. |
 | `kicked` | `player`, `server`, `reason` (plain text), `fallback`: where Sweep would move them, or `null` | `{"fallback": "name"}` moves them there instead; `{"disconnect": "message"}` disconnects them. |
@@ -113,6 +116,7 @@ file names and the **first** one that sets a field wins.
 | `chat` *(added in 1.1)* | `player`, `message` (plain text) | none (observe-only) |
 | `plugin_message` *(added in 1.1)* | `player`, `channel`, `data` (base64 string), `from` (`"server"` or `"client"`) | none |
 | `timer` *(added in 1.1)* | `id` | none |
+| `http_response` *(added in 1.3)* | `id`, `status` (number, `0` on error), `body` (string), `error` (string or `null`) | none |
 
 Notes on 1.1 events:
 
@@ -123,6 +127,8 @@ Notes on 1.1 events:
   `events` and declare the matching channel in `channels`. The proxy does not forward
   messages on declared channels unless a plugin explicitly sends them with the
   `plugin_message` operation.
+- `http_response` is sent only to the plugin that made the request, if it lists
+  `"http_response"` in `events`.
 - `timer` is sent only to the single plugin that scheduled `id` (via `Plugins::dispatch_to`),
   provided that plugin is enabled and lists `"timer"` in `events`. Timers are tracked by
   the host, not the wasm runtime.
@@ -153,6 +159,8 @@ Every request has an `"op"` field.
 | `{"op": "bossbar", "updates": [...]}` *(added in 1.2)* | `{"ok": true, "updated": N}`. See below. |
 | `{"op": "sidebar", "updates": [...]}` *(added in 1.2)* | `{"ok": true, "updated": N}`. See below. |
 | `{"op": "hud_settings", ...}` *(added in 1.2)* | `{"ok": true}`. See below. |
+| `{"op": "http", "url": "https://...", "method": "GET", "headers": {"k": "v"}, "body": "...", "timeout_ms": 5000}` *(added in 1.3)* | `{"id": 7}`, then an `http_response` event with that `id`. See [HTTP](#http-added-in-13). |
+| `{"op": "login_decision", "player": "<uuid or name>", "deny": "message"}` *(added in 1.3)* | `{"ok": true}` (`false` if that player has no login held by this plugin). `"deny": null` (or absent) lets them in. |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -160,6 +168,33 @@ Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID work
 `data_*` store small values per plugin in `plugins/<name>.data.json`.
 
 A malformed request or unknown op returns `{"error": "..."}`.
+
+## HTTP *(added in 1.3)*
+
+`http` sends a request in the background and returns at once with an `id`; the result
+arrives later as an `http_response` event. This keeps plugin calls fast: Sweep never waits
+for the network inside a plugin call.
+
+- Only `http://` and `https://` URLs whose host is listed in the manifest's `http` array.
+  Redirects are not followed.
+- `method`: `GET` (default), `POST`, `PUT`, `PATCH`, `DELETE` or `HEAD`. `headers` and
+  `body` (text) are optional. `timeout_ms`: default 5000, at most 30000.
+- At most 32 requests per plugin may be in flight; more return `{"error": "..."}`.
+- Response bodies longer than 64 KiB are cut to 64 KiB. Network errors and timeouts give
+  `status: 0` and an `error` text.
+
+## Holding a login *(added in 1.3)*
+
+A plugin that needs to look something up before letting a player in (for example over
+HTTP) answers the `login` event with `{"hold": ms}` (at most 10000), then later calls
+`{"op": "login_decision", "player": "<uuid>", "deny": "message" | null}`.
+
+- Sweep waits until every plugin that held the login has decided, or until the longest
+  hold expires. A plugin that doesn't decide in time counts as "allow" (a warning is
+  logged), so a slow or broken service never locks players out.
+- The first `deny` wins: the player is disconnected with that message (`&` codes).
+- `deny` in the same `login` response still refuses at once; `hold` is ignored then.
+- Permissions are already loaded while a login is held (`has_permission` works).
 
 ## Tab list and HUD *(added in 1.2)*
 

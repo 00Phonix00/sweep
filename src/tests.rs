@@ -2553,3 +2553,622 @@ async fn plugins_1_2_hud_sidebar_default_and_null_override() {
     assert!(contains(&sc_back.data, "User:Alice"));
     expect(&mut c_alice, 0x57).await;
 }
+
+async fn spawn_http_server(
+    status: &'static str,
+    extra_headers: &'static str,
+    body: Vec<u8>,
+) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() >= 16384 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// WAT plugin with 512 KiB linear memory for API 1.3 HTTP tests.
+/// On `command`, sends `http_req` via `host_call`, replaces `"` with `'` in the JSON
+/// result, and returns `{"reply":"..."}`.
+/// On `http_response`, wraps the received event JSON (with `"` -> `'`) into
+/// `{"op":"data_set","key":"resp","value":"..."}` and sends it via `host_call`.
+fn wat_http_tester_plugin(manifest: &str, http_req: &str) -> Vec<u8> {
+    let ds_prefix = r#"{"op":"data_set","key":"resp","value":""#;
+    let ds_suffix = r#""}"#;
+    let reply_prefix = r#"{"reply":""#;
+    let reply_suffix = r#""}"#;
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 8)
+            (global $heap (mut i32) (i32.const 16384))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{req_esc}")
+            (data (i32.const 2048) "{ds_pfx_esc}")
+            (data (i32.const 2112) "{ds_sfx_esc}")
+            (data (i32.const 2128) "{rp_pfx_esc}")
+            (data (i32.const 2160) "{rp_sfx_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func $wrap_quotes (param $pfx i32) (param $pfx_len i32) (param $src i32) (param $len i32) (param $sfx i32) (param $sfx_len i32) (result i64)
+                (local $out i32)
+                (local $i i32)
+                (local $ch i32)
+                (local.set $out (global.get $heap))
+                (global.set $heap (i32.add (local.get $out) (i32.add (local.get $len) (i32.add (local.get $pfx_len) (local.get $sfx_len)))))
+                (memory.copy (local.get $out) (local.get $pfx) (local.get $pfx_len))
+                (local.set $i (i32.const 0))
+                (block $done
+                    (loop $loop
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+                        (local.set $ch (i32.load8_u (i32.add (local.get $src) (local.get $i))))
+                        (if (i32.eq (local.get $ch) (i32.const 34))
+                            (then (local.set $ch (i32.const 39)))
+                        )
+                        (i32.store8
+                            (i32.add (local.get $out) (i32.add (local.get $pfx_len) (local.get $i)))
+                            (local.get $ch)
+                        )
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $loop)
+                    )
+                )
+                (memory.copy
+                    (i32.add (local.get $out) (i32.add (local.get $pfx_len) (local.get $len)))
+                    (local.get $sfx)
+                    (local.get $sfx_len)
+                )
+                (call $pack (local.get $out) (i32.add (local.get $len) (i32.add (local.get $pfx_len) (local.get $sfx_len))))
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $res i64)
+                (local $rptr i32)
+                (local $rlen i32)
+                (local $packed i64)
+                ;; "http_response" has 'h' (104) at offset 10; "command" has 'c' (99).
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 104))
+                    (then
+                        (local.set $packed (call $wrap_quotes
+                            (i32.const 2048) (i32.const {ds_pfx_len})
+                            (local.get $ptr) (local.get $len)
+                            (i32.const 2112) (i32.const {ds_sfx_len})
+                        ))
+                        (drop (call $host_call
+                            (i32.wrap_i64 (i64.shr_u (local.get $packed) (i64.const 32)))
+                            (i32.wrap_i64 (local.get $packed))
+                        ))
+                        (return (i64.const 0))
+                    )
+                )
+                (local.set $res (call $host_call (i32.const 1024) (i32.const {req_len})))
+                (local.set $rptr (i32.wrap_i64 (i64.shr_u (local.get $res) (i64.const 32))))
+                (local.set $rlen (i32.wrap_i64 (local.get $res)))
+                (call $wrap_quotes
+                    (i32.const 2128) (i32.const {rp_pfx_len})
+                    (local.get $rptr) (local.get $rlen)
+                    (i32.const 2160) (i32.const {rp_sfx_len})
+                )
+            )
+        )
+        "#,
+        m_esc = wat_escape(manifest),
+        m_len = manifest.len(),
+        req_esc = wat_escape(http_req),
+        req_len = http_req.len(),
+        ds_pfx_esc = wat_escape(ds_prefix),
+        ds_pfx_len = ds_prefix.len(),
+        ds_sfx_esc = wat_escape(ds_suffix),
+        ds_sfx_len = ds_suffix.len(),
+        rp_pfx_esc = wat_escape(reply_prefix),
+        rp_pfx_len = reply_prefix.len(),
+        rp_sfx_esc = wat_escape(reply_suffix),
+        rp_sfx_len = reply_suffix.len(),
+    );
+    wat::parse_str(&src).expect("valid wat")
+}
+
+async fn wait_for_data(proxy: &Proxy, plugin: &str, key: &str) -> serde_json::Value {
+    use crate::plugins::Host;
+    for _ in 0..100 {
+        let val = proxy.call(plugin, &serde_json::json!({"op": "data_get", "key": key}));
+        if !val.is_null() {
+            return val;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for plugin `{plugin}` data key `{key}`");
+}
+
+#[tokio::test]
+async fn plugins_1_3_http_success_allowlist_redirect_and_body_cap() {
+    use crate::plugins::Host;
+
+    let ok_addr = spawn_http_server("200 OK", "", b"hello from local server".to_vec()).await;
+    let redir_addr =
+        spawn_http_server("302 Found", "Location: /other\r\n", b"moved".to_vec()).await;
+    let big_body = vec![b'x'; 100 * 1024];
+    let big_addr = spawn_http_server("200 OK", "", big_body).await;
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let m_ok = r#"{"abi":1,"name":"http_ok","version":"1.3.0","events":["command","http_response"],"commands":[{"name":"httpok"}],"http":["127.0.0.1"]}"#;
+    let req_ok = format!(r#"{{"op":"http","url":"http://{ok_addr}/hello"}}"#);
+
+    let m_redir = r#"{"abi":1,"name":"http_redir","version":"1.3.0","events":["command","http_response"],"commands":[{"name":"httpredir"}],"http":["127.0.0.1"]}"#;
+    let req_redir = format!(r#"{{"op":"http","url":"http://{redir_addr}/go"}}"#);
+
+    let m_big = r#"{"abi":1,"name":"http_big","version":"1.3.0","events":["command","http_response"],"commands":[{"name":"httpbig"}],"http":["127.0.0.1"]}"#;
+    let req_big = format!(r#"{{"op":"http","url":"http://{big_addr}/big"}}"#);
+
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "01_ok.wasm",
+            &wat_http_tester_plugin(m_ok, &req_ok),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "02_redir.wasm",
+            &wat_http_tester_plugin(m_redir, &req_redir),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "03_big.wasm",
+            &wat_http_tester_plugin(m_big, &req_big),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // 1) 200 OK with body and matching id.
+    let Outcome::Lines(lines) = console::execute(&proxy, "httpok").await else {
+        panic!("expected lines");
+    };
+    let call_res: serde_json::Value = serde_json::from_str(&lines[0].replace('\'', "\"")).unwrap();
+    let id_ok = call_res["id"].as_u64().expect("expected numeric id");
+
+    let raw_ev = wait_for_data(&proxy, "http_ok", "resp").await;
+    let raw_str = raw_ev.as_str().unwrap().replace('\'', "\"");
+    let ev: serde_json::Value =
+        serde_json::from_str(&raw_str).unwrap_or_else(|e| panic!("bad resp json `{raw_str}`: {e}"));
+    assert_eq!(
+        ev,
+        serde_json::json!({
+            "event": "http_response",
+            "id": id_ok,
+            "status": 200,
+            "body": "hello from local server",
+            "error": null,
+        })
+    );
+
+    // 2) Host not in allowlist -> error.
+    let denied = proxy.call(
+        "http_ok",
+        &serde_json::json!({"op": "http", "url": "http://not-allowed.example/test"}),
+    );
+    assert!(
+        denied
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some()
+    );
+
+    // 3) Redirects are not followed: 302 status delivered directly.
+    let Outcome::Lines(lines) = console::execute(&proxy, "httpredir").await else {
+        panic!("expected lines");
+    };
+    let call_redir: serde_json::Value =
+        serde_json::from_str(&lines[0].replace('\'', "\"")).unwrap();
+    let id_redir = call_redir["id"].as_u64().unwrap();
+    assert!(id_redir > id_ok);
+
+    let raw_redir = wait_for_data(&proxy, "http_redir", "resp").await;
+    let ev_redir: serde_json::Value =
+        serde_json::from_str(&raw_redir.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ev_redir["id"], id_redir);
+    assert_eq!(ev_redir["status"], 302);
+    assert_eq!(ev_redir["body"], "moved");
+    assert!(ev_redir["error"].is_null());
+
+    // 4) 100 KiB response body is cut to 64 KiB.
+    let Outcome::Lines(lines) = console::execute(&proxy, "httpbig").await else {
+        panic!("expected lines");
+    };
+    let call_big: serde_json::Value = serde_json::from_str(&lines[0].replace('\'', "\"")).unwrap();
+    let id_big = call_big["id"].as_u64().unwrap();
+    assert!(id_big > id_redir);
+
+    let raw_big = wait_for_data(&proxy, "http_big", "resp").await;
+    let ev_big: serde_json::Value =
+        serde_json::from_str(&raw_big.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ev_big["id"], id_big);
+    assert_eq!(ev_big["status"], 200);
+    let body_str = ev_big["body"].as_str().unwrap();
+    assert_eq!(body_str.len(), 64 * 1024);
+    assert!(body_str.bytes().all(|b| b == b'x'));
+}
+
+#[tokio::test]
+async fn plugins_1_3_http_inflight_limit_and_decrement() {
+    use crate::plugins::Host;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut rx = release_rx.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() >= 16384 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = rx.wait_for(|v| *v).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (_paddr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let manifest = r#"{"abi":1,"name":"lim","version":"1.3.0","events":["http_response"],"http":["127.0.0.1"]}"#;
+    let wasm = wat_http_tester_plugin(manifest, "{}");
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("lim.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let req = serde_json::json!({"op": "http", "url": format!("http://{addr}/slow")});
+    for _ in 0..32 {
+        let res = proxy.call("lim", &req);
+        assert!(res.get("id").is_some(), "expected id, got {res}");
+    }
+    let over = proxy.call("lim", &req);
+    assert!(
+        over.get("error").is_some(),
+        "expected error on 33rd request, got {over}"
+    );
+
+    // Release held server responses; in-flight counter must drop back down.
+    let _ = release_tx.send(true);
+    let raw_ev = wait_for_data(&proxy, "lim", "resp").await;
+    let ev: serde_json::Value =
+        serde_json::from_str(&raw_ev.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ev["status"], 200);
+    assert_eq!(ev["body"], "ok");
+
+    let mut recovered = false;
+    for _ in 0..50 {
+        let res = proxy.call("lim", &req);
+        if res.get("id").is_some() {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        recovered,
+        "in-flight counter did not decrement after completion"
+    );
+}
+
+fn wat_login_hold_plugin(name: &str, hold_ms: u64, decision_req: Option<&str>) -> Vec<u8> {
+    let manifest =
+        format!(r#"{{"abi":1,"name":"{name}","version":"1.3.0","events":["login","timer"]}}"#);
+    let hold_resp = format!(r#"{{"hold":{hold_ms}}}"#);
+    let sched_req = r#"{"op":"schedule","id":"decide","after_ms":100}"#;
+    let dec_req = decision_req.unwrap_or("{}");
+    let ds_prefix = r#"{"op":"data_set","key":"dec","value":"#;
+    let ds_suffix = r#"}"#;
+    let timer_body = if decision_req.is_some() {
+        format!(
+            r#"
+            (local.set $res (call $host_call (i32.const 1536) (i32.const {dec_len})))
+            (local.set $rptr (i32.wrap_i64 (i64.shr_u (local.get $res) (i64.const 32))))
+            (local.set $rlen (i32.wrap_i64 (local.get $res)))
+            (local.set $out (global.get $heap))
+            (global.set $heap (i32.add (local.get $out) (i32.add (local.get $rlen) (i32.const 64))))
+            (memory.copy (local.get $out) (i32.const 2048) (i32.const {ds_pfx_len}))
+            (memory.copy (i32.add (local.get $out) (i32.const {ds_pfx_len})) (local.get $rptr) (local.get $rlen))
+            (memory.copy (i32.add (local.get $out) (i32.add (i32.const {ds_pfx_len}) (local.get $rlen))) (i32.const 2112) (i32.const {ds_sfx_len}))
+            (drop (call $host_call (local.get $out) (i32.add (local.get $rlen) (i32.const {ds_wrap_len}))))
+            "#,
+            dec_len = dec_req.len(),
+            ds_pfx_len = ds_prefix.len(),
+            ds_sfx_len = ds_suffix.len(),
+            ds_wrap_len = ds_prefix.len() + ds_suffix.len(),
+        )
+    } else {
+        String::new()
+    };
+    let login_sched = if decision_req.is_some() {
+        format!(
+            r#"(drop (call $host_call (i32.const 1024) (i32.const {})))"#,
+            sched_req.len()
+        )
+    } else {
+        String::new()
+    };
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 512) "{hold_esc}")
+            (data (i32.const 1024) "{sched_esc}")
+            (data (i32.const 1536) "{dec_esc}")
+            (data (i32.const 2048) "{ds_pfx_esc}")
+            (data (i32.const 2112) "{ds_sfx_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $res i64)
+                (local $rptr i32)
+                (local $rlen i32)
+                (local $out i32)
+                ;; "timer" has 't' (116) at offset 10; "login" has 'l' (108).
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 116))
+                    (then
+                        {timer_body}
+                        (return (i64.const 0))
+                    )
+                )
+                {login_sched}
+                (call $pack (i32.const 512) (i32.const {hold_len}))
+            )
+        )
+        "#,
+        m_esc = wat_escape(&manifest),
+        m_len = manifest.len(),
+        hold_esc = wat_escape(&hold_resp),
+        hold_len = hold_resp.len(),
+        sched_esc = wat_escape(sched_req),
+        dec_esc = wat_escape(dec_req),
+        ds_pfx_esc = wat_escape(ds_prefix),
+        ds_sfx_esc = wat_escape(ds_suffix),
+    );
+    wat::parse_str(&src).expect("valid wat")
+}
+
+#[tokio::test]
+async fn plugins_1_3_login_hold_deny_allow_timeout_and_disconnect() {
+    use crate::plugins::Host;
+
+    // 1) Hold, then timer (after_ms 100) calls login_decision deny -> client gets deny message.
+    let (tx1, _ev1) = mpsc::unbounded_channel();
+    let a1 = fake_backend("a", tx1).await;
+    let (addr1, proxy1, _dir1) = start_proxy_with(ProxyOpts::default(), &[("a", a1)]).await;
+    let mut plugins1 = Plugins::none();
+    plugins1
+        .load_bytes(
+            "hold_deny.wasm",
+            &wat_login_hold_plugin(
+                "holddeny",
+                3000,
+                Some(r#"{"op":"login_decision","player":"tester","deny":"&cVPN blocked"}"#),
+            ),
+            proxy1.as_ref(),
+        )
+        .unwrap();
+    proxy1.set_plugins(plugins1);
+
+    let mut c1 = Conn::new(TcpStream::connect(addr1).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c1.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Tester").uuid(&uuid::Uuid::nil());
+    c1.send(&w.packet(0x00)).await.unwrap();
+    let disc = expect(&mut c1, 0x00).await;
+    assert!(contains(&disc.data, "VPN blocked"));
+    assert_eq!(
+        proxy1.call(
+            "holddeny",
+            &serde_json::json!({"op": "data_get", "key": "dec"})
+        ),
+        serde_json::json!({"ok": true})
+    );
+
+    // 2) Hold, then timer (after_ms 100) calls login_decision allow -> client joins.
+    let (tx2, _ev2) = mpsc::unbounded_channel();
+    let a2 = fake_backend("a", tx2).await;
+    let (addr2, proxy2, _dir2) = start_proxy_with(ProxyOpts::default(), &[("a", a2)]).await;
+    let mut plugins2 = Plugins::none();
+    plugins2
+        .load_bytes(
+            "hold_allow.wasm",
+            &wat_login_hold_plugin(
+                "holdallow",
+                3000,
+                Some(r#"{"op":"login_decision","player":"Tester","deny":null}"#),
+            ),
+            proxy2.as_ref(),
+        )
+        .unwrap();
+    proxy2.set_plugins(plugins2);
+
+    let _c2 = join(addr2).await;
+    assert_eq!(
+        proxy2.call(
+            "holdallow",
+            &serde_json::json!({"op": "data_get", "key": "dec"})
+        ),
+        serde_json::json!({"ok": true})
+    );
+
+    // 3) Hold never decided -> client joins after the hold time and a warning is logged.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer({
+            let logs = logs.clone();
+            move || logs.clone()
+        })
+        .finish();
+    let _log_guard = tracing::subscriber::set_default(subscriber);
+
+    let (tx3, _ev3) = mpsc::unbounded_channel();
+    let a3 = fake_backend("a", tx3).await;
+    let (addr3, proxy3, _dir3) = start_proxy_with(ProxyOpts::default(), &[("a", a3)]).await;
+    let mut plugins3 = Plugins::none();
+    plugins3
+        .load_bytes(
+            "hold_timeout.wasm",
+            &wat_login_hold_plugin("holdtimeout", 150, None),
+            proxy3.as_ref(),
+        )
+        .unwrap();
+    proxy3.set_plugins(plugins3);
+
+    let started = std::time::Instant::now();
+    let _c3 = join(addr3).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(120),
+        "expected client join to wait for hold timeout"
+    );
+    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains("holdtimeout"),
+        "expected warning naming `holdtimeout`, got: {logged}"
+    );
+
+    // 4) Client disconnects while held -> pending hold entry is cleaned up.
+    let (tx4, _ev4) = mpsc::unbounded_channel();
+    let a4 = fake_backend("a", tx4).await;
+    let (addr4, proxy4, _dir4) = start_proxy_with(ProxyOpts::default(), &[("a", a4)]).await;
+    let mut plugins4 = Plugins::none();
+    plugins4
+        .load_bytes(
+            "hold_disc.wasm",
+            &wat_login_hold_plugin("holddisc", 5000, None),
+            proxy4.as_ref(),
+        )
+        .unwrap();
+    proxy4.set_plugins(plugins4);
+
+    let mut c4 = Conn::new(TcpStream::connect(addr4).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c4.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Tester").uuid(&uuid::Uuid::nil());
+    c4.send(&w.packet(0x00)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(c4);
+
+    let mut cleaned = false;
+    for _ in 0..50 {
+        // Wait until the joining entry is removed (session exited), then verify login_decision is false.
+        let p = proxy4.call(
+            "holddisc",
+            &serde_json::json!({"op": "player", "name": "Tester"}),
+        );
+        if p.is_null() {
+            let dec = proxy4.call(
+                "holddisc",
+                &serde_json::json!({"op": "login_decision", "player": "Tester", "deny": null}),
+            );
+            assert_eq!(dec, serde_json::json!({"ok": false}));
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        cleaned,
+        "pending login hold was not cleaned up on disconnect"
+    );
+}

@@ -1,6 +1,6 @@
 # sweep-pdk
 
-Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.2, see `../docs/plugins.md`).
+Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.3, see `../docs/plugins.md`).
 
 ## Setup
 
@@ -119,6 +119,11 @@ fn on_player_connected(player: &str, server: &str) {
     let _ = sweep_pdk::sidebar(&[sidebar]);
 }
 ```
+
+## API 1.3 features
+
+- **Asynchronous HTTP requests:** allow target host names in your manifest with `.http(["proxycheck.io", "ip-api.com"])`, subscribe to `EventKind::HttpResponse`, and start requests with `sweep_pdk::http(&HttpRequest::get(url).header(...).timeout_ms(5000))` (or `HttpRequest::post(url).body(...)`). Sweep returns a request `id` immediately and delivers the result later as `Event::HttpResponse { id, status, body, error }`.
+- **Login holds:** return `Some(Response::hold(4000))` (up to 10000 ms) from `Event::Login` to pause the login while an async check runs, then finish with `sweep_pdk::login_decision(&player.uuid, None)` to allow or `sweep_pdk::login_decision(&player.uuid, Some("&cDenied"))` to refuse.
 
 ## Building and Installing
 

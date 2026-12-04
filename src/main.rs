@@ -29,6 +29,7 @@ async fn main() -> Result<()> {
     let plugins_dir = config_dir.join(&cfg.plugins_dir);
 
     let proxy = Arc::new(session::Proxy::new(cfg, Some(path), permissions.clone())?);
+    proxy.bind_self();
     let loaded_plugins = plugins::Plugins::load_dir(&plugins_dir, proxy.as_ref())?;
     let plugin_count = loaded_plugins.list().len();
     proxy.set_plugins(loaded_plugins);

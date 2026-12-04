@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.2) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.3) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -41,15 +41,16 @@ pub use abi::{
 };
 pub use base64::{decode as base64_decode, encode as base64_encode};
 pub use host::{
-    ProxyInfo, broadcast, cancel, config, console, data_delete, data_get, data_set, has_permission,
-    kick, log_debug, log_error, log_info, log_warn, message, player, players, plugin_message,
-    proxy_info, schedule_after, schedule_after_ms, schedule_every, schedule_every_ms, send,
-    servers, time_ms,
+    HttpRequest, ProxyInfo, broadcast, cancel, config, console, data_delete, data_get, data_set,
+    has_permission, http, kick, log_debug, log_error, log_info, log_warn, login_decision, message,
+    player, players, plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
+    schedule_every_ms, send, servers, time_ms,
 };
 pub use hud::{
     Animation, BarColor, BarStyle, BossBarUpdate, HudSettings, Order, Patch, SidebarUpdate,
     TabUpdate, bossbar, hud_settings, sidebar, tab, tab_global,
 };
+pub use serde_json;
 pub use types::{Command, Event, EventKind, Manifest, MessageSide, Player, Response, ServerInfo};
 
 /// Trait implemented by Sweep plugins using [`plugin!`].
@@ -245,6 +246,20 @@ mod tests {
                 "from": "client"
             }),
             json!({ "event": "timer", "id": "announce" }),
+            json!({
+                "event": "http_response",
+                "id": 7,
+                "status": 200,
+                "body": "{\"status\":\"ok\"}",
+                "error": null
+            }),
+            json!({
+                "event": "http_response",
+                "id": 8,
+                "status": 0,
+                "body": "",
+                "error": "timed out"
+            }),
         ];
 
         for case in cases {
@@ -260,6 +275,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Response::deny("&cClosed")).unwrap(),
             json!({ "deny": "&cClosed" })
+        );
+        assert_eq!(
+            serde_json::to_value(Response::hold(4000)).unwrap(),
+            json!({ "hold": 4000 })
+        );
+        assert_eq!(
+            serde_json::to_value(Response::new().with_hold(2500)).unwrap(),
+            json!({ "hold": 2500 })
         );
         assert_eq!(
             serde_json::to_value(Response::reply("ok")).unwrap(),
@@ -388,5 +411,60 @@ mod tests {
                 "expected base64 error for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn manifest_v1_3_http_and_event_parsing() {
+        let manifest = Manifest::new("antivpn", "0.1.0")
+            .events([EventKind::Login, EventKind::HttpResponse])
+            .http(["proxycheck.io", "ip-api.com"]);
+        let value = serde_json::to_value(&manifest).expect("serialize v1.3 manifest");
+        assert_eq!(
+            value,
+            json!({
+                "abi": 1,
+                "name": "antivpn",
+                "version": "0.1.0",
+                "events": ["login", "http_response"],
+                "commands": [],
+                "http": ["proxycheck.io", "ip-api.com"]
+            })
+        );
+
+        let ok_ev: Event = serde_json::from_value(json!({
+            "event": "http_response",
+            "id": 42,
+            "status": 200,
+            "body": "hello",
+            "error": null
+        }))
+        .expect("deserialize ok http_response");
+        assert_eq!(
+            ok_ev,
+            Event::HttpResponse {
+                id: 42,
+                status: 200,
+                body: "hello".to_owned(),
+                error: None,
+            }
+        );
+
+        let err_ev: Event = serde_json::from_value(json!({
+            "event": "http_response",
+            "id": 43,
+            "status": 0,
+            "body": "",
+            "error": "connection refused"
+        }))
+        .expect("deserialize error http_response");
+        assert_eq!(
+            err_ev,
+            Event::HttpResponse {
+                id: 43,
+                status: 0,
+                body: String::new(),
+                error: Some("connection refused".to_owned()),
+            }
+        );
     }
 }

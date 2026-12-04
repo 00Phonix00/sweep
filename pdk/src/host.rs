@@ -1,5 +1,7 @@
 //! High-level typed wrappers over Sweep's `host_call` operations and logging.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -372,6 +374,115 @@ pub fn schedule_after_ms(id: &str, after_ms: u64) -> Result<(), Error> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- added in 1.3
+
+/// Request builder for the asynchronous `http` host operation (added in 1.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HttpRequest {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl HttpRequest {
+    /// Creates an HTTP request to `url` using the host's default method (`GET`).
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            method: None,
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: None,
+        }
+    }
+
+    /// Creates an HTTP `GET` request to `url`.
+    pub fn get(url: impl Into<String>) -> Self {
+        Self::new(url).method("GET")
+    }
+
+    /// Creates an HTTP `POST` request to `url`.
+    pub fn post(url: impl Into<String>) -> Self {
+        Self::new(url).method("POST")
+    }
+
+    /// Sets the HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`).
+    pub fn method(mut self, method: impl Into<String>) -> Self {
+        self.method = Some(method.into());
+        self
+    }
+
+    /// Adds or replaces a request header.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Sets a UTF-8 request body.
+    pub fn body(mut self, body: impl Into<String>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
+
+    /// Sets the request timeout in milliseconds (host default 5000, maximum 30000).
+    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+    }
+}
+
+#[derive(Serialize)]
+struct HttpOpRequest<'a> {
+    op: &'static str,
+    #[serde(flatten)]
+    request: &'a HttpRequest,
+}
+
+fn http_request(request: &HttpRequest) -> Result<Value, Error> {
+    Ok(serde_json::to_value(HttpOpRequest {
+        op: "http",
+        request,
+    })?)
+}
+
+fn parse_http_id(val: Value) -> Result<u64, Error> {
+    check_host_error(&val)?;
+    val.get("id")
+        .and_then(Value::as_u64)
+        .ok_or(Error::UnexpectedResponse("object with integer `id` field"))
+}
+
+/// Starts an asynchronous HTTP request and returns its request `id` (added in 1.3).
+///
+/// The URL's host must appear in `Manifest::http`. Results arrive via `Event::HttpResponse`.
+pub fn http(request: &HttpRequest) -> Result<u64, Error> {
+    let payload = http_request(request)?;
+    parse_http_id(host_call(&payload)?)
+}
+
+fn login_decision_request(player: &str, deny: Option<&str>) -> Value {
+    json!({
+        "op": "login_decision",
+        "player": player,
+        "deny": deny,
+    })
+}
+
+/// Resolves a held `login` event for `player` (added in 1.3).
+///
+/// Pass `None` to allow the login or `Some(reason)` to deny it with `&` color codes.
+/// Returns `false` if `player` has no login currently held by this plugin.
+pub fn login_decision(player: &str, deny: Option<&str>) -> Result<bool, Error> {
+    let val = host_call(&login_decision_request(player, deny))?;
+    parse_ok(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +618,71 @@ mod tests {
             parse_config::<MyCfg>(json!({ "error": "invalid toml" })),
             Err(Error::Host(msg)) if msg == "invalid toml"
         ));
+    }
+
+    #[test]
+    fn v1_3_requests_match_abi_shape() {
+        let get_req = HttpRequest::get("https://proxycheck.io/v2/1.2.3.4?vpn=1");
+        assert_eq!(
+            http_request(&get_req).expect("serialize get request"),
+            json!({
+                "op": "http",
+                "url": "https://proxycheck.io/v2/1.2.3.4?vpn=1",
+                "method": "GET"
+            })
+        );
+
+        let post_req = HttpRequest::post("https://example.com/api")
+            .header("Content-Type", "application/json")
+            .header("X-Key", "secret")
+            .body(r#"{"ok":true}"#)
+            .timeout_ms(3000);
+        assert_eq!(
+            http_request(&post_req).expect("serialize post request"),
+            json!({
+                "op": "http",
+                "url": "https://example.com/api",
+                "method": "POST",
+                "headers": {
+                    "Content-Type": "application/json",
+                    "X-Key": "secret"
+                },
+                "body": "{\"ok\":true}",
+                "timeout_ms": 3000
+            })
+        );
+
+        assert_eq!(
+            login_decision_request("069a79f4-44e9-4726-a5be-fca90e38aaf5", None),
+            json!({
+                "op": "login_decision",
+                "player": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+                "deny": null
+            })
+        );
+        assert_eq!(
+            login_decision_request("Notch", Some("&cVPNs are blocked.")),
+            json!({
+                "op": "login_decision",
+                "player": "Notch",
+                "deny": "&cVPNs are blocked."
+            })
+        );
+    }
+
+    #[test]
+    fn parse_v1_3_responses() {
+        assert_eq!(parse_http_id(json!({ "id": 7 })).unwrap(), 7);
+        assert!(matches!(
+            parse_http_id(json!({ "error": "host not allowed" })),
+            Err(Error::Host(msg)) if msg == "host not allowed"
+        ));
+        assert!(matches!(
+            parse_http_id(json!({ "ok": true })),
+            Err(Error::UnexpectedResponse(_))
+        ));
+
+        assert!(parse_ok(json!({ "ok": true })).unwrap());
+        assert!(!parse_ok(json!({ "ok": false })).unwrap());
     }
 }

@@ -1,5 +1,5 @@
 //! WebAssembly plugins, run with the wasmi interpreter.
-//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.1).
+//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.3).
 //!
 //! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] (or
 //! [`Plugins::dispatch_to`] for plugin-owned events such as timers) with an event and
@@ -105,6 +105,14 @@ pub enum Event {
     Timer {
         id: String,
     },
+    /// Async HTTP response owned by a single plugin (added in 1.3).
+    /// Route with [`Plugins::dispatch_to`].
+    HttpResponse {
+        id: u64,
+        status: u16,
+        body: String,
+        error: Option<String>,
+    },
 }
 
 /// Merged plugin responses: each field holds the first value any plugin set.
@@ -118,6 +126,7 @@ pub struct Response {
     pub disconnect: Option<String>,
     pub reply: Option<String>,
     pub suggestions: Option<Vec<String>>,
+    pub hold: Option<u64>,
 }
 
 /// All loaded plugins.
@@ -245,14 +254,24 @@ impl Plugins {
             .any(|p| p.name == plugin && p.is_enabled() && p.console)
     }
 
+    /// Returns `true` if `plugin` is enabled and lists `host` (case-insensitive) in its `http` allowlist.
+    pub fn http_allowed(&self, plugin: &str, host: &str) -> bool {
+        self.plugins
+            .iter()
+            .any(|p| p.name == plugin && p.is_enabled() && p.allows_http_host(host))
+    }
+
     /// Sends `event` to every enabled plugin subscribed to it, in load order, and merges
     /// their responses (first value set for each field wins). `Command` and
     /// `TabComplete` events go only to the plugin owning that command; `PluginMessage`
-    /// goes only to plugins that declared that channel. `Timer` events are plugin-owned
-    /// and must be sent with [`Plugins::dispatch_to`].
+    /// goes only to plugins that declared that channel. `Timer` and `HttpResponse` events
+    /// are plugin-owned and must be sent with [`Plugins::dispatch_to`].
     pub fn dispatch(&self, event: &Event, host: &dyn Host) -> Response {
-        if matches!(event, Event::Timer { .. }) {
-            tracing::warn!("Event::Timer must be dispatched with Plugins::dispatch_to");
+        if matches!(event, Event::Timer { .. } | Event::HttpResponse { .. }) {
+            tracing::warn!(
+                "plugin-owned event `{}` must be dispatched with Plugins::dispatch_to",
+                event_meta(event).name
+            );
             return Response::default();
         }
         let meta = event_meta(event);
@@ -279,6 +298,49 @@ impl Plugins {
         }
 
         merged
+    }
+
+    /// Dispatches `login` to every enabled plugin subscribed to `"login"`, in load order,
+    /// returning the merged [`Response`] (first value wins) along with `(plugin, hold_ms)`
+    /// for each plugin that requested a hold without denying in the same response.
+    pub fn dispatch_login(&self, event: &Event, host: &dyn Host) -> (Response, Vec<(String, u64)>) {
+        if !matches!(event, Event::Login { .. }) {
+            tracing::warn!(
+                "dispatch_login called with non-login event `{}`",
+                event_meta(event).name
+            );
+            return (self.dispatch(event, host), Vec::new());
+        }
+        let meta = event_meta(event);
+        let mut encoded: Option<Vec<u8>> = None;
+        let mut merged = Response::default();
+        let mut holds = Vec::new();
+
+        for plugin in &self.plugins {
+            if !plugin_accepts_event(plugin, meta) {
+                continue;
+            }
+            let bytes = match encoded {
+                Some(ref bytes) => bytes,
+                None => match serde_json::to_vec(event) {
+                    Ok(bytes) => encoded.insert(bytes),
+                    Err(err) => {
+                        tracing::error!("failed to serialize plugin event `{}`: {err}", meta.name);
+                        return (merged, holds);
+                    }
+                },
+            };
+            if let Some(resp) = plugin.invoke_event(bytes, host) {
+                if resp.deny.is_none()
+                    && let Some(ms) = resp.hold
+                {
+                    holds.push((plugin.name.clone(), ms));
+                }
+                merge_response(&mut merged, resp);
+            }
+        }
+
+        (merged, holds)
     }
 
     /// Sends `event` only to the named `plugin` if it is loaded, enabled, and subscribed
@@ -368,6 +430,11 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
             command: None,
             channel: None,
         },
+        Event::HttpResponse { .. } => EventMeta {
+            name: "http_response",
+            command: None,
+            channel: None,
+        },
     }
 }
 
@@ -409,6 +476,9 @@ fn merge_response(acc: &mut Response, next: Response) {
     }
     if acc.suggestions.is_none() {
         acc.suggestions = next.suggestions;
+    }
+    if acc.hold.is_none() {
+        acc.hold = next.hold;
     }
 }
 
@@ -1734,5 +1804,102 @@ mod tests {
             &host,
         );
         assert!(!plugins.plugins[0].is_enabled());
+    }
+
+    #[test]
+    fn http_manifest_allowlist_and_event_dispatch_to() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        for bad in [
+            "",
+            "example.com/path",
+            "example.com:8080",
+            "bad host",
+            r"a\tb",
+        ] {
+            let manifest =
+                format!(r#"{{"abi":1,"name":"badhttp","version":"1.0","http":["{bad}"]}}"#);
+            let wasm = simple_plugin_wat(&manifest, None);
+            assert!(
+                plugins.load_bytes("bad.wasm", &wasm, &host).is_err(),
+                "expected invalid http host `{bad}` to fail"
+            );
+        }
+
+        let p_a = echo_event_wat(
+            r#"{"abi":1,"name":"alpha","version":"1.0","events":["http_response"],"http":["Example.COM","127.0.0.1"]}"#,
+        );
+        let p_b =
+            echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.0","events":["http_response"]}"#);
+        plugins.load_bytes("01_alpha.wasm", &p_a, &host).unwrap();
+        plugins.load_bytes("02_beta.wasm", &p_b, &host).unwrap();
+
+        assert!(plugins.http_allowed("alpha", "example.com"));
+        assert!(plugins.http_allowed("alpha", "EXAMPLE.COM"));
+        assert!(plugins.http_allowed("alpha", "127.0.0.1"));
+        assert!(!plugins.http_allowed("alpha", "other.com"));
+        assert!(!plugins.http_allowed("beta", "example.com"));
+        assert!(!plugins.http_allowed("missing", "example.com"));
+
+        let ev = Event::HttpResponse {
+            id: 7,
+            status: 200,
+            body: "ok".into(),
+            error: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&ev).unwrap(),
+            json!({
+                "event": "http_response",
+                "id": 7,
+                "status": 200,
+                "body": "ok",
+                "error": null,
+            })
+        );
+
+        // dispatch() must never broadcast HttpResponse.
+        let _ = plugins.dispatch(&ev, &host);
+        assert!(host.recorded().is_empty());
+
+        // dispatch_to delivers only to the named plugin.
+        let _ = plugins.dispatch_to("alpha", &ev, &host);
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "alpha");
+        assert_eq!(recorded[0].1, serde_json::to_value(&ev).unwrap());
+    }
+
+    #[test]
+    fn dispatch_login_collects_holds_and_ignores_hold_when_denied() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let p1 = simple_plugin_wat(
+            r#"{"abi":1,"name":"first","version":"1.0","events":["login"]}"#,
+            Some(r#"{"hold":1500}"#),
+        );
+        let p2 = simple_plugin_wat(
+            r#"{"abi":1,"name":"second","version":"1.0","events":["login"]}"#,
+            Some(r#"{"hold":3000}"#),
+        );
+        let p3 = simple_plugin_wat(
+            r#"{"abi":1,"name":"third","version":"1.0","events":["login"]}"#,
+            Some(r#"{"deny":"nope","hold":999}"#),
+        );
+        plugins.load_bytes("01.wasm", &p1, &host).unwrap();
+        plugins.load_bytes("02.wasm", &p2, &host).unwrap();
+        plugins.load_bytes("03.wasm", &p3, &host).unwrap();
+
+        let ev = Event::Login {
+            player: json!({"name": "Notch"}),
+        };
+        let (resp, holds) = plugins.dispatch_login(&ev, &host);
+        assert_eq!(resp.deny.as_deref(), Some("nope"));
+        assert_eq!(
+            holds,
+            vec![("first".to_string(), 1500), ("second".to_string(), 3000)]
+        );
     }
 }

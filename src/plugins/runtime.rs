@@ -82,6 +82,8 @@ struct RawManifest {
     channels: Vec<String>,
     #[serde(default)]
     console: bool,
+    #[serde(default)]
+    http: Vec<String>,
 }
 
 /// Mutable runtime state protected by a per-plugin mutex.
@@ -109,6 +111,7 @@ pub(super) struct LoadedPlugin {
     pub(super) commands: Vec<CommandInfo>,
     pub(super) channels: Vec<String>,
     pub(super) console: bool,
+    http: Vec<String>,
     enabled: AtomicBool,
     engine: Engine,
     linker: Linker<PluginState>,
@@ -319,6 +322,17 @@ impl LoadedPlugin {
             }
         }
 
+        let mut accepted_http = Vec::new();
+        for host in manifest.http {
+            if !is_valid_http_host(&host) {
+                bail!("invalid http host `{host}` in `{file_name}`");
+            }
+            let lower = host.to_ascii_lowercase();
+            if !accepted_http.contains(&lower) {
+                accepted_http.push(lower);
+            }
+        }
+
         Ok(Self {
             name: manifest.name,
             version: manifest.version,
@@ -326,6 +340,7 @@ impl LoadedPlugin {
             commands: accepted_commands,
             channels: accepted_channels,
             console: manifest.console,
+            http: accepted_http,
             enabled: AtomicBool::new(true),
             engine: engine.clone(),
             linker: linker.clone(),
@@ -352,6 +367,11 @@ impl LoadedPlugin {
 
     pub(super) fn declares_channel(&self, channel: &str) -> bool {
         self.channels.iter().any(|c| c == channel)
+    }
+
+    pub(super) fn allows_http_host(&self, host: &str) -> bool {
+        let lower = host.to_ascii_lowercase();
+        self.http.iter().any(|h| h == &lower)
     }
 
     /// Invokes `sweep_event` with serialized event JSON, tracking consecutive failures
@@ -527,6 +547,13 @@ fn is_valid_channel(channel: &str) -> bool {
         && path
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'/' | b'.' | b'-'))
+}
+
+fn is_valid_http_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.contains('/')
+        && !host.contains(':')
+        && !host.chars().any(char::is_whitespace)
 }
 
 fn pack_ptr(ptr: u32, len: u32) -> i64 {

@@ -1,16 +1,20 @@
 //! End-to-end test: a scripted 1.21.1 client talks to two fake backends through the proxy.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::codec::Conn;
 use crate::config::{Config, Forwarding};
+use crate::console::{self, Outcome};
+use crate::ping::{self, Status};
 use crate::protocol::{Packet, Writer};
 use crate::session::{self, Proxy};
 
@@ -211,8 +215,11 @@ async fn full_session() {
         seamless_switch: false,
         try_servers: vec!["a".into(), "b".into()],
         servers: BTreeMap::from([("a".into(), a), ("b".into(), b)]),
+        forced_hosts: BTreeMap::new(),
+        proxy_protocol: false,
+        favicon_data: None,
     };
-    let proxy = Arc::new(Proxy::new(cfg).unwrap());
+    let proxy = Arc::new(Proxy::new(cfg, None).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -332,8 +339,18 @@ async fn full_session() {
     assert_eq!(client_configure(&mut c).await, "a");
 }
 
-async fn start_proxy(seamless: bool, servers: &[(&str, String)]) -> std::net::SocketAddr {
-    let cfg = Config {
+#[derive(Default)]
+struct ProxyOpts {
+    seamless: bool,
+    forced_hosts: BTreeMap<String, Vec<String>>,
+    proxy_protocol: bool,
+}
+
+async fn start_proxy_with(
+    opts: ProxyOpts,
+    servers: &[(&str, String)],
+) -> (std::net::SocketAddr, Arc<Proxy>) {
+    let mut cfg = Config {
         bind: String::new(),
         motd: "test".into(),
         max_players: 10,
@@ -342,33 +359,59 @@ async fn start_proxy(seamless: bool, servers: &[(&str, String)]) -> std::net::So
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
         favicon: None,
-        seamless_switch: seamless,
+        seamless_switch: opts.seamless,
         try_servers: vec![servers[0].0.to_string()],
         servers: servers
             .iter()
             .map(|(n, a)| (n.to_string(), a.clone()))
             .collect(),
+        forced_hosts: opts.forced_hosts,
+        proxy_protocol: opts.proxy_protocol,
+        favicon_data: None,
     };
-    let proxy = Arc::new(Proxy::new(cfg).unwrap());
+    cfg.prepare(Path::new(".")).unwrap();
+    let proxy = Arc::new(Proxy::new(cfg, None).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let p_accept = proxy.clone();
     tokio::spawn(async move {
         loop {
             let (s, a) = listener.accept().await.unwrap();
-            let p = proxy.clone();
+            let p = p_accept.clone();
             tokio::spawn(async move {
                 let _ = session::handle(p, s, a).await;
             });
         }
     });
-    addr
+    (addr, proxy)
 }
 
-/// Logs in through the proxy and finishes the first server's configuration.
-async fn join(proxy: std::net::SocketAddr) -> Conn {
-    let mut c = Conn::new(TcpStream::connect(proxy).await.unwrap());
+async fn start_proxy(seamless: bool, servers: &[(&str, String)]) -> std::net::SocketAddr {
+    start_proxy_with(
+        ProxyOpts {
+            seamless,
+            ..Default::default()
+        },
+        servers,
+    )
+    .await
+    .0
+}
+
+/// Logs in through the proxy with `host` and optional raw prefix bytes, returning
+/// the connection and the server name it landed on.
+async fn join_with(
+    proxy: std::net::SocketAddr,
+    host: &str,
+    prefix: Option<&[u8]>,
+) -> (Conn, String) {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    if let Some(bytes) = prefix {
+        stream.write_all(bytes).await.unwrap();
+    }
+    let mut c = Conn::new(stream);
     let mut w = Writer::new();
-    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    w.varint(PROTO).string(host).u16(25565).varint(2);
     c.send(&w.packet(0x00)).await.unwrap();
     let mut w = Writer::new();
     w.string("Tester").uuid(&uuid::Uuid::nil());
@@ -378,7 +421,14 @@ async fn join(proxy: std::net::SocketAddr) -> Conn {
     expect(&mut c, 0x02).await;
     c.send(&Packet::new(0x03, vec![])).await.unwrap();
     c.send(&Packet::new(0x00, vec![1, 2, 3])).await.unwrap(); // client information
-    assert_eq!(client_configure(&mut c).await, "a");
+    let server = client_configure(&mut c).await;
+    (c, server)
+}
+
+/// Logs in through the proxy and finishes the first server's configuration.
+async fn join(proxy: std::net::SocketAddr) -> Conn {
+    let (c, server) = join_with(proxy, "localhost", None).await;
+    assert_eq!(server, "a");
     c
 }
 
@@ -421,4 +471,218 @@ async fn seamless_switch_falls_back_when_registries_differ() {
     c.send(&Packet::new(0x0C, vec![])).await.unwrap();
     // the buffered configuration from "modded" is replayed, then play continues
     assert_eq!(client_configure(&mut c).await, "modded");
+}
+
+#[tokio::test]
+async fn forced_host_routes_to_its_server() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let b = fake_backend("b", tx.clone()).await;
+    let (addr, proxy) = start_proxy_with(
+        ProxyOpts {
+            forced_hosts: BTreeMap::from([("b.example.com".into(), vec!["b".into()])]),
+            ..Default::default()
+        },
+        &[("a", a), ("b", b)],
+    )
+    .await;
+
+    let (c1, server1) = join_with(addr, "B.Example.com.", None).await;
+    assert_eq!(server1, "b");
+    assert_eq!(next_event(&mut ev).await, "b:forwarded:Tester@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "b:client_info:[1, 2, 3]");
+    drop(c1);
+    assert_eq!(next_event(&mut ev).await, "b:closed");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while proxy.online() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "player did not go offline"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let (_c2, server2) = join_with(addr, "localhost", None).await;
+    assert_eq!(server2, "a");
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
+}
+
+#[tokio::test]
+async fn proxy_protocol_sets_player_ip() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let (addr, _proxy) = start_proxy_with(
+        ProxyOpts {
+            proxy_protocol: true,
+            ..Default::default()
+        },
+        &[("a", a)],
+    )
+    .await;
+
+    let (c, server) = join_with(
+        addr,
+        "localhost",
+        Some(b"PROXY TCP4 203.0.113.7 127.0.0.1 51234 25565\r\n"),
+    )
+    .await;
+    assert_eq!(server, "a");
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@203.0.113.7");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+    drop(c);
+    assert_eq!(next_event(&mut ev).await, "a:closed");
+
+    let mut raw = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    let _ = raw.send(&w.packet(0x00)).await;
+    let res = tokio::time::timeout(Duration::from_secs(6), raw.read())
+        .await
+        .expect("proxy did not close unheadered connection within 6s");
+    assert!(res.is_err());
+    tokio::task::yield_now().await;
+    assert!(ev.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn console_send_moves_player() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let b = fake_backend("b", tx.clone()).await;
+    let (addr, proxy) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+    let mut c = join(addr).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Tester@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "send tester b") else {
+        panic!("expected lines");
+    };
+    assert!(lines.iter().any(|l| l.contains("sent")), "{lines:?}");
+
+    expect(&mut c, 0x6C).await;
+    expect(&mut c, 0x0F).await;
+    expect(&mut c, 0x69).await;
+    c.send(&Packet::new(0x0C, vec![])).await.unwrap();
+    assert_eq!(client_configure(&mut c).await, "b");
+
+    let mut saw_b_forwarded = false;
+    for _ in 0..3 {
+        if next_event(&mut ev).await == "b:forwarded:Tester@127.0.0.1" {
+            saw_b_forwarded = true;
+            break;
+        }
+    }
+    assert!(saw_b_forwarded);
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "send nobody b") else {
+        panic!("expected lines");
+    };
+    assert_eq!(lines, vec!["nobody is not online"]);
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "send tester nope") else {
+        panic!("expected lines");
+    };
+    assert_eq!(lines, vec!["unknown server nope"]);
+}
+
+#[tokio::test]
+async fn console_kick_disconnects() {
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let (addr, proxy) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    let mut c = join(addr).await;
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "kick Tester bye") else {
+        panic!("expected lines");
+    };
+    assert_eq!(lines, vec!["kicked Tester"]);
+
+    let disc = expect(&mut c, 0x1D).await;
+    assert!(contains(&disc.data, "bye"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let Outcome::Lines(lines) = console::execute(&proxy, "list") else {
+            panic!("expected lines");
+        };
+        if lines.first().map(String::as_str) == Some("0 player(s) online") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "player still online: {lines:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn console_commands() {
+    let cfg = Config {
+        bind: String::new(),
+        motd: "test".into(),
+        max_players: 10,
+        online_mode: false,
+        compression_threshold: 64,
+        forwarding: Forwarding::Modern,
+        forwarding_secret: SECRET.into(),
+        favicon: None,
+        seamless_switch: false,
+        try_servers: vec!["a".into()],
+        servers: BTreeMap::from([("a".into(), "127.0.0.1:25566".into())]),
+        forced_hosts: BTreeMap::new(),
+        proxy_protocol: false,
+        favicon_data: None,
+    };
+    let proxy = Proxy::new(cfg, None).unwrap();
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "help") else {
+        panic!("expected lines");
+    };
+    assert!(lines.iter().any(|l| l.contains("reload")), "{lines:?}");
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "frobnicate") else {
+        panic!("expected lines");
+    };
+    assert_eq!(lines, vec!["unknown command frobnicate, type help"]);
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "reload") else {
+        panic!("expected lines");
+    };
+    assert!(
+        lines[0].starts_with("reload failed"),
+        "unexpected reload output: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn ping_reports_online_and_offline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut c = Conn::new(s);
+        let hs = c.read().await.unwrap();
+        assert_eq!(hs.id, 0x00);
+        let req = c.read().await.unwrap();
+        assert_eq!(req.id, 0x00);
+        let mut w = Writer::new();
+        w.string(r#"{"players":{"online":3,"max":20}}"#);
+        c.send(&w.packet(0x00)).await.unwrap();
+    });
+
+    let status = ping::ping(&addr).await.unwrap();
+    assert!(
+        matches!(
+            status,
+            Status::Online {
+                players: 3,
+                max: 20,
+                ..
+            }
+        ),
+        "unexpected status: {status:?}"
+    );
+    assert!(ping::ping("127.0.0.1:1").await.is_err());
 }

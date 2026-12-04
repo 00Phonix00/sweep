@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use sweep::codec::Conn;
 use sweep::protocol::{Packet, Writer};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::sleep_until;
@@ -78,10 +79,21 @@ async fn main() -> Result<()> {
     let t0 = Instant::now();
     let log = |s: String| println!("[{:6.2}s] {s}", t0.elapsed().as_secs_f32());
 
-    let mut c = Conn::new(TcpStream::connect(addr).await?);
-    let (host, port) = addr.rsplit_once(':').unwrap();
+    let mut stream = TcpStream::connect(addr).await?;
+    if let Ok(ip) = std::env::var("PROXY_FROM")
+        && !ip.is_empty()
+    {
+        let header = format!("PROXY TCP4 {ip} 127.0.0.1 40000 25565\r\n");
+        stream.write_all(header.as_bytes()).await?;
+    }
+    let mut c = Conn::new(stream);
+    let (addr_host, port) = addr.rsplit_once(':').unwrap();
+    let host = std::env::var("HOST")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| addr_host.to_string());
     let mut w = Writer::new();
-    w.varint(PROTO).string(host).u16(port.parse()?).varint(2);
+    w.varint(PROTO).string(&host).u16(port.parse()?).varint(2);
     c.send(&w.packet(0x00)).await?;
     let mut w = Writer::new();
     w.string(name).uuid(&uuid::Uuid::nil());

@@ -4,10 +4,13 @@ pub mod codec;
 pub mod commands;
 pub mod component;
 pub mod config;
+pub mod console;
 #[rustfmt::skip]
 pub mod packets;
 pub mod messages;
+pub mod ping;
 pub mod protocol;
+pub mod proxy_protocol;
 pub mod seamless;
 pub mod session;
 #[cfg(test)]

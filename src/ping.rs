@@ -1,0 +1,111 @@
+//! Pings every backend's server list status in the background, so the proxy knows which
+//! servers are up (for `/server`, the console and choosing where to send joining players).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+
+use crate::codec::Conn;
+use crate::protocol::{Packet, Writer};
+use crate::session::Proxy;
+use crate::versions;
+
+pub const INTERVAL: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Answered the last ping: players it reports and round trip in milliseconds.
+    Online {
+        players: i32,
+        max: i32,
+        ping_ms: u64,
+    },
+    /// Did not answer the last ping.
+    Offline(String),
+}
+
+impl Status {
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Status::Offline(_))
+    }
+}
+
+/// Pings the server at `addr` ("host:port") the way the server list does.
+pub async fn ping(addr: &str) -> Result<Status> {
+    timeout(TIMEOUT, ping_inner(addr))
+        .await
+        .unwrap_or_else(|_| bail!("timed out"))
+}
+
+async fn ping_inner(addr: &str) -> Result<Status> {
+    let started = Instant::now();
+    let stream = TcpStream::connect(addr)
+        .await
+        .context("connection refused")?;
+    let mut conn = Conn::new(stream);
+    let (host, port) = addr.rsplit_once(':').context("bad address")?;
+    let mut hs = Writer::new();
+    hs.varint(versions::MAX_PROTOCOL)
+        .string(host)
+        .u16(port.parse()?)
+        .varint(1);
+    conn.send(&hs.packet(0x00)).await?;
+    conn.send(&Packet::new(0x00, vec![])).await?;
+    let p = conn.read().await?;
+    if p.id != 0x00 {
+        bail!("unexpected status packet");
+    }
+    let json: serde_json::Value = serde_json::from_str(&p.reader().string(32767)?)?;
+    let players = &json["players"];
+    Ok(Status::Online {
+        players: players["online"].as_i64().unwrap_or(0) as i32,
+        max: players["max"].as_i64().unwrap_or(0) as i32,
+        ping_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Pings every configured server every [`INTERVAL`], forever.
+pub async fn run(proxy: Arc<Proxy>) {
+    loop {
+        ping_all(&proxy).await;
+        tokio::time::sleep(INTERVAL).await;
+    }
+}
+
+/// Pings every configured server once and records the results.
+pub async fn ping_all(proxy: &Proxy) {
+    let cfg = proxy.cfg();
+    let mut set = JoinSet::new();
+    for (name, addr) in &cfg.servers {
+        let (name, addr) = (name.clone(), addr.clone());
+        set.spawn(async move {
+            let status = ping(&addr)
+                .await
+                .unwrap_or_else(|e| Status::Offline(format!("{e:#}")));
+            (name, status)
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(Ok(r)) = set.join_next().await {
+        results.push(r);
+    }
+    let mut statuses = proxy.statuses.lock().unwrap();
+    // Forget servers removed by a reload.
+    statuses.retain(|name, _| cfg.servers.contains_key(name));
+    for (name, status) in results {
+        let was_offline = statuses.get(&name).map(Status::is_offline);
+        match (&status, was_offline) {
+            (Status::Offline(e), Some(false) | None) => {
+                tracing::warn!("server {name} is offline: {e}")
+            }
+            (Status::Online { .. }, Some(true)) => tracing::info!("server {name} is back online"),
+            _ => {}
+        }
+        statuses.insert(name, status);
+    }
+}

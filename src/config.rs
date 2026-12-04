@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
 use rand::{Rng, distributions::Alphanumeric};
 use serde::Deserialize;
 
@@ -37,6 +38,15 @@ pub struct Config {
     pub try_servers: Vec<String>,
     /// name -> "host:port"
     pub servers: BTreeMap<String, String>,
+    /// Joining address (lowercase) -> servers to try first.
+    #[serde(default)]
+    pub forced_hosts: BTreeMap<String, Vec<String>>,
+    /// Expect a PROXY protocol (v1/v2) header on every connection.
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// The favicon as a data URL, read from `favicon` when loading.
+    #[serde(skip)]
+    pub favicon_data: Option<String>,
 }
 
 fn template() -> String {
@@ -74,6 +84,11 @@ forwarding_secret = "{secret}"
 # Sweep falls back to the normal switch (with the loading screen) automatically.
 seamless_switch = true
 
+# Read the real player IP from a PROXY protocol header (v1 or v2), as sent by
+# TCPShield, HAProxy, nginx or cloud load balancers. Only enable this when every
+# connection comes through such a proxy: otherwise anyone could fake their IP.
+proxy_protocol = false
+
 # Optional 64x64 PNG shown in the server list.
 # favicon = "server-icon.png"
 
@@ -83,6 +98,11 @@ try = ["lobby"]
 [servers]
 lobby = "127.0.0.1:30066"
 survival = "127.0.0.1:30067"
+
+# Send players straight to a server depending on the address they joined with.
+# If those servers are down, players go to the `try` list instead.
+[forced_hosts]
+# "survival.example.com" = ["survival"]
 "#
     )
 }
@@ -95,12 +115,51 @@ impl Config {
                 .with_context(|| format!("writing {}", path.display()))?;
             tracing::info!("created default config at {}", path.display());
         }
+        Self::load(path)
+    }
+
+    /// Reads, checks and prepares the config (also used by `reload`).
+    pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        cfg.validate()?;
+        cfg.prepare(path.parent().unwrap_or(Path::new(".")))?;
         Ok(cfg)
+    }
+
+    /// Validates the config, normalizes forced hosts and reads the favicon
+    /// (relative paths are resolved against `dir`).
+    pub fn prepare(&mut self, dir: &Path) -> Result<()> {
+        self.validate()?;
+        self.forced_hosts = std::mem::take(&mut self.forced_hosts)
+            .into_iter()
+            .map(|(host, servers)| (normalize_host(&host), servers))
+            .collect();
+        self.favicon_data = match &self.favicon {
+            Some(file) => {
+                let path = dir.join(file);
+                let png = std::fs::read(&path)
+                    .with_context(|| format!("reading favicon {}", path.display()))?;
+                Some(format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png)
+                ))
+            }
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// Servers to try for a player who joined with `host`: its forced hosts, then `try`.
+    pub fn servers_for(&self, host: &str) -> Vec<String> {
+        let mut list = self.forced_hosts.get(host).cloned().unwrap_or_default();
+        for name in &self.try_servers {
+            if !list.contains(name) {
+                list.push(name.clone());
+            }
+        }
+        list
     }
 
     fn validate(&self) -> Result<()> {
@@ -124,6 +183,16 @@ impl Config {
                 bail!("server '{name}' address '{addr}' must be host:port");
             }
         }
+        for (host, names) in &self.forced_hosts {
+            if names.is_empty() {
+                bail!("forced host '{host}' lists no servers");
+            }
+            for name in names {
+                if !self.servers.contains_key(name) {
+                    bail!("forced host '{host}' lists unknown server '{name}'");
+                }
+            }
+        }
         if self.forwarding == Forwarding::Modern && self.forwarding_secret.is_empty() {
             bail!("modern forwarding needs a forwarding_secret");
         }
@@ -133,6 +202,13 @@ impl Config {
     pub fn motd_text(&self) -> String {
         self.motd.replace('&', "§")
     }
+}
+
+/// The address a client joined with, as used for forced hosts: without Forge/FML
+/// markers (everything after a NUL), the trailing dot of a FQDN, or upper case.
+pub fn normalize_host(raw: &str) -> String {
+    let host = raw.split('\0').next().unwrap_or_default();
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -145,5 +221,34 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.forwarding, Forwarding::Modern);
         assert_eq!(cfg.servers.len(), 2);
+        assert!(cfg.forced_hosts.is_empty());
+        assert!(!cfg.proxy_protocol);
+    }
+
+    #[test]
+    fn hosts_are_normalized() {
+        assert_eq!(
+            normalize_host("Survival.Example.com."),
+            "survival.example.com"
+        );
+        assert_eq!(
+            normalize_host("play.example.com\0FML3\0"),
+            "play.example.com"
+        );
+    }
+
+    #[test]
+    fn forced_hosts_come_before_try() {
+        let mut cfg: Config = toml::from_str(&template()).unwrap();
+        cfg.forced_hosts
+            .insert("SURVIVAL.example.com".into(), vec!["survival".into()]);
+        cfg.prepare(Path::new(".")).unwrap();
+        assert_eq!(
+            cfg.servers_for("survival.example.com"),
+            ["survival", "lobby"]
+        );
+        assert_eq!(cfg.servers_for("other.example.com"), ["lobby"]);
+        cfg.forced_hosts.insert("x".into(), vec!["nope".into()]);
+        assert!(cfg.prepare(Path::new(".")).is_err());
     }
 }

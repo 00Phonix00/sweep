@@ -1,0 +1,174 @@
+//! Interactive operator console on stdin, plus graceful shutdown.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use crate::messages;
+use crate::ping;
+use crate::session::{Control, Proxy};
+
+pub enum Outcome {
+    Lines(Vec<String>),
+    Stop,
+}
+
+/// Runs one console command line. Pure enough to unit test (no stdin).
+pub fn execute(proxy: &Proxy, line: &str) -> Outcome {
+    let line = line.trim();
+    if line.is_empty() {
+        return Outcome::Lines(Vec::new());
+    }
+    let (cmd_raw, rest) = match line.split_once(char::is_whitespace) {
+        Some((c, r)) => (c, r.trim_start()),
+        None => (line, ""),
+    };
+    match cmd_raw.to_ascii_lowercase().as_str() {
+        "help" => Outcome::Lines(vec![
+            "help                        show this message".into(),
+            "list                        list online players".into(),
+            "servers                     show backend servers and their status".into(),
+            "send <player|all> <server>  move a player (or everyone) to a server".into(),
+            "kick <player> [reason]      disconnect a player".into(),
+            "alert <message>             broadcast a message to all players".into(),
+            "reload                      reload sweep.toml".into(),
+            "stop                        shut down the proxy".into(),
+        ]),
+        "list" => Outcome::Lines(cmd_list(proxy)),
+        "servers" => Outcome::Lines(cmd_servers(proxy)),
+        "send" => Outcome::Lines(cmd_send(proxy, rest)),
+        "kick" => Outcome::Lines(cmd_kick(proxy, rest)),
+        "alert" => Outcome::Lines(cmd_alert(proxy, rest)),
+        "reload" => Outcome::Lines(cmd_reload(proxy)),
+        "stop" | "end" | "shutdown" => Outcome::Stop,
+        _ => Outcome::Lines(vec![format!("unknown command {cmd_raw}, type help")]),
+    }
+}
+
+fn cmd_list(proxy: &Proxy) -> Vec<String> {
+    let players = proxy.player_list();
+    let mut lines = vec![format!("{} player(s) online", players.len())];
+    let mut by_server: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, server) in players {
+        let key = if server.is_empty() {
+            "(connecting)".to_string()
+        } else {
+            server
+        };
+        by_server.entry(key).or_default().push(name);
+    }
+    for (server, names) in by_server {
+        lines.push(format!(
+            "  {server} ({}): {}",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    lines
+}
+
+fn cmd_servers(proxy: &Proxy) -> Vec<String> {
+    let cfg = proxy.cfg();
+    let mut lines = Vec::with_capacity(cfg.servers.len());
+    for (name, addr) in &cfg.servers {
+        let via = proxy.server_players(name);
+        let status = match proxy.status(name) {
+            Some(ping::Status::Online {
+                players,
+                max,
+                ping_ms,
+            }) => format!("online, {players}/{max} players, {ping_ms} ms"),
+            Some(ping::Status::Offline(reason)) => format!("offline: {reason}"),
+            None => "not checked yet".to_string(),
+        };
+        lines.push(format!("  {name} ({addr}): {status} ({via} via Sweep)"));
+    }
+    lines
+}
+
+fn cmd_send(proxy: &Proxy, rest: &str) -> Vec<String> {
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    if args.len() != 2 {
+        return vec!["usage: send <player|all> <server>".into()];
+    }
+    let (target, server) = (args[0], args[1]);
+    if !proxy.cfg().servers.contains_key(server) {
+        return vec![format!("unknown server {server}")];
+    }
+    if target.eq_ignore_ascii_case("all") {
+        let mut sent = 0;
+        for (name, current) in proxy.player_list() {
+            if current != server && proxy.control(&name, Control::Send(server.to_string())) {
+                sent += 1;
+            }
+        }
+        return vec![format!("sent {sent} players to {server}")];
+    }
+    if proxy.control(target, Control::Send(server.to_string())) {
+        vec![format!("sent {target} to {server}")]
+    } else {
+        vec![format!("{target} is not online")]
+    }
+}
+
+fn cmd_kick(proxy: &Proxy, rest: &str) -> Vec<String> {
+    if rest.is_empty() {
+        return vec!["usage: kick <player> [reason]".into()];
+    }
+    let (player, reason) = match rest.split_once(char::is_whitespace) {
+        Some((p, r)) => {
+            let r = r.trim();
+            (p, (!r.is_empty()).then_some(r))
+        }
+        None => (rest, None),
+    };
+    if proxy.control(player, Control::Kick(messages::kicked_by_operator(reason))) {
+        vec![format!("kicked {player}")]
+    } else {
+        vec![format!("{player} is not online")]
+    }
+}
+
+fn cmd_alert(proxy: &Proxy, rest: &str) -> Vec<String> {
+    if rest.is_empty() {
+        return vec!["usage: alert <message>".into()];
+    }
+    let n = proxy.broadcast(|| Control::Message(messages::alert(rest)));
+    vec![format!("alert sent to {n} players")]
+}
+
+fn cmd_reload(proxy: &Proxy) -> Vec<String> {
+    match proxy.reload() {
+        Ok(warnings) => {
+            let mut lines = vec!["config reloaded".to_string()];
+            lines.extend(warnings);
+            lines
+        }
+        Err(e) => vec![format!("reload failed: {e:#}")],
+    }
+}
+
+/// Reads commands from stdin until EOF (then returns: Sweep keeps running without a console).
+pub async fn run(proxy: Arc<Proxy>) {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        match execute(&proxy, &line) {
+            Outcome::Lines(out) => {
+                for l in out {
+                    println!("{l}");
+                }
+            }
+            Outcome::Stop => shutdown(&proxy).await,
+        }
+    }
+}
+
+/// Kicks everyone and exits after a brief pause so disconnect packets flush.
+pub async fn shutdown(proxy: &Proxy) {
+    tracing::info!("shutting down");
+    proxy.broadcast(|| Control::Kick(messages::shutdown()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::process::exit(0);
+}

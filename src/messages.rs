@@ -111,38 +111,70 @@ pub fn went_down(from: &str, to: &str) -> Text {
     )
 }
 
-pub fn server_list<'a>(current: &str, servers: impl ExactSizeIterator<Item = &'a String>) -> Text {
+pub struct ServerEntry<'a> {
+    pub name: &'a str,
+    pub players: usize,
+    pub offline: bool,
+}
+
+pub fn server_list(current: &str, servers: &[ServerEntry<'_>]) -> Text {
     let mut t = Text::new()
         .bold("Servers", ACCENT)
         .push(format!(" ({})", servers.len()), DIM);
-    for name in servers {
-        if name == current {
+    for s in servers {
+        if s.name == current {
             t = t
                 .push("\n  ", OK)
                 .hover(
-                    name.clone(),
+                    s.name,
                     OK,
                     Text::new().push("You are connected to this server", TEXT),
                 )
-                .push("  you are here", DIM);
+                .push(format!("  {} online  you are here", s.players), DIM);
+        } else if s.offline {
+            t = t
+                .push("\n  ", DIM)
+                .push(s.name, DIM)
+                .push("  offline", ERROR);
         } else {
             let hover = Text::new()
                 .push("Click to connect to ", TEXT)
-                .push(name.clone(), ACCENT);
+                .push(s.name, ACCENT);
             t = t
                 .push("\n  ", DIM)
-                .link(name.clone(), ACCENT, format!("/server {name}"), hover)
-                .push("  click to join", DIM);
+                .link(s.name, ACCENT, format!("/server {}", s.name), hover)
+                .push(format!("  {} online", s.players), DIM);
         }
     }
     t
 }
 
 /// Tooltip shown next to a server name in tab completion.
-pub fn suggestion_tooltip(is_current: bool) -> Text {
+pub fn suggestion_tooltip(is_current: bool, offline: bool) -> Text {
     if is_current {
         Text::new().push("You are here", OK)
+    } else if offline {
+        Text::new().push("Offline", ERROR)
     } else {
         Text::new().push("Connect to this server", TEXT)
     }
+}
+
+pub fn kicked_by_operator(reason: Option<&str>) -> Text {
+    let mut t = Text::new().bold("You were kicked from the network", ERROR);
+    if let Some(r) = reason {
+        t = t.push(format!(": {r}"), TEXT);
+    }
+    t
+}
+
+pub fn shutdown() -> Text {
+    screen("The proxy is shutting down", &[])
+}
+
+pub fn alert(msg: &str) -> Text {
+    Text::new()
+        .bold("Alert", ACCENT)
+        .push(": ", TEXT)
+        .push(msg, TEXT)
 }

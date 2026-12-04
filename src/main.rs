@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
-use sweep::{config, session, versions};
+use sweep::{config, console, ping, session, versions};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -19,24 +19,42 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| "sweep.toml".into());
     let cfg = config::Config::load_or_create(&path)?;
-    let proxy = Arc::new(session::Proxy::new(cfg)?);
+    let proxy = Arc::new(session::Proxy::new(cfg, Some(path))?);
 
-    let listener = TcpListener::bind(&proxy.cfg.bind).await?;
+    let cfg = proxy.cfg();
+    let listener = TcpListener::bind(&cfg.bind).await?;
+    let pp = if cfg.proxy_protocol {
+        ", proxy protocol"
+    } else {
+        ""
+    };
     tracing::info!(
-        "Sweep listening on {} (Minecraft {}, online mode: {}, forwarding: {:?})",
-        proxy.cfg.bind,
+        "Sweep listening on {} (Minecraft {}, online mode: {}, forwarding: {:?}{pp})",
+        cfg.bind,
         versions::VERSION_RANGE,
-        proxy.cfg.online_mode,
-        proxy.cfg.forwarding
+        cfg.online_mode,
+        cfg.forwarding
     );
+    tracing::info!("type help for console commands");
+    drop(cfg);
+
+    tokio::spawn(ping::run(proxy.clone()));
+    tokio::spawn(console::run(proxy.clone()));
 
     loop {
-        let (stream, addr) = listener.accept().await?;
-        let proxy = proxy.clone();
-        tokio::spawn(async move {
-            if let Err(e) = session::handle(proxy, stream, addr).await {
-                tracing::debug!("{addr}: {e:#}");
+        tokio::select! {
+            res = listener.accept() => {
+                let (stream, addr) = res?;
+                let proxy = proxy.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = session::handle(proxy, stream, addr).await {
+                        tracing::debug!("{addr}: {e:#}");
+                    }
+                });
             }
-        });
+            _ = tokio::signal::ctrl_c() => {
+                console::shutdown(&proxy).await;
+            }
+        }
     }
 }

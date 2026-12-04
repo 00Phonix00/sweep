@@ -3,16 +3,36 @@
 A small Minecraft proxy written in Rust, meant to replace Velocity for simple networks.
 
 - **Versions:** Minecraft 1.20.2 – 26.2 (protocols 764–776), all at once.
-- **`/server`** lists servers; **`/server <name>`** moves the player to that server.
+- **`/server`** lists servers with live online/offline status; **`/server <name>`** moves the player to that server.
 - **Mojang authentication** (online mode), compression, and encryption.
 - **Player-info forwarding:** `modern` (Velocity/Paper), `legacy` (BungeeCord), or `none`.
 - **Fallback:** if a backend kicks a player or crashes, Sweep moves them to the next server in `try`.
+- **Forced hosts:** route players to specific servers based on the domain they connected with.
 - **Seamless switching** (`seamless_switch = true`): changes server with no loading screen at all, like a teleport.
 - **Tab completion** for `/server`, and clickable server names in its list.
+- **Operator console** on stdin, with live **`reload`** of `sweep.toml`.
+- **PROXY protocol** (v1 and v2) support for running behind TCPShield, HAProxy, nginx, or load balancers.
+
+## Download
+
+Prebuilt binaries for Linux (`x86_64`), macOS (Apple Silicon), and Windows (`x86_64`) are on the [GitHub Releases](https://github.com/00Phonix00/sweep/releases) page.
+
+On Linux and macOS, make the downloaded binary executable first:
+
+```bash
+chmod +x ./sweep-*                 # use the downloaded filename
+```
+
+On macOS, Gatekeeper may block an unsigned binary until you clear its quarantine attribute:
+
+```bash
+xattr -d com.apple.quarantine sweep-macos-aarch64
+```
 
 ## Run
 
 ```bash
+./sweep-linux-x86_64              # a downloaded binary, or build from source:
 cargo build --release
 ./target/release/sweep            # uses ./sweep.toml, creating it on first run
 ./target/release/sweep my.toml    # or a custom path
@@ -32,17 +52,46 @@ online_mode = true
 compression_threshold = 256
 forwarding = "modern"
 forwarding_secret = "..."
+seamless_switch = true
+proxy_protocol = false
 try = ["lobby"]
 
 [servers]
 lobby = "127.0.0.1:30066"
 survival = "127.0.0.1:30067"
+
+[forced_hosts]
+"survival.example.com" = ["survival"]
 ```
+
+- **`[forced_hosts]`** maps the address a player joined with (case-insensitive) to a list of servers to try first. If none of them can be reached, Sweep falls back to `try`.
+- **`proxy_protocol = true`** reads the client's real IP from a PROXY protocol v1 or v2 header (as sent by TCPShield, HAProxy, nginx, or cloud load balancers). Only enable this when every connection arrives through such a proxy; otherwise anyone could spoof their IP.
 
 Backend servers must have `online-mode=false` in `server.properties`. Then turn on forwarding on each backend:
 
 - **modern** (recommended, Paper): in `config/paper-global.yml`, set `proxies.velocity.enabled: true`, `online-mode: true`, and `secret:` to the same value as `forwarding_secret`.
 - **legacy**: in `spigot.yml`, set `settings.bungeecord: true`.
+
+## Console
+
+Sweep reads commands from stdin while running (if stdin hits EOF, Sweep keeps running without a console):
+
+| Command | Description |
+| --- | --- |
+| `help` | Show the list of commands |
+| `list` | List online players, grouped by server |
+| `servers` | Show backend servers and their status |
+| `send <player\|all> <server>` | Move a player (or everyone) to a server |
+| `kick <player> [reason]` | Disconnect a player |
+| `alert <message>` | Broadcast a message to all players |
+| `reload` | Reload `sweep.toml` |
+| `stop` | Shut down the proxy |
+
+`reload` applies every setting except `bind` (changing `bind` requires a restart). Pressing `Ctrl-C` also shuts Sweep down cleanly, kicking connected players with a shutdown message before exiting.
+
+## Backend status
+
+Sweep pings every configured backend every 10 s in the background using the standard Minecraft server list ping. Servers known to be offline are greyed out (and unclickable) in `/server`, marked offline in `/server` tab completion and the console `servers` command, and tried last when players join or fall back.
 
 ## How it works
 

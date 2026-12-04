@@ -159,11 +159,18 @@ impl Metrics {
     /// Call when a joined player disconnects (e.g. from the session drop guard).
     pub fn player_left(&self) {
         // Saturate at zero so an unmatched leave call can never wrap to u64::MAX.
-        let _ = self
-            .players_online
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            });
+        let mut n = self.players_online.load(Ordering::Relaxed);
+        while n > 0 {
+            match self.players_online.compare_exchange_weak(
+                n,
+                n - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => n = actual,
+            }
+        }
     }
 
     /// Call whenever a player switches backend servers using `kind`.

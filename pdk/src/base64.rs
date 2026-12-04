@@ -54,7 +54,7 @@ pub fn decode(input: &str) -> Result<Vec<u8>, Error> {
 
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     let last_chunk_start = bytes.len() - 4;
-    for (offset, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (offset, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = offset * 4 == last_chunk_start;
         let a = decode_char(chunk[0])?;
         let b = decode_char(chunk[1])?;

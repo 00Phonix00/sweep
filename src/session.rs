@@ -496,13 +496,31 @@ impl Proxy {
         self.restarting_watch.subscribe()
     }
 
+    fn record_plugin_config_stamp(&self, plugin_name: &str) {
+        let cfg_file = format!("{plugin_name}.toml");
+        let path = self.plugins_dir().join(&cfg_file);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+        {
+            self.seen_plugin_files
+                .lock()
+                .unwrap()
+                .insert(cfg_file, (modified, meta.len()));
+        }
+    }
+
     pub fn set_plugins(&self, plugins: Plugins) {
         let stamps = plugins.file_stamps();
+        let names: Vec<String> = plugins.list().into_iter().map(|(name, _)| name).collect();
         {
             let mut seen = self.seen_plugin_files.lock().unwrap();
             for (file, mtime, len) in stamps {
                 seen.insert(file, (mtime, len));
             }
+        }
+        for name in &names {
+            self.record_plugin_config_stamp(name);
         }
         *self.plugins.write().unwrap() = Arc::new(plugins);
         self.probe_all_backends();
@@ -667,6 +685,7 @@ impl Proxy {
                 .unwrap()
                 .insert(file_name.to_string(), stamp);
         }
+        self.record_plugin_config_stamp(&info.name);
 
         let old_cmds = snap.commands();
         let new_cmds = new_plugins.commands();
@@ -698,7 +717,7 @@ impl Proxy {
 
         let snap = self.plugins();
         let existing = snap
-            .find_by_name(name)
+            .find_by_name_or_file(name)
             .with_context(|| format!("unknown plugin `{name}`"))?;
         let file_name = existing.file;
         let old_name = existing.name;
@@ -727,6 +746,7 @@ impl Proxy {
                 .unwrap()
                 .insert(file_name.clone(), stamp);
         }
+        self.record_plugin_config_stamp(&info.name);
 
         let old_cmds = snap.commands();
         let new_cmds = new_plugins.commands();
@@ -771,7 +791,7 @@ impl Proxy {
 
         let snap = self.plugins();
         let existing = snap
-            .find_by_name(name)
+            .find_by_name_or_file(name)
             .with_context(|| format!("unknown plugin `{name}`"))?;
         let old_id = snap
             .instance_id(&existing.name)
@@ -821,7 +841,8 @@ impl Proxy {
         let mut disk_files: Vec<(String, (SystemTime, u64))> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("wasm")
+            let ext = path.extension().and_then(|s| s.to_str());
+            if matches!(ext, Some("wasm") | Some("toml"))
                 && let Ok(meta) = entry.metadata()
                 && meta.is_file()
                 && let Ok(modified) = meta.modified()
@@ -847,14 +868,33 @@ impl Proxy {
             out
         };
 
-        for file_name in changed_or_new {
-            let existing_name = self.plugins().find_by_file(&file_name).map(|p| p.name);
+        let mut reloaded_plugins: HashSet<String> = HashSet::new();
+        for file_name in changed_or_new.iter().filter(|f| f.ends_with(".wasm")) {
+            let existing_name = self.plugins().find_by_file(file_name).map(|p| p.name);
             if let Some(name) = existing_name {
+                reloaded_plugins.insert(name.clone());
                 if let Err(err) = self.reload_plugin_by_name(&name).await {
                     tracing::error!("auto-reload of `{file_name}` failed: {err:#}");
                 }
-            } else if let Err(err) = self.load_plugin_file(&file_name).await {
+            } else if let Err(err) = self.load_plugin_file(file_name).await {
                 tracing::error!("auto-load of `{file_name}` failed: {err:#}");
+            } else if let Some(loaded) = self.plugins().find_by_file(file_name) {
+                reloaded_plugins.insert(loaded.name);
+            }
+        }
+
+        for file_name in changed_or_new.iter().filter(|f| f.ends_with(".toml")) {
+            let Some(stem) = file_name.strip_suffix(".toml") else {
+                continue;
+            };
+            let existing_name = self.plugins().find_by_name(stem).map(|p| p.name);
+            if let Some(name) = existing_name
+                && !reloaded_plugins.contains(&name)
+                && let Err(err) = self.reload_plugin_by_name(&name).await
+            {
+                tracing::error!(
+                    "auto-reload of `{name}` after `{file_name}` change failed: {err:#}"
+                );
             }
         }
     }

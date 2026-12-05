@@ -533,6 +533,15 @@ impl Plugins {
             .map(|p| p.info())
     }
 
+    pub fn find_by_name_or_file(&self, query: &str) -> Option<PluginInfo> {
+        self.plugins
+            .iter()
+            .find(|p| {
+                p.name.eq_ignore_ascii_case(query) || p.file_name.eq_ignore_ascii_case(query)
+            })
+            .map(|p| p.info())
+    }
+
     pub fn find_by_file(&self, file_name: &str) -> Option<PluginInfo> {
         self.plugins
             .iter()

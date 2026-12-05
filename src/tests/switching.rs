@@ -958,3 +958,268 @@ async fn play_passthrough_preserves_compressed_frames_and_inspects_handled_packe
     let reply = expect(&mut c, ids.play_cb_system_chat).await;
     assert!(contains(&reply.data, "a"));
 }
+
+#[tokio::test]
+async fn login_cookie_passthrough_initial_join() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap().to_string();
+    let ev_b = ev_tx.clone();
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut c = Conn::new(s);
+        let _hs = c.read().await.unwrap();
+        let _start = c.read().await.unwrap();
+
+        let mut w = Writer::new();
+        w.varint(16);
+        c.send(&w.packet(0x03)).await.unwrap();
+        c.set_compression(16);
+
+        // 1. Request a plugin cookie during Login (0x05) -> expect Login CookieResponse (0x04) with payload.
+        let mut w = Writer::new();
+        w.string("myplugin:session");
+        c.send(&w.packet(0x05)).await.unwrap();
+        let resp = expect(&mut c, 0x04).await;
+        let mut r = resp.reader();
+        assert_eq!(r.string(32767).unwrap(), "myplugin:session");
+        assert!(r.bool().unwrap(), "expected cookie payload");
+        assert_eq!(r.byte_array(5120).unwrap(), b"tok-12345");
+        ev_b.send("cookie:myplugin:session=tok-12345".into())
+            .unwrap();
+
+        // 2. Requesting Sweep's internal resume cookie must be answered false without forwarding to client.
+        let mut w = Writer::new();
+        w.string(session::RESUME_COOKIE_KEY);
+        c.send(&w.packet(0x05)).await.unwrap();
+        let resp = expect(&mut c, 0x04).await;
+        let mut r = resp.reader();
+        assert_eq!(r.string(32767).unwrap(), session::RESUME_COOKIE_KEY);
+        assert!(
+            !r.bool().unwrap(),
+            "sweep:resume must not be exposed to backends"
+        );
+
+        // 3. Request a missing cookie during Login -> client replies false, relayed verbatim.
+        let mut w = Writer::new();
+        w.string("myplugin:empty");
+        c.send(&w.packet(0x05)).await.unwrap();
+        let resp = expect(&mut c, 0x04).await;
+        let mut r = resp.reader();
+        assert_eq!(r.string(32767).unwrap(), "myplugin:empty");
+        assert!(!r.bool().unwrap(), "expected absent cookie");
+        ev_b.send("cookie:myplugin:empty=none".into()).unwrap();
+
+        c.send(&Packet::new(0x02, vec![])).await.unwrap(); // Login Success
+        assert_eq!(c.read().await.unwrap().id, 0x03); // Login Acknowledged
+
+        // Configuration: verify early Client Information buffered during cookie exchange still arrives.
+        let mut w = Writer::new();
+        w.string("sweep:server").bytes(b"cookie_login");
+        c.send(&w.packet(0x01)).await.unwrap();
+        c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+            .await
+            .unwrap();
+        let info = expect(&mut c, 0x00).await;
+        assert_eq!(info.data, vec![1, 2, 3]);
+        ev_b.send("client_info:ok".into()).unwrap();
+
+        c.send(&Packet::new(0x03, vec![])).await.unwrap(); // Finish Configuration
+        assert_eq!(c.read().await.unwrap().id, 0x03); // Finish Ack
+
+        let mut w = Writer::new();
+        w.bytes(
+            &crate::component::Text::new()
+                .push("welcome to cookie_login", "white")
+                .encode(PROTO),
+        )
+        .bytes(&[0]);
+        c.send(&w.packet(0x6C)).await.unwrap();
+        let mut w = Writer::new();
+        w.varint(2)
+            .bytes(&[0x00])
+            .varint(1)
+            .varint(1)
+            .bytes(&[0x05])
+            .varint(0)
+            .string("spawn")
+            .varint(0);
+        c.send(&w.packet(0x11)).await.unwrap();
+        let _ = c.reader.read().await;
+    });
+
+    let (proxy_addr, _dir) = start_proxy(false, &[("cookie_login", backend_addr)]).await;
+    let ids = crate::versions::ids(PROTO).unwrap();
+
+    let mut c = Conn::new(TcpStream::connect(proxy_addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("CookieTester").uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    let comp = expect(&mut c, 0x03).await;
+    c.set_compression(comp.reader().varint().unwrap());
+    expect(&mut c, 0x02).await;
+    c.send(&Packet::new(0x03, vec![])).await.unwrap(); // Login Acknowledged -> Config state
+
+    // Send Client Information immediately (before cookie request arrives), like a real client.
+    c.send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+        .await
+        .unwrap();
+
+    // Receive forwarded cookie request #1 (bridged to Configuration CookieRequest 0x00).
+    let req1 = expect(&mut c, ids.cfg_cb_cookie_request.unwrap()).await;
+    assert_eq!(req1.reader().string(32767).unwrap(), "myplugin:session");
+    let mut resp1 = Writer::new();
+    resp1
+        .string("myplugin:session")
+        .bool(true)
+        .byte_array(b"tok-12345");
+    c.send(&resp1.packet(ids.cfg_sb_cookie_response.unwrap()))
+        .await
+        .unwrap();
+
+    // Receive forwarded cookie request #2 (sweep:resume was NOT forwarded to client).
+    let req2 = expect(&mut c, ids.cfg_cb_cookie_request.unwrap()).await;
+    assert_eq!(req2.reader().string(32767).unwrap(), "myplugin:empty");
+    let mut resp2 = Writer::new();
+    resp2.string("myplugin:empty").bool(false);
+    c.send(&resp2.packet(ids.cfg_sb_cookie_response.unwrap()))
+        .await
+        .unwrap();
+
+    assert_eq!(client_configure(&mut c).await, "cookie_login");
+    assert_eq!(
+        next_event(&mut ev).await,
+        "cookie:myplugin:session=tok-12345"
+    );
+    assert_eq!(next_event(&mut ev).await, "cookie:myplugin:empty=none");
+    assert_eq!(next_event(&mut ev).await, "client_info:ok");
+}
+
+#[tokio::test]
+async fn seamless_switch_falls_back_on_config_cookie_request() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx.clone()).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_addr = listener.local_addr().unwrap().to_string();
+    let ev_b = ev_tx.clone();
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut c = Conn::new(s);
+        let _hs = c.read().await.unwrap();
+        let _start = c.read().await.unwrap();
+
+        let mut w = Writer::new();
+        w.varint(16);
+        c.send(&w.packet(0x03)).await.unwrap();
+        c.set_compression(16);
+        c.send(&Packet::new(0x02, vec![])).await.unwrap(); // Login Success
+        assert_eq!(c.read().await.unwrap().id, 0x03); // Login Acknowledged
+
+        // Configuration: identical registry to "a", PLUS a Configuration CookieRequest.
+        let mut w = Writer::new();
+        w.string("sweep:server").bytes(b"cookie_cfg");
+        c.send(&w.packet(0x01)).await.unwrap();
+        c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+            .await
+            .unwrap();
+        let mut cw = Writer::new();
+        cw.string("myplugin:switch_cookie");
+        c.send(&cw.packet(0x00)).await.unwrap(); // cfg_cb_cookie_request
+
+        // Read client_info (replayed by seamless attempt) and then the client's CookieResponse.
+        loop {
+            let p = c.read().await.unwrap();
+            match p.id {
+                0x00 => {} // client_info
+                0x01 => {
+                    // cfg_sb_cookie_response
+                    let mut r = p.reader();
+                    let key = r.string(32767).unwrap();
+                    assert_eq!(key, "myplugin:switch_cookie");
+                    assert!(r.bool().unwrap(), "expected switch cookie payload");
+                    let payload = std::str::from_utf8(r.byte_array(5120).unwrap())
+                        .unwrap()
+                        .to_owned();
+                    ev_b.send(format!("cookie_cfg:cookie:{key}={payload}"))
+                        .unwrap();
+                    break;
+                }
+                other => panic!("cookie_cfg: unexpected config packet 0x{other:02X}"),
+            }
+        }
+
+        c.send(&Packet::new(0x03, vec![])).await.unwrap(); // Finish Configuration
+        assert_eq!(c.read().await.unwrap().id, 0x03); // Finish Ack
+
+        let mut w = Writer::new();
+        w.bytes(
+            &crate::component::Text::new()
+                .push("welcome to cookie_cfg", "white")
+                .encode(PROTO),
+        )
+        .bytes(&[0]);
+        c.send(&w.packet(0x6C)).await.unwrap();
+        let mut w = Writer::new();
+        w.varint(2)
+            .bytes(&[0x00])
+            .varint(1)
+            .varint(1)
+            .bytes(&[0x05])
+            .varint(0)
+            .string("spawn")
+            .varint(0);
+        c.send(&w.packet(0x11)).await.unwrap();
+        let _ = c.reader.read().await;
+    });
+
+    let (proxy_addr, _dir) = start_proxy(true, &[("a", a), ("cookie_cfg", b_addr)]).await;
+    let ids = crate::versions::ids(PROTO).unwrap();
+    let mut c = join(proxy_addr).await;
+
+    command(&mut c, "server cookie_cfg").await;
+    expect(&mut c, ids.play_cb_system_chat).await; // Connecting to cookie_cfg...
+    expect(&mut c, ids.play_cb_title_clear).await; // leftover cleanup
+    expect(&mut c, ids.play_cb_start_config).await; // seamless aborted -> normal reconfiguration!
+    c.send(&Packet::new(ids.play_sb_config_ack, vec![]))
+        .await
+        .unwrap();
+
+    // Buffered configuration packets are replayed to the client, ending with cfg_cb_cookie_request.
+    let srv_pkt = expect(&mut c, ids.cfg_cb_plugin).await;
+    let mut r = srv_pkt.reader();
+    assert_eq!(r.string(64).unwrap(), "sweep:server");
+    assert_eq!(r.remaining(), b"cookie_cfg");
+    expect(&mut c, ids.cfg_cb_registry).await;
+
+    let req = expect(&mut c, ids.cfg_cb_cookie_request.unwrap()).await;
+    assert_eq!(
+        req.reader().string(32767).unwrap(),
+        "myplugin:switch_cookie"
+    );
+    let mut resp = Writer::new();
+    resp.string("myplugin:switch_cookie")
+        .bool(true)
+        .byte_array(b"switch-payload-99");
+    c.send(&resp.packet(ids.cfg_sb_cookie_response.unwrap()))
+        .await
+        .unwrap();
+
+    expect(&mut c, ids.cfg_cb_finish).await;
+    c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+    let welcome = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&welcome.data, "welcome to cookie_cfg"));
+    expect(&mut c, ids.play_cb_commands).await;
+
+    loop {
+        if next_event(&mut ev).await == "cookie_cfg:cookie:myplugin:switch_cookie=switch-payload-99"
+        {
+            break;
+        }
+    }
+}

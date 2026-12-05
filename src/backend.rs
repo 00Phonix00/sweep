@@ -25,15 +25,55 @@ pub struct Player {
     pub floodgate: Option<crate::floodgate::FloodgateData>,
 }
 
-/// Connects to `addr` and completes the login phase.
-/// On success the backend is in the configuration state.
-pub async fn connect(cfg: &Config, addr: &str, player: &Player) -> Result<Conn> {
-    tokio::time::timeout(Duration::from_secs(10), connect_inner(cfg, addr, player))
-        .await
-        .map_err(|_| anyhow!("timed out"))?
+/// Handler for 1.20.5+ backend Login `CookieRequest` (`0x05`) packets.
+pub trait CookieFetcher: Send {
+    /// Returns either `Ok(Some(raw_response))` (verbatim `CookieResponse` payload:
+    /// `key + has_payload + optional bytes` to send back as Login `0x04`) or
+    /// `Ok(None)` to reply `false` ("no cookie") for `key`.
+    fn fetch(
+        &mut self,
+        key: String,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<u8>>>> + Send;
 }
 
-async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn> {
+struct NoCookies;
+
+impl CookieFetcher for NoCookies {
+    async fn fetch(&mut self, _key: String) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+
+/// Connects to `addr` and completes the login phase without forwarding cookie requests.
+/// On success the backend is in the configuration state.
+pub async fn connect(cfg: &Config, addr: &str, player: &Player) -> Result<Conn> {
+    connect_with_cookies(cfg, addr, player, NoCookies).await
+}
+
+/// Connects to `addr` and completes the login phase, delegating any 1.20.5+ Login
+/// `CookieRequest` (`0x05`) to `cookies`.
+///
+/// On success the backend is in the configuration state.
+pub async fn connect_with_cookies<C: CookieFetcher>(
+    cfg: &Config,
+    addr: &str,
+    player: &Player,
+    cookies: C,
+) -> Result<Conn> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        connect_inner(cfg, addr, player, cookies),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out"))?
+}
+
+async fn connect_inner<C: CookieFetcher>(
+    cfg: &Config,
+    addr: &str,
+    player: &Player,
+    mut cookies: C,
+) -> Result<Conn> {
     let stream = TcpStream::connect(addr)
         .await
         .context("connection refused")?;
@@ -95,11 +135,15 @@ async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn
                 conn.send(&resp.packet(0x02)).await?;
             }
             0x05 => {
-                // Cookie request (1.20.5+): we store no cookies.
+                // Cookie request (1.20.5+): forward to client when available, otherwise reply none.
                 let key = r.string(32767)?;
-                let mut resp = Writer::new();
-                resp.string(&key).bool(false);
-                conn.send(&resp.packet(0x04)).await?;
+                if let Some(raw_resp) = cookies.fetch(key.clone()).await? {
+                    conn.send(&Packet::new(0x04, raw_resp)).await?;
+                } else {
+                    let mut resp = Writer::new();
+                    resp.string(&key).bool(false);
+                    conn.send(&resp.packet(0x04)).await?;
+                }
             }
             _ => {}
         }

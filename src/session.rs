@@ -5519,6 +5519,7 @@ async fn login(
         leftovers: Leftovers::default(),
         settings_sent: false,
         pending_to_client: Vec::new(),
+        pending_from_client: VecDeque::new(),
         swallow_known_packs: false,
         play: packets::play_packets(protocol).map(|pp| PlayTables {
             pp,
@@ -5716,6 +5717,8 @@ struct Session<'a> {
     settings_sent: bool,
     /// Backend configuration packets to give the client once it re-enters configuration.
     pending_to_client: Vec<Packet>,
+    /// Client packets read while waiting for a cookie response during `open_backend`.
+    pending_from_client: VecDeque<RawPacket>,
     /// The backend already got a Known Packs answer from us; don't forward the client's.
     swallow_known_packs: bool,
     /// Packet tables for screen-free switching (None for versions minecraft-data lacks).
@@ -5884,6 +5887,49 @@ fn canonical_tags(data: &[u8]) -> Result<Vec<u8>> {
     Ok(w.0)
 }
 
+struct SessionCookieFetcher<'a> {
+    proxy: &'a Proxy,
+    ids: Ids,
+    can_forward: bool,
+    client: &'a mut PacketWriter,
+    client_rx: &'a mut mpsc::Receiver<RawPacket>,
+    pending_from_client: &'a mut VecDeque<RawPacket>,
+}
+
+impl backend::CookieFetcher for SessionCookieFetcher<'_> {
+    async fn fetch(&mut self, key: String) -> Result<Option<Vec<u8>>> {
+        if !self.can_forward || key == RESUME_COOKIE_KEY {
+            return Ok(None);
+        }
+        let req_id = self.ids.cfg_cb_cookie_request.unwrap();
+        let resp_id = self.ids.cfg_sb_cookie_response.unwrap();
+        let mut w = Writer::new();
+        w.string(&key);
+        let pkt = w.packet(req_id);
+        self.proxy.metrics.bytes(pkt.data.len() as u64, 0);
+        self.client.write(&pkt).await?;
+        loop {
+            let raw = self
+                .client_rx
+                .recv()
+                .await
+                .context("client disconnected while waiting for cookie response")?;
+            if raw.id == resp_id {
+                let p = raw.decode()?;
+                let resp_key = p.reader().string(32767)?;
+                if resp_key == key {
+                    return Ok(Some(p.data));
+                }
+                tracing::debug!(
+                    "ignoring unexpected cookie response for {resp_key:?} (expected {key:?})"
+                );
+            } else {
+                self.pending_from_client.push_back(raw);
+            }
+        }
+    }
+}
+
 impl Session<'_> {
     async fn run(&mut self) -> Result<()> {
         let cfg = self.proxy.cfg();
@@ -5979,6 +6025,11 @@ impl Session<'_> {
         }
 
         loop {
+            while let Some(p) = self.pending_from_client.pop_front() {
+                if let Flow::Stop = self.on_client(p).await? {
+                    return Ok(());
+                }
+            }
             let switching = self.state == State::Switching;
             let in_limbo_play =
                 self.backend.is_none() && self.in_limbo.is_some() && self.state == State::Play;
@@ -7920,10 +7971,20 @@ impl Session<'_> {
         Ok(false)
     }
 
-    async fn open_backend(&self, name: &str) -> Result<Backend> {
+    async fn open_backend(&mut self, name: &str) -> Result<Backend> {
         let cfg = self.proxy.cfg();
         let addr = cfg.servers.get(name).context("unknown server")?;
-        let conn = backend::connect(&cfg, addr, &self.player).await?;
+        let fetcher = SessionCookieFetcher {
+            proxy: self.proxy,
+            ids: self.ids,
+            can_forward: self.state == State::Config
+                && self.ids.cfg_cb_cookie_request.is_some()
+                && self.ids.cfg_sb_cookie_response.is_some(),
+            client: &mut self.client,
+            client_rx: &mut self.client_rx,
+            pending_from_client: &mut self.pending_from_client,
+        };
+        let conn = backend::connect_with_cookies(&cfg, addr, &self.player, fetcher).await?;
         let Conn { reader, writer } = conn;
         let (task, rx) = spawn_reader(reader, play_read_timeout(&cfg));
         Ok(Backend {
@@ -8042,11 +8103,20 @@ impl Session<'_> {
                 buffered.push(p);
             } else if Some(p.id) == ids.cfg_cb_cookie_request {
                 let key = p.reader().string(32767)?;
-                let mut resp = Writer::new();
-                resp.string(&key).bool(false);
-                let _ = w
-                    .write(&resp.packet(ids.cfg_sb_cookie_response.unwrap()))
-                    .await;
+                if key == RESUME_COOKIE_KEY {
+                    let mut resp = Writer::new();
+                    resp.string(&key).bool(false);
+                    let _ = w
+                        .write(&resp.packet(ids.cfg_sb_cookie_response.unwrap()))
+                        .await;
+                } else {
+                    // Needs the player to answer: let the real client handle the configuration.
+                    tracing::debug!("seamless: backend requested cookie {key:?}, falling back");
+                    self.pending_capture = captured;
+                    self.dimension_heights.extend(new_heights);
+                    buffered.push(p);
+                    return Ok(Seamless::Fallback(buffered));
+                }
             } else if p.id == ids.cfg_cb_finish {
                 self.pending_capture = captured;
                 if !new_heights.is_empty() {

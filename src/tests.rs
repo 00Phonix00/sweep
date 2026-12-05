@@ -9485,3 +9485,215 @@ async fn play_read_timeout_closes_silent_session() {
         "expected silent connection to be closed by read_timeout_secs, got {res:?}"
     );
 }
+
+#[tokio::test]
+async fn play_passthrough_preserves_compressed_frames_and_inspects_handled_packets() {
+    use std::io::Write as _;
+    use flate2::{Compression, write::ZlibEncoder};
+    use crate::protocol::write_varint;
+
+    fn encode_level9_frame(pkt_id: i32, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(payload.len() + 5);
+        write_varint(&mut body, pkt_id);
+        body.extend_from_slice(payload);
+        let mut inner = Vec::new();
+        write_varint(&mut inner, body.len() as i32);
+        let mut enc = ZlibEncoder::new(inner, Compression::best());
+        enc.write_all(&body).unwrap();
+        let inner = enc.finish().unwrap();
+        let mut wire = Vec::new();
+        write_varint(&mut wire, inner.len() as i32);
+        wire.extend_from_slice(&inner);
+        wire
+    }
+
+    let ids = crate::versions::ids(PROTO).unwrap();
+
+    // Uninspected Play packet IDs on 1.21.1 (767):
+    // 0x64 (update_time / uninspected cb) and 0x00 (bundle_delimiter, 0-byte payload).
+    let cb_uninspected_id = 0x64;
+    let cb_uninspected_payload: Vec<u8> = (0..2048).map(|i| ((i * 5 + 3) & 0xff) as u8).collect();
+    let cb_uninspected_wire = encode_level9_frame(cb_uninspected_id, &cb_uninspected_payload);
+
+    let mut chunk_payload = Vec::with_capacity(2056);
+    chunk_payload.extend_from_slice(&5i32.to_be_bytes());
+    chunk_payload.extend_from_slice(&(-3i32).to_be_bytes());
+    chunk_payload.extend((0..2048).map(|i| ((i / 8) ^ (i % 13)) as u8));
+    let chunk_wire = encode_level9_frame(ids.play_cb_map_chunk, &chunk_payload);
+
+    // Uninspected serverbound Play packet ID (e.g. 0x36 swing_arm / generic sb).
+    let sb_uninspected_id = 0x36;
+    let sb_uninspected_payload: Vec<u8> = (0..2048).map(|i| ((i * 11 + 1) & 0xff) as u8).collect();
+    let sb_uninspected_wire = encode_level9_frame(sb_uninspected_id, &sb_uninspected_payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap().to_string();
+
+    let (sb_wire_tx, mut sb_wire_rx) = mpsc::channel::<Vec<u8>>(1);
+    let cb_wire_clone = cb_uninspected_wire.clone();
+    let chunk_wire_clone = chunk_wire.clone();
+
+    tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut c = Conn::new(s);
+        let _hs = c.read().await.unwrap();
+        let _start = c.read().await.unwrap();
+
+        // Match the proxy's client-side compression threshold (64 in test config).
+        let mut w = Writer::new();
+        w.varint(64);
+        c.send(&w.packet(0x03)).await.unwrap();
+        c.set_compression(64);
+
+        c.send(&Packet::new(0x02, vec![])).await.unwrap(); // Login Success
+        assert_eq!(c.read().await.unwrap().id, 0x03); // Login Ack
+
+        // Config -> Play
+        c.send(&Packet::new(ids.cfg_cb_finish, vec![])).await.unwrap();
+        loop {
+            let p = c.read().await.unwrap();
+            if p.id == ids.cfg_sb_finish_ack {
+                break;
+            }
+        }
+
+        // Send Play Login first (clears awaiting_login).
+        let mut login = Writer::new();
+        login
+            .bytes(&1i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:overworld")
+            .varint(20)
+            .varint(10)
+            .varint(10)
+            .bool(false)
+            .bool(true)
+            .bool(false)
+            .varint(0)
+            .string("minecraft:overworld")
+            .bytes(&0i64.to_be_bytes())
+            .bytes(&[0u8]);
+        c.send(&login.packet(ids.play_cb_login)).await.unwrap();
+
+        // Send minimal command tree so client can_receive_chat = true.
+        c.send(&Packet::new(ids.play_cb_commands, vec![1, 0, 0, 0]))
+            .await
+            .unwrap();
+
+        // 1. Send level-9 compressed uninspected packet directly on the wire.
+        c.writer.write_raw_test_bytes(&cb_wire_clone).await;
+        // 2. Send level-9 compressed chunk packet directly on the wire.
+        c.writer.write_raw_test_bytes(&chunk_wire_clone).await;
+        // 3. Send zero-length bundle delimiter packet (id 0x00).
+        c.send(&Packet::new(0x00, vec![])).await.unwrap();
+        // 4. Send inspected keepalive packet.
+        c.send(&Packet::new(
+            ids.play_cb_keepalive,
+            0x1122_3344_5566_7788i64.to_be_bytes().to_vec(),
+        ))
+        .await
+        .unwrap();
+
+        // Read client's keepalive ack and level-9 compressed uninspected serverbound packet.
+        let ka = c.read().await.unwrap();
+        assert_eq!(ka.id, ids.play_sb_keepalive);
+        assert_eq!(ka.data, 0x1122_3344_5566_7788i64.to_be_bytes());
+
+        let sb_raw = c.reader.read_raw().await.unwrap().unwrap();
+        assert_eq!(sb_raw.id, sb_uninspected_id);
+        let _ = sb_wire_tx.send(sb_raw.raw_frame().to_vec()).await;
+        // Keep the backend connection alive while the client finishes testing `/server`.
+        let _ = c.read().await;
+    });
+
+    let (addr, _proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            try_servers: Some(vec!["a".into()]),
+            ..Default::default()
+        },
+        &[("a", backend_addr)],
+    )
+    .await;
+
+    let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("PassUser").uuid(&uuid::Uuid::from_u128(42));
+    c.send(&w.packet(0x00)).await.unwrap();
+
+    // Expect Set Compression (64) and Login Success.
+    let comp = expect(&mut c, 0x03).await;
+    let thresh = comp.reader().varint().unwrap();
+    assert_eq!(thresh, 64);
+    c.set_compression(thresh);
+    let _ls = expect(&mut c, 0x02).await;
+    c.send(&Packet::new(0x03, vec![])).await.unwrap();
+
+    // Config -> Play
+    let _fin = read_until(&mut c, ids.cfg_cb_finish).await;
+    c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+    let _login = read_until(&mut c, ids.play_cb_login).await;
+    let _cmds = read_until(&mut c, ids.play_cb_commands).await;
+
+    // 1. Verify uninspected large packet arrived with EXACT level-9 wire bytes!
+    let got_uninspected = tokio::time::timeout(Duration::from_secs(5), c.reader.read_raw())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_uninspected.id, cb_uninspected_id);
+    assert_eq!(
+        got_uninspected.raw_frame(),
+        &cb_uninspected_wire[..],
+        "uninspected Play packet must pass through without recompression"
+    );
+
+    // 2. Verify chunk packet arrived with EXACT level-9 wire bytes!
+    let got_chunk = tokio::time::timeout(Duration::from_secs(5), c.reader.read_raw())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_chunk.id, ids.play_cb_map_chunk);
+    assert_eq!(
+        got_chunk.raw_frame(),
+        &chunk_wire[..],
+        "chunk packet must pass through without full decompress/recompress"
+    );
+
+    // 3. Verify zero-length bundle delimiter arrived intact.
+    let got_bundle = expect(&mut c, 0x00).await;
+    assert!(got_bundle.data.is_empty());
+
+    // 4. Verify inspected keepalive arrived and reply to it.
+    let got_ka = expect(&mut c, ids.play_cb_keepalive).await;
+    assert_eq!(got_ka.data, 0x1122_3344_5566_7788i64.to_be_bytes());
+    c.send(&Packet::new(ids.play_sb_keepalive, got_ka.data))
+        .await
+        .unwrap();
+
+    // 5. Send level-9 compressed uninspected serverbound packet and verify backend got exact wire bytes!
+    c.writer.write_raw_test_bytes(&sb_uninspected_wire).await;
+    let got_sb_wire = tokio::time::timeout(Duration::from_secs(5), sb_wire_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        got_sb_wire, sb_uninspected_wire,
+        "serverbound uninspected Play packet must pass through without recompression"
+    );
+
+    // 6. Verify inspected proxy command `/server` still gets intercepted by Sweep!
+    let mut w = Writer::new();
+    w.string("server");
+    c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    let reply = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&reply.data, "a"));
+}

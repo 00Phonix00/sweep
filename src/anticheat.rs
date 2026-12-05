@@ -507,9 +507,31 @@ impl AntiCheatState {
         let prev_on_ground = self.on_ground;
         let Some((x, y, z)) = mv.pos else {
             self.on_ground = mv.on_ground;
-            if mv.on_ground {
+            if in_grace || self.is_exempt_flight() || mv.on_ground {
                 self.air_ticks = 0;
                 self.hover_ticks = 0;
+                if in_grace || self.is_exempt_flight() {
+                    self.nofall_ticks = 0;
+                }
+                return None;
+            }
+            // Stationary mid-air hover (client sends MoveGround/MoveRot with on_ground = false).
+            if cfg.fly {
+                self.air_ticks = self.air_ticks.saturating_add(1);
+                if self.air_ticks > 10 {
+                    self.hover_ticks = self.hover_ticks.saturating_add(1);
+                    if self.hover_ticks >= 4 {
+                        return Some(self.flag(
+                            cfg,
+                            "fly",
+                            format!(
+                                "stationary hover air_ticks={} hover_ticks={}",
+                                self.air_ticks, self.hover_ticks
+                            ),
+                            2,
+                        ));
+                    }
+                }
             }
             return None;
         };
@@ -584,28 +606,38 @@ impl AntiCheatState {
             ));
         }
 
-        // 5. Fly check: sustained airborne hovering or climbing without descent.
+        // 5. Fly check: sustained airborne hovering, climbing, anti-kick bobbing, or ground-spoofed vertical climb.
         if cfg.fly {
             if mv.on_ground {
                 self.air_ticks = 0;
                 self.hover_ticks = 0;
+                if prev_on_ground && dy > 0.65 {
+                    return Some(self.flag(
+                        cfg,
+                        "fly",
+                        format!("ground-spoofed vertical climb (dy={dy:.3})"),
+                        2,
+                    ));
+                }
             } else {
                 self.air_ticks = self.air_ticks.saturating_add(1);
-                if self.air_ticks > 12 && dy >= -0.05 {
+                if self.air_ticks > 8 && dy > 0.05 {
+                    self.hover_ticks = self.hover_ticks.saturating_add(2);
+                } else if self.air_ticks > 10 && dy >= -0.10 {
                     self.hover_ticks = self.hover_ticks.saturating_add(1);
-                    if self.hover_ticks >= 6 {
-                        return Some(self.flag(
-                            cfg,
-                            "fly",
-                            format!(
-                                "air_ticks={} hover_ticks={} dy={dy:.3}",
-                                self.air_ticks, self.hover_ticks
-                            ),
-                            2,
-                        ));
-                    }
                 } else {
                     self.hover_ticks = self.hover_ticks.saturating_sub(1);
+                }
+                if self.hover_ticks >= 4 {
+                    return Some(self.flag(
+                        cfg,
+                        "fly",
+                        format!(
+                            "air_ticks={} hover_ticks={} dy={dy:.3}",
+                            self.air_ticks, self.hover_ticks
+                        ),
+                        2,
+                    ));
                 }
             }
         }
@@ -1056,5 +1088,83 @@ mod tests {
         let parsed = parse_cb_position(&modern, p::V1_21_2).unwrap();
         assert_eq!((parsed.x, parsed.y, parsed.z), (12.5, 64.0, 3.5));
         assert!(parsed.rel_x && !parsed.rel_y && parsed.rel_z);
+    }
+
+    #[test]
+    fn flags_stationary_hover_antikick_bobbing_and_ground_spoof_climb() {
+        let cfg = enabled_cfg();
+        let base = Instant::now();
+        let after_grace = base + Duration::from_secs(5);
+
+        // 1. Stationary mid-air hover (MoveGround with pos=None, on_ground=false)
+        let mut ac = AntiCheatState::new(base);
+        let mut flagged = false;
+        for i in 0..16u64 {
+            let t = after_grace + Duration::from_millis(50 * i);
+            if let Some(v) = ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: None,
+                    rot: None,
+                    on_ground: false,
+                },
+                t,
+            ) {
+                assert_eq!(v.check, "fly");
+                flagged = true;
+                break;
+            }
+        }
+        assert!(flagged, "stationary mid-air hover should flag fly");
+
+        // 2. Anti-kick slow-glide bobbing (dy = -0.07)
+        let mut ac = AntiCheatState::new(base);
+        let mut y = 80.0;
+        let mut flagged = false;
+        for i in 0..18u64 {
+            let t = after_grace + Duration::from_millis(50 * i);
+            y -= 0.07;
+            if let Some(v) = ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, y, 0.0)),
+                    rot: None,
+                    on_ground: false,
+                },
+                t,
+            ) {
+                assert_eq!(v.check, "fly");
+                flagged = true;
+                break;
+            }
+        }
+        assert!(flagged, "anti-kick slow-glide fly should flag fly");
+
+        // 3. Ground-spoofed vertical climb (on_ground = true, dy = 0.8)
+        let mut ac = AntiCheatState::new(base);
+        assert!(
+            ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: None,
+                    on_ground: true,
+                },
+                after_grace,
+            )
+            .is_none()
+        );
+        let v = ac
+            .check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.8, 0.0)),
+                    rot: None,
+                    on_ground: true,
+                },
+                after_grace + Duration::from_millis(50),
+            )
+            .expect("ground-spoofed climb should flag fly");
+        assert_eq!(v.check, "fly");
     }
 }

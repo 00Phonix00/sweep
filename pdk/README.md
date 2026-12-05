@@ -1,6 +1,6 @@
 # sweep-pdk
 
-Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.5, see `../docs/plugins.md`).
+Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.6, see `../docs/plugins.md`).
 
 ## Setup
 
@@ -137,6 +137,12 @@ fn on_player_connected(player: &str, server: &str) {
 - **Server list:** subscribe to `EventKind::ServerList`, match `Event::ServerList { address, protocol, host }`, and answer with `Response::server_list(ServerListResponse::new().motd(...).online(...).max(...).players([...]).version_name(...).version_protocol(-1).favicon(...))`.
 - **Chat control and filtered messages:** cancel `Event::Chat` with `Response::cancel_chat()` or `Response::cancel_chat_with("&cMuted")`, and broadcast filtered messages with `sweep_pdk::message_server(server, text)`, `sweep_pdk::message_permission(perm, text)`, or `sweep_pdk::message_with(text, &MessageFilter::new()...)`.
 - **Name tags:** set `"*"` defaults or per-player overrides with `sweep_pdk::nametag(&[NameTagUpdate::new("*").prefix("%prefix%").suffix("%suffix%").color(NameTagColor::Red)])`.
+
+## API 1.6 features
+
+- **Proxy-side NPCs:** build fake player entities with `Npc::new(id, server).world(...).position(x, y, z).rotation(yaw, pitch).skin_player("Notch").hologram([...]).look_at_players(true)`, spawn or replace them with `sweep_pdk::npc_create(&npc)`, update them in place with `sweep_pdk::npc_update(&NpcUpdate::new(id).hologram([...]))`, remove with `sweep_pdk::npc_remove(id)`, and list with `sweep_pdk::npc_list()`.
+- **NPC clicks:** subscribe to `EventKind::NpcClick` and match `Event::NpcClick { player, id, click, sneaking }` (`NpcClick::Left` / `NpcClick::Right`).
+- **Player position:** query a player's current server, dimension, coordinates, and look angles with `sweep_pdk::player_position(&player.uuid)`.
 
 ## Building and Installing
 

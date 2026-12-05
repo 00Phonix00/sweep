@@ -8,8 +8,12 @@ the operations below, and each call has a time and memory limit.
 Any language that compiles to `wasm32-unknown-unknown` works. For Rust there is a small
 kit, `sweep-pdk` (in `pdk/`), that hides the details on this page.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.5**).
-All features marked **added in 1.1**, **1.2**, **1.3**, **1.4** or **1.5** are optional; existing ABI 1 plugins keep working unchanged.
+For TypeScript (via [AssemblyScript](https://www.assemblyscript.org/)), there is also a
+plugin kit, `@sweep/pdk` (in `pdk-ts/`), providing typed events, responses, and host
+helpers for this ABI.
+
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.6**).
+All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5** or **1.6** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -122,6 +126,7 @@ file names and the **first** one that sets a field wins.
 | `gui_click` *(added in 1.4)* | `player`, `id`, `slot`, `click` (`"left"`, `"right"`, `"shift_left"`, `"shift_right"`, `"middle"`, `"number_key"`, `"offhand_swap"`, `"double"`, `"drop"`, `"drop_all"`), `key` (`0`–`8`, present only for `"number_key"`) | none |
 | `gui_close` *(added in 1.4)* | `player`, `id`, `reason` (`"player"`, `"replaced"`, or `"switch"`) | none |
 | `server_list` *(added in 1.5)* | `address`, `protocol`, `host` (lowercased virtual host without port) | `{"motd": "...", "online": N, "max": N, "players": [...], "version_name": "...", "version_protocol": -1, "favicon": "data:image/png;base64,..."}` (all fields optional). See [Server list](#server-list-added-in-15). |
+| `npc_click` *(added in 1.6)* | `player`, `id`, `click` (`"left"` or `"right"`), `sneaking` (boolean) | none |
 
 Notes on events:
 
@@ -145,6 +150,9 @@ Notes on events:
   open menu, provided it lists `"gui_click"` / `"gui_close"` in `events`. `gui_close` is
   not sent on disconnect (`disconnect` covers it) or when the plugin itself calls
   `gui_close`.
+- `npc_click` *(added in 1.6)* is sent only to the plugin that owns the NPC, provided it
+  lists `"npc_click"` in `events`. Right clicks fire once per click (main hand only), and
+  clicks on proxy NPCs are never forwarded to the backend.
 
 ## Operations (`host_call` request)
 
@@ -182,6 +190,11 @@ Every request has an `"op"` field.
 | `{"op": "gui_set", "player": "Notch", "id": "main", "items": [...]}` *(added in 1.4)* | `{"ok": true}` (`false` if the player has no open menu with `id` owned by this plugin). See below. |
 | `{"op": "gui_close", "player": "Notch", "id": "main"}` *(added in 1.4)* | `{"ok": true}` (`false` if the player has no open menu with `id` owned by this plugin). See below. |
 | `{"op": "nametag", "updates": [...]}` *(added in 1.5)* | `{"ok": true, "updated": N}` (N = updates whose player is online). See [Name tags](#name-tags-added-in-15). |
+| `{"op": "npc_create", "id": "survival", "server": "lobby", "world": "minecraft:overworld", "x": 0.5, "y": 65.0, "z": 3.5, "yaw": 180, "pitch": 0, ...}` *(added in 1.6)* | `{"ok": true}` (replaces any existing NPC with the same `id` owned by this plugin). See [NPCs](#npcs-added-in-16). |
+| `{"op": "npc_update", "id": "survival", ...}` *(added in 1.6)* | `{"ok": true}` (`false` if no NPC with that `id` belongs to this plugin). Updates any `npc_create` field except `server` and `world`. See below. |
+| `{"op": "npc_remove", "id": "survival"}` *(added in 1.6)* | `{"ok": true}` (`false` if no NPC with that `id` belongs to this plugin). |
+| `{"op": "npc_list"}` *(added in 1.6)* | array of NPC objects owned by this plugin. |
+| `{"op": "player_position", "player": "Notch"}` *(added in 1.6)* | `{"server": "lobby", "world": "minecraft:overworld", "x": ..., "y": ..., "z": ..., "yaw": ..., "pitch": ...}` or `null` (offline, not in play, or position not known yet). |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -533,6 +546,58 @@ is unset):
   proxy team). Sweep strips those players from backend team `add` / `join` packets so
   backend teams that include the player are **overridden**—meaning any backend team
   collision or visibility rules no longer apply to them.
+
+## NPCs *(added in 1.6)*
+
+Proxy-side NPCs are fake player entities that Sweep adds directly to clients' worlds. They
+can display a player skin and floating hologram text above their head, turn to look at
+nearby players, and report clicks back to the owning plugin. Because Sweep spawns and
+intercepts them at the proxy layer, the backend server never knows they exist.
+
+```json
+{"op": "npc_create", "id": "survival", "server": "lobby", "world": "minecraft:overworld",
+ "x": 0.5, "y": 65.0, "z": 3.5, "yaw": 180.0, "pitch": 0.0,
+ "skin_player": "Notch", "hologram": ["&bSurvival", "&7Click to play"],
+ "look_at_players": true}
+```
+
+- **IDs and limits:** `id` is scoped to each plugin (up to 64 characters; two plugins may
+  both use `"guide"`). Calling `npc_create` with an existing `id` owned by the same plugin
+  replaces it. Each plugin may create up to **256** NPCs.
+- **Server and world visibility:** each NPC belongs to one backend `server`. `world` is
+  optional and matches the dimension name from the Login/Respawn packet (for example
+  `"minecraft:overworld"`, `"minecraft:the_nether"`, `"minecraft:the_end"`); omitting
+  `world` (or passing `null`) shows the NPC in every world on that server. Sweep
+  automatically spawns and respawns visible NPCs across server joins, seamless world
+  swaps, and client respawns.
+- **Skins:** optional (defaults to Steve/Alex). Provide either:
+  - `"skin": {"value": "...", "signature": "..."}`: a Mojang-signed `textures` property.
+    Minecraft clients ignore unsigned player skins, so `signature` is required.
+  - `"skin_player": "Notch"`: if that player is currently online on Sweep with signed
+    textures (online mode), Sweep uses them immediately; otherwise Sweep fetches the
+    signed skin from Mojang in the background, caches it in memory for **6 hours** (up to
+    **512** entries), and respawns the NPC once resolved (keeping the default skin on
+    failure).
+- **Holograms:** optional array of up to **8** lines rendered above the NPC (`&` color
+  codes; `\n` is not allowed inside a line). Hologram text is static—use `npc_update` to
+  refresh dynamic counters.
+- **Per-viewer look-at:** `look_at_players` (`true` by default) turns the NPC's head
+  toward each viewer within **8 blocks** independently—every player sees the NPC looking at
+  *them* when nearby, and returning to its configured `yaw` and `pitch` when further away.
+- **Updating and removing:** `npc_update` accepts `id` and any `npc_create` field except
+  `server` and `world` (returning `{"ok": false}` for an unknown `id`). `npc_remove`
+  despawns and deletes the NPC; `npc_list` returns this plugin's NPCs.
+- **Clicks (`npc_click`):** delivered **only** to the plugin that owns the NPC, and never
+  forwarded to the backend server. `click` is `"left"` (attack) or `"right"` (main-hand
+  interact, reported once per click; offhand and duplicate `interact_at` packets are
+  ignored), along with `"sneaking"`.
+- **Player position (`player_position`):** `{"op": "player_position", "player": "Notch"}`
+  returns `{"server", "world", "x", "y", "z", "yaw", "pitch"}` from tracked client
+  movement, or `null` if the player is offline, not in play, or has not reported a
+  position yet—useful for `/npc create` commands at the sender's location.
+- **Client version support:** NPCs work on Minecraft **1.20.2–26.1** (protocols 764–775).
+  Minecraft **26.2** (protocol 776) is not supported yet: NPCs are not shown to 26.2
+  clients, though `npc_*` operations still succeed.
 
 ## Limits
 

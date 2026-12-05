@@ -61,6 +61,11 @@ mod id {
     pub const PLAY_CONTAINER_CLOSE: i32 = 0x11;
     pub const PLAY_SB_CONTAINER_CLICK: i32 = 0x11;
     pub const PLAY_SB_CONTAINER_CLOSE: i32 = 0x12;
+    pub const PLAY_SPAWN_ENTITY: i32 = 0x01;
+    pub const PLAY_ENTITY_METADATA: i32 = 0x61;
+    pub const PLAY_HEAD_ROTATION: i32 = 0x51;
+    pub const PLAY_SB_INTERACT: i32 = 0x19;
+    pub const PLAY_SB_MOVE_POS: i32 = 0x1D;
 }
 
 /// Pulls every `text` string out of an NBT text component.
@@ -187,7 +192,33 @@ async fn main() -> Result<()> {
                         }
                         id::PLAY_MAP_CHUNK => chunks += 1,
                         id::PLAY_UNLOAD_CHUNK => unloads += 1,
-                        id::PLAY_ENTITY_DESTROY => destroys += 1,
+                        id::PLAY_ENTITY_DESTROY => {
+                            destroys += 1;
+                            let mut r = p.reader();
+                            let n = r.varint()?;
+                            let ids: Vec<i32> = (0..n).map(|_| r.varint()).collect::<Result<_, _>>()?;
+                            if ids.iter().any(|&e| e >= 0x7E00_0000) { log(format!("REMOVE ENTITIES {ids:x?}")); }
+                        }
+                        id::PLAY_SPAWN_ENTITY => {
+                            let mut r = p.reader();
+                            let eid = r.varint()?;
+                            if eid >= 0x7E00_0000 {
+                                r.bytes(16)?;
+                                let kind = r.varint()?;
+                                let f = |b: &[u8]| f64::from_be_bytes(b.try_into().unwrap());
+                                let (x, y, z) = (f(r.bytes(8)?), f(r.bytes(8)?), f(r.bytes(8)?));
+                                log(format!("SPAWN entity {eid:#x} type {kind} at {x} {y} {z}"));
+                            }
+                        }
+                        id::PLAY_ENTITY_METADATA => {
+                            let eid = p.reader().varint()?;
+                            if eid >= 0x7E00_0000 { log(format!("METADATA entity {eid:#x} ({} bytes) {}", p.data.len(), nbt_text(&p.data))); }
+                        }
+                        id::PLAY_HEAD_ROTATION => {
+                            let mut r = p.reader();
+                            let eid = r.varint()?;
+                            if eid >= 0x7E00_0000 { log(format!("HEAD ROTATION entity {eid:#x} yaw byte {}", r.bytes(1)?[0] as i8)); }
+                        }
                         id::PLAY_ENTITY_STATUS => {
                             let eid = i32::from_be_bytes(p.data[..4].try_into()?);
                             if Some(eid) == my_id { self_status += 1 } else { other_status += 1 }
@@ -281,6 +312,23 @@ async fn main() -> Result<()> {
                     // Unsigned chat (offline-mode bot): no signature, nothing acknowledged.
                     w.string(text).bytes(&now.to_be_bytes()).bytes(&0i64.to_be_bytes()).bool(false).varint(0).bytes(&[0, 0, 0, 0]);
                     writer.write(&w.packet(id::PLAY_SB_CHAT)).await?;
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                } else if let Some(spec) = s.strip_prefix("move:") {
+                    // move:<x>:<y>:<z> (position only, on ground)
+                    let v: Vec<f64> = spec.split(':').map(|x| x.parse()).collect::<Result<_, _>>()?;
+                    log(format!("> move {v:?}"));
+                    let mut w = Writer::new();
+                    for c in &v { w.bytes(&c.to_be_bytes()); }
+                    w.bytes(&[1]);
+                    writer.write(&w.packet(id::PLAY_SB_MOVE_POS)).await?;
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                } else if let Some(spec) = s.strip_prefix("use:").map(|e| (e, false)).or_else(|| s.strip_prefix("hit:").map(|e| (e, true))) {
+                    // use:<entity id> (right click) / hit:<entity id> (left click); ids may be 0x hex
+                    let eid = match spec.0.strip_prefix("0x") { Some(h) => i32::from_str_radix(h, 16)?, None => spec.0.parse()? };
+                    log(format!("> {} entity {eid:#x}", if spec.1 { "hit" } else { "use" }));
+                    let mut w = Writer::new();
+                    if spec.1 { w.varint(eid).varint(1).bool(false); } else { w.varint(eid).varint(0).varint(0).bool(false); }
+                    writer.write(&w.packet(id::PLAY_SB_INTERACT)).await?;
                     next = tokio::time::Instant::now() + Duration::from_secs(1);
                 } else if s == "close" {
                     log("> close menu".into());

@@ -1,6 +1,6 @@
 # Example Plugins
 
-The `plugin-examples/` directory contains eight working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm`, `plugin-tab.wasm`, `plugin-antivpn.wasm`, `plugin-selector.wasm`, `plugin-chat.wasm` and `plugin-motd.wasm`) are also attached to GitHub Releases.
+The `plugin-examples/` directory contains nine working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm`, `plugin-tab.wasm`, `plugin-antivpn.wasm`, `plugin-selector.wasm`, `plugin-chat.wasm`, `plugin-motd.wasm` and `plugin-npcs.wasm`) are also attached to GitHub Releases.
 
 ## Welcome (`plugin-examples/welcome`)
 
@@ -77,6 +77,15 @@ Provides rotating or random 2-line MOTDs, customizable hover lines, per-virtual-
 - Answers `server_list` pings with sequential (`rotate`) or `random` 2-line MOTDs, custom `players` hover lines (`{online}`, `{max}`, `{host}`), optional `[hosts."..."]` overrides, and optional `fake_max_offset` (`max = online + N`).
 - Registers `/motd reload` (permission `motd.admin`).
 - See [MOTD Plugin](./plugins-motd.md) for configuration and command details.
+
+## NPCs (`plugin-examples/npcs`)
+
+Spawns proxy-side NPCs with dynamic holograms, player-tracking heads, click actions, and in-game `/npc` management from `plugins/npcs.toml` and `plugins/npcs.data.json` (plugin API 1.6).
+
+- Subscribes to `Connected`, `Disconnect`, `NpcClick`, `Timer`, `Command`, and `TabComplete`, and enables `"console": true` in its manifest.
+- Merges `[npc.<id>]` entries from `plugins/npcs.toml` with in-game creations and skin changes persisted via `data_set`, refreshes holograms using `{players}` / `{status}` every 5 seconds (`npc_update` only when changed), and dispatches `server`, `message`, or `command` actions on `npc_click` with a 1-second per-player cooldown.
+- Registers `/npc create`, `/npc remove`, `/npc list`, `/npc skin`, and `/npc reload` (permission `npcs.admin`).
+- See [NPCs Plugin](./plugins-npcs.md) for configuration, action, and command details.
 
 ## Building the Examples
 

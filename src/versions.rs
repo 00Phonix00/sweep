@@ -111,6 +111,18 @@ pub struct Ids {
     pub play_cb_container_close: i32,
     pub play_sb_container_click: i32,
     pub play_sb_container_close: i32,
+
+    // Proxy-side NPCs (plugin API 1.6).
+    pub play_cb_spawn_entity: i32,
+    pub play_cb_entity_metadata: i32,
+    pub play_cb_remove_entities: i32,
+    pub play_cb_head_rotation: i32,
+    pub play_cb_entity_rotation: i32,
+    pub play_cb_entity_teleport: i32,
+    pub play_sb_interact: i32,
+    pub play_sb_attack: Option<i32>,
+    pub play_sb_move_pos: i32,
+    pub play_sb_move_pos_rot: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -498,6 +510,100 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x13),
             ],
         ),
+
+        play_cb_spawn_entity: 0x01,
+        play_cb_entity_metadata: pick(
+            pr,
+            &[
+                (V1_20_2, 0x54),
+                (V1_20_3, 0x56),
+                (V1_20_5, 0x58),
+                (V1_21_2, 0x5D),
+                (V1_21_5, 0x5C),
+                (V1_21_9, 0x61),
+                (V26_1, 0x63),
+            ],
+        ),
+        play_cb_remove_entities: pick(
+            pr,
+            &[
+                (V1_20_2, 0x40),
+                (V1_20_5, 0x42),
+                (V1_21_2, 0x47),
+                (V1_21_5, 0x46),
+                (V1_21_9, 0x4B),
+                (V26_1, 0x4D),
+            ],
+        ),
+        play_cb_head_rotation: pick(
+            pr,
+            &[
+                (V1_20_2, 0x44),
+                (V1_20_3, 0x46),
+                (V1_20_5, 0x48),
+                (V1_21_2, 0x4D),
+                (V1_21_5, 0x4C),
+                (V1_21_9, 0x51),
+                (V26_1, 0x53),
+            ],
+        ),
+        play_cb_entity_rotation: pick(
+            pr,
+            &[
+                (V1_20_2, 0x2E),
+                (V1_20_5, 0x30),
+                (V1_21_2, 0x32),
+                (V1_21_5, 0x31),
+                (V1_21_9, 0x36),
+                (V26_1, 0x38),
+            ],
+        ),
+        play_cb_entity_teleport: pick(
+            pr,
+            &[
+                (V1_20_2, 0x6B),
+                (V1_20_3, 0x6D),
+                (V1_20_5, 0x70),
+                (V1_21_2, 0x77),
+                (V1_21_5, 0x76),
+                (V1_21_9, 0x7B),
+                (V26_1, 0x7D),
+            ],
+        ),
+        play_sb_interact: pick(
+            pr,
+            &[
+                (V1_20_2, 0x12),
+                (V1_20_3, 0x13),
+                (V1_20_5, 0x16),
+                (V1_21_2, 0x18),
+                (V1_21_6, 0x19),
+                (V26_1, 0x1A),
+            ],
+        ),
+        play_sb_attack: (pr >= V26_1).then_some(0x01),
+        play_sb_move_pos: pick(
+            pr,
+            &[
+                (V1_20_2, 0x16),
+                (V1_20_3, 0x17),
+                (V1_20_5, 0x1A),
+                (V1_21_2, 0x1C),
+                (V1_21_6, 0x1D),
+                (V26_1, 0x1E),
+            ],
+        ),
+        play_sb_move_pos_rot: pick(
+            pr,
+            &[
+                (V1_20_2, 0x17),
+                (V1_20_3, 0x18),
+                (V1_20_5, 0x1B),
+                (V1_21_2, 0x1D),
+                (V1_21_6, 0x1E),
+                (V26_1, 0x1F),
+            ],
+        ),
     })
 }
 
@@ -548,6 +654,16 @@ mod tests {
         assert_eq!(v.play_cb_container_close, 0x12);
         assert_eq!(v.play_sb_container_click, 0x0D);
         assert_eq!(v.play_sb_container_close, 0x0E);
+        assert_eq!(v.play_cb_spawn_entity, 0x01);
+        assert_eq!(v.play_cb_entity_metadata, 0x54);
+        assert_eq!(v.play_cb_remove_entities, 0x40);
+        assert_eq!(v.play_cb_head_rotation, 0x44);
+        assert_eq!(v.play_cb_entity_rotation, 0x2E);
+        assert_eq!(v.play_cb_entity_teleport, 0x6B);
+        assert_eq!(v.play_sb_interact, 0x12);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x16);
+        assert_eq!(v.play_sb_move_pos_rot, 0x17);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -557,6 +673,15 @@ mod tests {
         assert_eq!(v.play_cb_teams, 0x5E);
         assert_eq!(v.play_cb_keepalive, 0x24);
         assert_eq!(v.play_sb_keepalive, 0x15);
+        assert_eq!(v.play_cb_entity_metadata, 0x56);
+        assert_eq!(v.play_cb_remove_entities, 0x40);
+        assert_eq!(v.play_cb_head_rotation, 0x46);
+        assert_eq!(v.play_cb_entity_rotation, 0x2E);
+        assert_eq!(v.play_cb_entity_teleport, 0x6D);
+        assert_eq!(v.play_sb_interact, 0x13);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x17);
+        assert_eq!(v.play_sb_move_pos_rot, 0x18);
 
         let v = ids(769).unwrap(); // 1.21.4
         assert_eq!(v.play_cb_update_objectives, 0x64);
@@ -566,6 +691,15 @@ mod tests {
         assert_eq!(v.play_cb_teams, 0x67);
         assert_eq!(v.play_cb_keepalive, 0x27);
         assert_eq!(v.play_sb_keepalive, 0x1A);
+        assert_eq!(v.play_cb_entity_metadata, 0x5D);
+        assert_eq!(v.play_cb_remove_entities, 0x47);
+        assert_eq!(v.play_cb_head_rotation, 0x4D);
+        assert_eq!(v.play_cb_entity_rotation, 0x32);
+        assert_eq!(v.play_cb_entity_teleport, 0x77);
+        assert_eq!(v.play_sb_interact, 0x18);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x1C);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1D);
 
         let v = ids(774).unwrap(); // 1.21.11
         assert_eq!(v.play_cb_system_chat, 0x77);
@@ -591,6 +725,15 @@ mod tests {
         assert_eq!(v.play_cb_container_close, 0x11);
         assert_eq!(v.play_sb_container_click, 0x11);
         assert_eq!(v.play_sb_container_close, 0x12);
+        assert_eq!(v.play_cb_entity_metadata, 0x61);
+        assert_eq!(v.play_cb_remove_entities, 0x4B);
+        assert_eq!(v.play_cb_head_rotation, 0x51);
+        assert_eq!(v.play_cb_entity_rotation, 0x36);
+        assert_eq!(v.play_cb_entity_teleport, 0x7B);
+        assert_eq!(v.play_sb_interact, 0x19);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x1D);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1E);
 
         let v = ids(766).unwrap(); // 1.20.5-1.20.6
         assert_eq!(v.play_cb_teams, 0x60);
@@ -605,6 +748,15 @@ mod tests {
         assert_eq!(v.play_cb_container_close, 0x12);
         assert_eq!(v.play_sb_container_click, 0x0E);
         assert_eq!(v.play_sb_container_close, 0x0F);
+        assert_eq!(v.play_cb_entity_metadata, 0x58);
+        assert_eq!(v.play_cb_remove_entities, 0x42);
+        assert_eq!(v.play_cb_head_rotation, 0x48);
+        assert_eq!(v.play_cb_entity_rotation, 0x30);
+        assert_eq!(v.play_cb_entity_teleport, 0x70);
+        assert_eq!(v.play_sb_interact, 0x16);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x1A);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1B);
 
         let v = ids(768).unwrap(); // 1.21.2-1.21.3
         assert_eq!(v.play_cb_teams, 0x67);
@@ -619,6 +771,15 @@ mod tests {
         assert_eq!(v.play_cb_container_close, 0x12);
         assert_eq!(v.play_sb_container_click, 0x10);
         assert_eq!(v.play_sb_container_close, 0x11);
+        assert_eq!(v.play_cb_entity_metadata, 0x5D);
+        assert_eq!(v.play_cb_remove_entities, 0x47);
+        assert_eq!(v.play_cb_head_rotation, 0x4D);
+        assert_eq!(v.play_cb_entity_rotation, 0x32);
+        assert_eq!(v.play_cb_entity_teleport, 0x77);
+        assert_eq!(v.play_sb_interact, 0x18);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x1C);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1D);
 
         let v = ids(770).unwrap(); // 1.21.5
         assert_eq!(v.play_cb_teams, 0x66);
@@ -633,6 +794,15 @@ mod tests {
         assert_eq!(v.play_cb_container_close, 0x11);
         assert_eq!(v.play_sb_container_click, 0x10);
         assert_eq!(v.play_sb_container_close, 0x11);
+        assert_eq!(v.play_cb_entity_metadata, 0x5C);
+        assert_eq!(v.play_cb_remove_entities, 0x46);
+        assert_eq!(v.play_cb_head_rotation, 0x4C);
+        assert_eq!(v.play_cb_entity_rotation, 0x31);
+        assert_eq!(v.play_cb_entity_teleport, 0x76);
+        assert_eq!(v.play_sb_interact, 0x18);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x1C);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1D);
 
         let v = ids(771).unwrap(); // 1.21.6
         assert_eq!(v.play_cb_teams, 0x66);
@@ -647,6 +817,27 @@ mod tests {
         assert_eq!(v.play_cb_container_close, 0x11);
         assert_eq!(v.play_sb_container_click, 0x11);
         assert_eq!(v.play_sb_container_close, 0x12);
+        assert_eq!(v.play_cb_entity_metadata, 0x5C);
+        assert_eq!(v.play_cb_remove_entities, 0x46);
+        assert_eq!(v.play_cb_head_rotation, 0x4C);
+        assert_eq!(v.play_cb_entity_rotation, 0x31);
+        assert_eq!(v.play_cb_entity_teleport, 0x76);
+        assert_eq!(v.play_sb_interact, 0x19);
+        assert_eq!(v.play_sb_attack, None);
+        assert_eq!(v.play_sb_move_pos, 0x1D);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1E);
+
+        let v = ids(775).unwrap(); // 26.1
+        assert_eq!(v.play_cb_spawn_entity, 0x01);
+        assert_eq!(v.play_cb_entity_metadata, 0x63);
+        assert_eq!(v.play_cb_remove_entities, 0x4D);
+        assert_eq!(v.play_cb_head_rotation, 0x53);
+        assert_eq!(v.play_cb_entity_rotation, 0x38);
+        assert_eq!(v.play_cb_entity_teleport, 0x7D);
+        assert_eq!(v.play_sb_interact, 0x1A);
+        assert_eq!(v.play_sb_attack, Some(0x01));
+        assert_eq!(v.play_sb_move_pos, 0x1E);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1F);
 
         let v = ids(776).unwrap(); // 26.2
         assert_eq!(v.play_cb_plugin, 0x18);
@@ -670,5 +861,15 @@ mod tests {
         assert_eq!(v.play_cb_container_close, 0x11);
         assert_eq!(v.play_sb_container_click, 0x12);
         assert_eq!(v.play_sb_container_close, 0x13);
+        assert_eq!(v.play_cb_spawn_entity, 0x01);
+        assert_eq!(v.play_cb_entity_metadata, 0x63);
+        assert_eq!(v.play_cb_remove_entities, 0x4D);
+        assert_eq!(v.play_cb_head_rotation, 0x53);
+        assert_eq!(v.play_cb_entity_rotation, 0x38);
+        assert_eq!(v.play_cb_entity_teleport, 0x7D);
+        assert_eq!(v.play_sb_interact, 0x1A);
+        assert_eq!(v.play_sb_attack, Some(0x01));
+        assert_eq!(v.play_sb_move_pos, 0x1E);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1F);
     }
 }

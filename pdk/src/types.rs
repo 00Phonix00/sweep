@@ -68,6 +68,7 @@ pub enum EventKind {
     GuiClick,
     GuiClose,
     ServerList,
+    NpcClick,
 }
 
 impl EventKind {
@@ -89,6 +90,7 @@ impl EventKind {
             EventKind::GuiClick => "gui_click",
             EventKind::GuiClose => "gui_close",
             EventKind::ServerList => "server_list",
+            EventKind::NpcClick => "npc_click",
         }
     }
 }
@@ -249,6 +251,14 @@ pub enum ClickType {
     DropAll,
 }
 
+/// Mouse button reported in [`Event::NpcClick`] (added in 1.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NpcClick {
+    Left,
+    Right,
+}
+
 /// Events dispatched from Sweep into `sweep_event`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -335,6 +345,14 @@ pub enum Event {
         address: String,
         protocol: i32,
         host: String,
+    },
+    /// Player clicked a proxy-side NPC owned by this plugin (added in 1.6).
+    NpcClick {
+        player: Player,
+        id: String,
+        click: NpcClick,
+        #[serde(default)]
+        sneaking: bool,
     },
 }
 

@@ -16,6 +16,7 @@ pub mod limits;
 pub mod packets;
 pub mod messages;
 pub mod metrics;
+pub mod npc;
 pub mod perms;
 pub mod ping;
 pub mod plugins;

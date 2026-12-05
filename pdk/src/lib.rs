@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.5) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.6) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -34,6 +34,7 @@ pub mod abi;
 pub mod base64;
 pub mod host;
 pub mod hud;
+pub mod npc;
 pub mod types;
 pub mod ui;
 
@@ -53,10 +54,14 @@ pub use hud::{
     Animation, BarColor, BarStyle, BossBarUpdate, HudSettings, NameTagColor, NameTagUpdate, Order,
     Patch, SidebarUpdate, TabUpdate, bossbar, hud_settings, nametag, sidebar, tab, tab_global,
 };
+pub use npc::{
+    Npc, NpcSkin, NpcUpdate, Position, npc_create, npc_list, npc_remove, npc_update,
+    player_position,
+};
 pub use serde_json;
 pub use types::{
-    Cancel, ClickType, Command, Event, EventKind, Manifest, MessageSide, Player, Response,
-    ServerInfo, ServerListResponse,
+    Cancel, ClickType, Command, Event, EventKind, Manifest, MessageSide, NpcClick, Player,
+    Response, ServerInfo, ServerListResponse,
 };
 pub use ui::{
     Menu, MenuItem, Sound, SoundCategory, Title, actionbar, clear_title, gui_close, gui_open,
@@ -296,6 +301,13 @@ mod tests {
                 "address": "1.2.3.4",
                 "protocol": 774,
                 "host": "play.example.com"
+            }),
+            json!({
+                "event": "npc_click",
+                "player": player_json,
+                "id": "survival",
+                "click": "right",
+                "sneaking": false
             }),
         ];
 
@@ -590,8 +602,6 @@ mod tests {
 
     #[test]
     fn api_v1_5_version_events_and_responses() {
-        assert_eq!(API_VERSION, "1.5");
-
         let manifest = Manifest::new("motd", "0.1.0").event(EventKind::ServerList);
         assert_eq!(
             serde_json::to_value(&manifest).unwrap(),
@@ -663,5 +673,58 @@ mod tests {
             serde_json::from_value::<Response>(json!({})).unwrap(),
             Response::new()
         );
+    }
+
+    #[test]
+    fn api_v1_6_version_and_npc_click_event() {
+        assert_eq!(API_VERSION, "1.6");
+
+        let manifest = Manifest::new("npcs", "0.1.0").event(EventKind::NpcClick);
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap(),
+            json!({
+                "abi": 1,
+                "name": "npcs",
+                "version": "0.1.0",
+                "events": ["npc_click"],
+                "commands": []
+            })
+        );
+
+        let player_json = json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": "lobby",
+            "protocol": 774
+        });
+
+        for (wire, expected_click, sneaking) in [
+            ("left", NpcClick::Left, true),
+            ("right", NpcClick::Right, false),
+        ] {
+            let parsed: Event = serde_json::from_value(json!({
+                "event": "npc_click",
+                "player": player_json,
+                "id": "survival",
+                "click": wire,
+                "sneaking": sneaking
+            }))
+            .expect("deserialize npc_click");
+            match parsed {
+                Event::NpcClick {
+                    player,
+                    id,
+                    click,
+                    sneaking: parsed_sneaking,
+                } => {
+                    assert_eq!(player.name, "Notch");
+                    assert_eq!(id, "survival");
+                    assert_eq!(click, expected_click);
+                    assert_eq!(parsed_sneaking, sneaking);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
     }
 }

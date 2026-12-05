@@ -3327,10 +3327,52 @@ async fn backend_conn_proto(
         } else if p.id == ids.play_sb_chat_ack {
             let offset = p.reader().varint()?;
             ev.send(format!("{name}:chat_ack:{offset}"))?;
+        } else if p.id == ids.play_sb_interact {
+            let target = p.reader().varint()?;
+            ev.send(format!("{name}:sb_interact:{target}"))?;
+        } else if Some(p.id) == ids.play_sb_attack {
+            let target = p.reader().varint()?;
+            ev.send(format!("{name}:sb_attack:{target}"))?;
+        } else if p.id == ids.play_sb_move_pos || p.id == ids.play_sb_move_pos_rot {
+            if let Some((x, y, z)) = crate::npc::parse_move(&p.data) {
+                ev.send(format!("{name}:sb_move:{x},{y},{z}"))?;
+            }
         } else if Some(p.id) == ids.play_sb_unsigned_command {
             let cmd = p.reader().string(256)?;
             ev.send(format!("{name}:command:{cmd}"))?;
-            if cmd == "open_backend_gui" {
+            if cmd == "send_login_overworld" {
+                if let Some(pp) = crate::packets::play_packets(proto)
+                    && let Some(login_id) = pp.cb_login
+                {
+                    let mut w = Writer::new();
+                    w.bytes(&10_i32.to_be_bytes())
+                        .bool(false)
+                        .varint(1)
+                        .string("minecraft:overworld")
+                        .varint(20)
+                        .varint(8)
+                        .varint(8)
+                        .bool(false)
+                        .bool(true)
+                        .bool(false)
+                        .varint(0)
+                        .string("minecraft:overworld")
+                        .bytes(&0_i64.to_be_bytes())
+                        .bytes(&[0u8]);
+                    c.send(&w.packet(login_id)).await?;
+                }
+            } else if cmd == "send_respawn_nether" {
+                if let Some(pp) = crate::packets::play_packets(proto)
+                    && let Some(respawn_id) = pp.cb_respawn
+                {
+                    let mut w = Writer::new();
+                    w.varint(0)
+                        .string("minecraft:the_nether")
+                        .bytes(&0_i64.to_be_bytes())
+                        .bytes(&[0u8, 0u8, 0u8, 0u8, 0u8]);
+                    c.send(&w.packet(respawn_id)).await?;
+                }
+            } else if cmd == "open_backend_gui" {
                 let mut w = Writer::new();
                 w.varint(5).varint(2).bytes(
                     &crate::component::Text::new()
@@ -4797,4 +4839,755 @@ async fn plugins_1_5_nametag_teams_join_anti_override_and_disconnect() {
     let mut r = alice_rem.reader();
     assert_eq!(r.string(16).unwrap(), alice_team_name);
     assert_eq!(r.bytes(1).unwrap()[0], 1); // mode 1 remove
+}
+
+fn wat_npc_recorder_plugin(name: &str) -> Vec<u8> {
+    let manifest =
+        format!(r#"{{"abi":1,"name":"{name}","version":"1.6.0","events":["npc_click"]}}"#);
+    let pfx = r#"{"op":"data_set","key":"last_click","value":""#;
+    let sfx = r#""}"#;
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 4)
+            (global $heap (mut i32) (i32.const 8192))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{pfx_esc}")
+            (data (i32.const 1280) "{sfx_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $out i32)
+                (local $i i32)
+                (local $ch i32)
+                (local.set $out (global.get $heap))
+                (global.set $heap (i32.add (local.get $out) (i32.add (local.get $len) (i32.add (i32.const {pfx_len}) (i32.const {sfx_len})))))
+                (memory.copy (local.get $out) (i32.const 1024) (i32.const {pfx_len}))
+                (local.set $i (i32.const 0))
+                (block $done
+                    (loop $loop
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+                        (local.set $ch (i32.load8_u (i32.add (local.get $ptr) (local.get $i))))
+                        (if (i32.eq (local.get $ch) (i32.const 34))
+                            (then (local.set $ch (i32.const 39)))
+                        )
+                        (i32.store8
+                            (i32.add (local.get $out) (i32.add (i32.const {pfx_len}) (local.get $i)))
+                            (local.get $ch)
+                        )
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $loop)
+                    )
+                )
+                (memory.copy
+                    (i32.add (local.get $out) (i32.add (i32.const {pfx_len}) (local.get $len)))
+                    (i32.const 1280)
+                    (i32.const {sfx_len})
+                )
+                (drop (call $host_call
+                    (local.get $out)
+                    (i32.add (local.get $len) (i32.add (i32.const {pfx_len}) (i32.const {sfx_len})))
+                ))
+                (i64.const 0)
+            )
+        )
+        "#,
+        m_esc = wat_escape(&manifest),
+        m_len = manifest.len(),
+        pfx_esc = wat_escape(pfx),
+        pfx_len = pfx.len(),
+        sfx_esc = wat_escape(sfx),
+        sfx_len = sfx.len(),
+    );
+    wat::parse_str(&src).expect("valid npc recorder wat")
+}
+
+fn encode_move_pos_rot(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes(&x.to_be_bytes())
+        .bytes(&y.to_be_bytes())
+        .bytes(&z.to_be_bytes())
+        .bytes(&yaw.to_be_bytes())
+        .bytes(&pitch.to_be_bytes())
+        .bool(true);
+    w.0
+}
+
+fn encode_move_pos(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes(&x.to_be_bytes())
+        .bytes(&y.to_be_bytes())
+        .bytes(&z.to_be_bytes())
+        .bool(true);
+    w.0
+}
+
+async fn assert_no_packet(c: &mut Conn) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), c.read())
+            .await
+            .is_err(),
+        "expected no packet on client"
+    );
+}
+
+#[tokio::test]
+async fn plugins_1_6_npcs_spawn_update_remove_interact_look_position_and_switch() {
+    use crate::plugins::Host;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx.clone()).await;
+    let b = fake_backend_proto("b", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            ..Default::default()
+        },
+        &[("a", a), ("b", b)],
+    )
+    .await;
+
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "01_owner.wasm",
+            &wat_npc_recorder_plugin("owner"),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "02_bystander.wasm",
+            &wat_npc_recorder_plugin("bystander"),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // Alice stays on "a"; Bob joins "a" and switches to "b"
+    let mut c_alice = join_proto(addr, "Alice", proto).await;
+    let mut c_bob = join_proto(addr, "Bob", proto).await;
+    proxy.call(
+        "owner",
+        &serde_json::json!({"op": "send", "player": "Bob", "server": "b"}),
+    );
+    expect(&mut c_bob, ids.play_cb_system_chat).await; // Connecting to b
+    expect(&mut c_bob, ids.play_cb_title_clear).await;
+    expect(&mut c_bob, ids.play_cb_system_chat).await; // welcome to b
+    expect(&mut c_bob, ids.play_cb_commands).await;
+    while ev.try_recv().is_ok() {}
+
+    // 1) npc_create on server "a" spawns 7 packets on Alice and nothing on Bob
+    let res = proxy.call(
+        "owner",
+        &serde_json::json!({
+            "op": "npc_create",
+            "id": "survival",
+            "server": "a",
+            "x": 0.5,
+            "y": 65.0,
+            "z": 3.5,
+            "yaw": 180.0,
+            "pitch": 0.0,
+            "skin": {"value": "dGV4", "signature": "sig1"},
+            "hologram": ["&bSurvival", "&7Click to play"],
+            "look_at_players": true
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true}));
+
+    expect(&mut c_alice, ids.play_cb_player_info_update).await;
+    let spawn = expect(&mut c_alice, ids.play_cb_spawn_entity).await;
+    let npc_entity_id = spawn.reader().varint().unwrap();
+    assert!(npc_entity_id >= crate::npc::ENTITY_ID_BASE);
+    expect(&mut c_alice, ids.play_cb_entity_metadata).await;
+    expect(&mut c_alice, ids.play_cb_head_rotation).await;
+    expect(&mut c_alice, ids.play_cb_teams).await;
+    let holo_spawn = expect(&mut c_alice, ids.play_cb_spawn_entity).await;
+    let holo_entity_id = holo_spawn.reader().varint().unwrap();
+    assert_eq!(holo_entity_id, npc_entity_id + 1);
+    let holo_meta = expect(&mut c_alice, ids.play_cb_entity_metadata).await;
+    assert!(contains(&holo_meta.data, "Survival"));
+    assert_no_packet(&mut c_bob).await;
+
+    // npc_list is scoped per plugin
+    let list_owner = proxy.call("owner", &serde_json::json!({"op": "npc_list"}));
+    assert_eq!(list_owner.as_array().unwrap().len(), 1);
+    assert_eq!(list_owner[0]["id"], "survival");
+    let list_bystander = proxy.call("bystander", &serde_json::json!({"op": "npc_list"}));
+    assert_eq!(list_bystander, serde_json::json!([]));
+
+    // 2) npc_update hologram sends entity_metadata to Alice
+    let res = proxy.call(
+        "owner",
+        &serde_json::json!({
+            "op": "npc_update",
+            "id": "survival",
+            "hologram": ["&aUpdated"]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true}));
+    let holo_meta2 = expect(&mut c_alice, ids.play_cb_entity_metadata).await;
+    assert_eq!(holo_meta2.reader().varint().unwrap(), holo_entity_id);
+    assert!(contains(&holo_meta2.data, "Updated"));
+    assert_no_packet(&mut c_bob).await;
+
+    // 3) player_position before movement is null; after movement returns pos & triggers look-at
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({"op": "player_position", "player": "Alice"}),
+        ),
+        serde_json::Value::Null
+    );
+    c_alice
+        .send(&Packet::new(
+            ids.play_sb_move_pos_rot,
+            encode_move_pos_rot(0.5, 65.0, 7.5, 90.0, -10.0),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:sb_move:0.5,65,7.5");
+    let ppos = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "player_position", "player": "Alice"}),
+    );
+    assert_eq!(ppos["server"], "a");
+    assert_eq!(ppos["x"], 0.5);
+    assert_eq!(ppos["y"], 65.0);
+    assert_eq!(ppos["z"], 7.5);
+    assert_eq!(ppos["yaw"], 90.0);
+    assert_eq!(ppos["pitch"], -10.0);
+
+    // Within 8 blocks -> look packets sent (toward +Z, yaw ~ 0)
+    let look1 = expect(&mut c_alice, ids.play_cb_entity_rotation).await;
+    assert_eq!(look1.reader().varint().unwrap(), npc_entity_id);
+    let head1 = expect(&mut c_alice, ids.play_cb_head_rotation).await;
+    assert_eq!(head1.reader().varint().unwrap(), npc_entity_id);
+
+    // Tiny movement with unchanged byte angle -> no look packets sent
+    c_alice
+        .send(&Packet::new(
+            ids.play_sb_move_pos,
+            encode_move_pos(0.501, 65.0, 7.5),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:sb_move:0.501,65,7.5");
+    assert_no_packet(&mut c_alice).await;
+
+    // Moving outside 8 blocks -> returns to default yaw/pitch (180.0 / 0.0) once
+    c_alice
+        .send(&Packet::new(
+            ids.play_sb_move_pos,
+            encode_move_pos(20.0, 65.0, 20.0),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:sb_move:20,65,20");
+    let look_reset = expect(&mut c_alice, ids.play_cb_entity_rotation).await;
+    let mut r = look_reset.reader();
+    assert_eq!(r.varint().unwrap(), npc_entity_id);
+    assert_eq!(r.bytes(1).unwrap()[0] as i8, crate::npc::angle_byte(180.0));
+    expect(&mut c_alice, ids.play_cb_head_rotation).await;
+    c_alice
+        .send(&Packet::new(
+            ids.play_sb_move_pos,
+            encode_move_pos(25.0, 65.0, 25.0),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:sb_move:25,65,25");
+    assert_no_packet(&mut c_alice).await;
+
+    // 4) Interact (right) & attack (left) on NPC id: not forwarded, owner-only, debounced
+    let mut w = Writer::new();
+    w.varint(npc_entity_id).varint(0).varint(0).bool(false);
+    c_alice.send(&w.packet(ids.play_sb_interact)).await.unwrap();
+    // Second right click within 100 ms (with sneaking=true) is debounced and still dropped
+    let mut w = Writer::new();
+    w.varint(npc_entity_id).varint(0).varint(0).bool(true);
+    c_alice.send(&w.packet(ids.play_sb_interact)).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(ev.try_recv().is_err());
+    let ck1_raw = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_get", "key": "last_click"}),
+    );
+    let ck1: serde_json::Value =
+        serde_json::from_str(&ck1_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ck1["event"], "npc_click");
+    assert_eq!(ck1["id"], "survival");
+    assert_eq!(ck1["click"], "right");
+    assert_eq!(ck1["sneaking"], false);
+    assert_eq!(ck1["player"]["name"], "Alice");
+    assert!(
+        proxy
+            .call(
+                "bystander",
+                &serde_json::json!({"op": "data_get", "key": "last_click"}),
+            )
+            .is_null()
+    );
+
+    // After 100 ms debounce window, right click on hologram entity id also fires npc_click
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut w = Writer::new();
+    w.varint(holo_entity_id).varint(0).varint(0).bool(true);
+    c_alice.send(&w.packet(ids.play_sb_interact)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(ev.try_recv().is_err());
+    let ck2_raw = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_get", "key": "last_click"}),
+    );
+    let ck2: serde_json::Value =
+        serde_json::from_str(&ck2_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ck2["click"], "right");
+    assert_eq!(ck2["sneaking"], true);
+
+    // Offhand interact (hand=1) and interact_at (type=2) on NPC are dropped and ignored
+    let mut w = Writer::new();
+    w.varint(npc_entity_id).varint(0).varint(1).bool(false);
+    c_alice.send(&w.packet(ids.play_sb_interact)).await.unwrap();
+    let mut w = Writer::new();
+    w.varint(npc_entity_id)
+        .varint(2)
+        .bytes(&0.0_f32.to_be_bytes())
+        .bytes(&0.0_f32.to_be_bytes())
+        .bytes(&0.0_f32.to_be_bytes())
+        .varint(0)
+        .bool(false);
+    c_alice.send(&w.packet(ids.play_sb_interact)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(ev.try_recv().is_err());
+
+    // Attack (type 1) -> left click, not forwarded
+    let mut w = Writer::new();
+    w.varint(npc_entity_id).varint(1).bool(true);
+    c_alice.send(&w.packet(ids.play_sb_interact)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(ev.try_recv().is_err());
+    let ck3_raw = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_get", "key": "last_click"}),
+    );
+    let ck3: serde_json::Value =
+        serde_json::from_str(&ck3_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ck3["click"], "left");
+    assert_eq!(ck3["sneaking"], true);
+
+    // Interact on a backend entity id IS forwarded to backend
+    let mut w = Writer::new();
+    w.varint(42).varint(0).varint(0).bool(false);
+    c_alice.send(&w.packet(ids.play_sb_interact)).await.unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:sb_interact:42");
+
+    // 5) Switch Alice to "b" -> "a" NPC despawned, "b" NPC spawned after switch
+    proxy.call(
+        "owner",
+        &serde_json::json!({
+            "op": "npc_create",
+            "id": "lobby_b",
+            "server": "b",
+            "x": 1.0,
+            "y": 64.0,
+            "z": 1.0,
+            "hologram": []
+        }),
+    );
+    // Bob receives lobby_b immediately
+    expect(&mut c_bob, ids.play_cb_player_info_update).await;
+    let b_spawn = expect(&mut c_bob, ids.play_cb_spawn_entity).await;
+    let b_entity_id = b_spawn.reader().varint().unwrap();
+    expect(&mut c_bob, ids.play_cb_entity_metadata).await;
+    expect(&mut c_bob, ids.play_cb_head_rotation).await;
+    expect(&mut c_bob, ids.play_cb_teams).await;
+
+    let mut w = Writer::new();
+    w.string("server b");
+    c_alice
+        .send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    expect(&mut c_alice, ids.play_cb_system_chat).await; // Connecting to b
+    expect(&mut c_alice, ids.play_cb_title_clear).await;
+    expect(&mut c_alice, ids.play_cb_system_chat).await; // welcome to b
+    // After switch completes, Alice despawns "a"'s NPC and spawns "b"'s NPC
+    expect(&mut c_alice, ids.play_cb_remove_entities).await;
+    expect(&mut c_alice, ids.play_cb_player_info_remove).await;
+    expect(&mut c_alice, ids.play_cb_teams).await;
+    expect(&mut c_alice, ids.play_cb_player_info_update).await;
+    let alice_b_spawn = expect(&mut c_alice, ids.play_cb_spawn_entity).await;
+    assert_eq!(alice_b_spawn.reader().varint().unwrap(), b_entity_id);
+    expect(&mut c_alice, ids.play_cb_entity_metadata).await;
+    expect(&mut c_alice, ids.play_cb_head_rotation).await;
+    expect(&mut c_alice, ids.play_cb_teams).await;
+    expect(&mut c_alice, ids.play_cb_commands).await;
+
+    // 6) npc_remove sends remove_entities, player_info_remove, teams remove
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({"op": "npc_remove", "id": "lobby_b"}),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({"op": "npc_remove", "id": "lobby_b"}),
+        ),
+        serde_json::json!({"ok": false})
+    );
+    let rem = expect(&mut c_alice, ids.play_cb_remove_entities).await;
+    let mut r = rem.reader();
+    assert_eq!(r.varint().unwrap(), 2);
+    assert_eq!(r.varint().unwrap(), b_entity_id);
+    expect(&mut c_alice, ids.play_cb_player_info_remove).await;
+    expect(&mut c_alice, ids.play_cb_teams).await;
+}
+
+#[tokio::test]
+async fn plugins_1_6_npcs_775_attack_776_unsupported_and_world_respawn() {
+    use crate::plugins::Host;
+
+    // 1) 775 attack packet (0x01) -> left click, not forwarded
+    {
+        let proto = 775;
+        let ids = crate::versions::ids(proto).unwrap();
+        let (ev_tx, mut ev) = mpsc::unbounded_channel();
+        let a = fake_backend_proto("a", proto, ev_tx).await;
+        let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+        let mut plugins = Plugins::none();
+        plugins
+            .load_bytes(
+                "01_owner.wasm",
+                &wat_npc_recorder_plugin("owner"),
+                proxy.as_ref(),
+            )
+            .unwrap();
+        proxy.set_plugins(plugins);
+
+        let mut c = join_proto(addr, "Alice", proto).await;
+        proxy.call(
+            "owner",
+            &serde_json::json!({"op": "npc_create", "id": "n775", "server": "a", "x": 0.0, "y": 64.0, "z": 0.0}),
+        );
+        expect(&mut c, ids.play_cb_player_info_update).await;
+        let spawn = expect(&mut c, ids.play_cb_spawn_entity).await;
+        let eid = spawn.reader().varint().unwrap();
+        expect(&mut c, ids.play_cb_entity_metadata).await;
+        expect(&mut c, ids.play_cb_head_rotation).await;
+        expect(&mut c, ids.play_cb_teams).await;
+
+        let mut w = Writer::new();
+        w.varint(eid);
+        c.send(&w.packet(ids.play_sb_attack.unwrap()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(ev.try_recv().is_err());
+
+        let ck_raw = proxy.call(
+            "owner",
+            &serde_json::json!({"op": "data_get", "key": "last_click"}),
+        );
+        let ck: serde_json::Value =
+            serde_json::from_str(&ck_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+        assert_eq!(ck["click"], "left");
+        assert_eq!(ck["id"], "n775");
+    }
+
+    // 2) 776 client gets nothing and no errors
+    {
+        let proto = 776;
+        let ids = crate::versions::ids(proto).unwrap();
+        let (ev_tx, mut ev) = mpsc::unbounded_channel();
+        let a = fake_backend_proto("a", proto, ev_tx).await;
+        let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+        let mut c = join_proto(addr, "Client262", proto).await;
+
+        let res = proxy.call(
+            "p776",
+            &serde_json::json!({
+                "op": "npc_create",
+                "id": "n776",
+                "server": "a",
+                "x": 0.0,
+                "y": 64.0,
+                "z": 0.0,
+                "hologram": ["&aHello"]
+            }),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true}));
+        assert_no_packet(&mut c).await;
+
+        // Movement and interact on 776 pass through without errors
+        c.send(&Packet::new(
+            ids.play_sb_move_pos,
+            encode_move_pos(1.0, 64.0, 1.0),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_event(&mut ev).await, "a:sb_move:1,64,1");
+        assert_no_packet(&mut c).await;
+    }
+
+    // 3) World filtering, cb_login / cb_respawn respawn, online skin_player, and 256 limit
+    {
+        let proto = 774;
+        let ids = crate::versions::ids(proto).unwrap();
+        let (ev_tx, mut ev) = mpsc::unbounded_channel();
+        let a = fake_backend_proto("a", proto, ev_tx).await;
+        let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+        let mut c = join_proto(addr, "Alice", proto).await;
+        let alice_uuid = crate::auth::offline_uuid("Alice");
+        proxy.set_player_properties(
+            alice_uuid,
+            vec![crate::auth::Property {
+                name: "textures".into(),
+                value: "signed_tex_val".into(),
+                signature: Some("signed_tex_sig".into()),
+            }],
+        );
+
+        // World-scoped NPC ("minecraft:overworld") + global-world NPC (None) with skin_player="Alice"
+        assert_eq!(
+            proxy.call(
+                "wplug",
+                &serde_json::json!({
+                    "op": "npc_create",
+                    "id": "ow_only",
+                    "server": "a",
+                    "world": "minecraft:overworld",
+                    "x": 1.0,
+                    "y": 64.0,
+                    "z": 1.0,
+                    "skin_player": "Alice"
+                }),
+            ),
+            serde_json::json!({"ok": true})
+        );
+        // Not visible yet because backend hasn't sent cb_login (dimension unknown)
+        assert_no_packet(&mut c).await;
+
+        assert_eq!(
+            proxy.call(
+                "wplug",
+                &serde_json::json!({
+                    "op": "npc_create",
+                    "id": "any_world",
+                    "server": "a",
+                    "x": 2.0,
+                    "y": 64.0,
+                    "z": 2.0,
+                    "skin_player": "Alice"
+                }),
+            ),
+            serde_json::json!({"ok": true})
+        );
+        let pi = expect(&mut c, ids.play_cb_player_info_update).await;
+        assert!(contains(&pi.data, "signed_tex_val"));
+        assert!(contains(&pi.data, "signed_tex_sig"));
+        expect(&mut c, ids.play_cb_spawn_entity).await;
+        expect(&mut c, ids.play_cb_entity_metadata).await;
+        expect(&mut c, ids.play_cb_head_rotation).await;
+        expect(&mut c, ids.play_cb_teams).await;
+
+        // Trigger cb_login (minecraft:overworld) -> BOTH NPCs spawn after Login
+        let mut w = Writer::new();
+        w.string("send_login_overworld");
+        c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(next_event(&mut ev).await, "a:command:send_login_overworld");
+        let login_id = crate::packets::play_packets(proto)
+            .unwrap()
+            .cb_login
+            .unwrap();
+        expect(&mut c, login_id).await;
+        // Both any_world and ow_only spawn (sorted by id: any_world then ow_only)
+        for _ in 0..2 {
+            expect(&mut c, ids.play_cb_player_info_update).await;
+            expect(&mut c, ids.play_cb_spawn_entity).await;
+            expect(&mut c, ids.play_cb_entity_metadata).await;
+            expect(&mut c, ids.play_cb_head_rotation).await;
+            expect(&mut c, ids.play_cb_teams).await;
+        }
+
+        // Movement reports world = "minecraft:overworld"
+        c.send(&Packet::new(
+            ids.play_sb_move_pos,
+            encode_move_pos(100.0, 64.0, 100.0),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(next_event(&mut ev).await, "a:sb_move:100,64,100");
+        let ppos = proxy.call(
+            "wplug",
+            &serde_json::json!({"op": "player_position", "player": "Alice"}),
+        );
+        assert_eq!(ppos["world"], "minecraft:overworld");
+
+        // Trigger cb_respawn (minecraft:the_nether) -> only any_world re-spawns
+        let mut w = Writer::new();
+        w.string("send_respawn_nether");
+        c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(next_event(&mut ev).await, "a:command:send_respawn_nether");
+        let respawn_id = crate::packets::play_packets(proto)
+            .unwrap()
+            .cb_respawn
+            .unwrap();
+        expect(&mut c, respawn_id).await;
+        expect(&mut c, ids.play_cb_player_info_update).await;
+        expect(&mut c, ids.play_cb_spawn_entity).await;
+        expect(&mut c, ids.play_cb_entity_metadata).await;
+        expect(&mut c, ids.play_cb_head_rotation).await;
+        expect(&mut c, ids.play_cb_teams).await;
+        assert_no_packet(&mut c).await;
+
+        // Limit: 256 NPCs per plugin
+        for i in 0..256 {
+            let r = proxy.call(
+                "limitplug",
+                &serde_json::json!({
+                    "op": "npc_create",
+                    "id": format!("npc_{i}"),
+                    "server": "unused",
+                    "x": 0.0,
+                    "y": 0.0,
+                    "z": 0.0
+                }),
+            );
+            assert_eq!(r, serde_json::json!({"ok": true}));
+        }
+        let over = proxy.call(
+            "limitplug",
+            &serde_json::json!({
+                "op": "npc_create",
+                "id": "npc_256",
+                "server": "unused",
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0
+            }),
+        );
+        assert!(over.get("error").is_some());
+        // Replacing an existing id still succeeds at 256
+        assert_eq!(
+            proxy.call(
+                "limitplug",
+                &serde_json::json!({
+                    "op": "npc_create",
+                    "id": "npc_0",
+                    "server": "unused",
+                    "x": 1.0,
+                    "y": 0.0,
+                    "z": 0.0
+                }),
+            ),
+            serde_json::json!({"ok": true})
+        );
+    }
+
+    // 4) Reconfiguration switch (seamless: false) re-spawns destination server NPCs
+    {
+        let proto = 774;
+        let ids = crate::versions::ids(proto).unwrap();
+        let (ev_tx, _ev) = mpsc::unbounded_channel();
+        let a = fake_backend_proto("a", proto, ev_tx.clone()).await;
+        let b = fake_backend_proto("b", proto, ev_tx).await;
+        let (addr, proxy, _dir) =
+            start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+
+        proxy.call(
+            "swplug",
+            &serde_json::json!({"op": "npc_create", "id": "npc_a", "server": "a", "x": 0.0, "y": 64.0, "z": 0.0}),
+        );
+        proxy.call(
+            "swplug",
+            &serde_json::json!({"op": "npc_create", "id": "npc_b", "server": "b", "x": 5.0, "y": 64.0, "z": 5.0}),
+        );
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut c = Conn::new(stream);
+        let mut w = Writer::new();
+        w.varint(proto).string("localhost").u16(25565).varint(2);
+        c.send(&w.packet(0x00)).await.unwrap();
+        let mut w = Writer::new();
+        w.string("Alice").uuid(&uuid::Uuid::nil());
+        c.send(&w.packet(0x00)).await.unwrap();
+        expect(&mut c, 0x03).await;
+        c.set_compression(64);
+        expect(&mut c, 0x02).await;
+        c.send(&Packet::new(0x03, vec![])).await.unwrap();
+        c.send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+            .await
+            .unwrap();
+        expect(&mut c, ids.cfg_cb_plugin).await;
+        expect(&mut c, ids.cfg_cb_registry).await;
+        expect(&mut c, ids.cfg_cb_finish).await;
+        c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+            .await
+            .unwrap();
+        expect(&mut c, ids.play_cb_system_chat).await; // welcome to a
+        // Initial join on "a" spawns npc_a right after the first play packet
+        expect(&mut c, ids.play_cb_player_info_update).await;
+        expect(&mut c, ids.play_cb_spawn_entity).await;
+        expect(&mut c, ids.play_cb_entity_metadata).await;
+        expect(&mut c, ids.play_cb_head_rotation).await;
+        expect(&mut c, ids.play_cb_teams).await;
+        expect(&mut c, ids.play_cb_commands).await;
+
+        // Reconfigure switch to "b"
+        let mut w = Writer::new();
+        w.string("server b");
+        c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+            .await
+            .unwrap();
+        expect(&mut c, ids.play_cb_system_chat).await; // Connecting to b
+        expect(&mut c, ids.play_cb_title_clear).await;
+        expect(&mut c, ids.play_cb_start_config).await;
+        c.send(&Packet::new(ids.play_sb_config_ack, vec![]))
+            .await
+            .unwrap();
+        expect(&mut c, ids.cfg_cb_plugin).await;
+        expect(&mut c, ids.cfg_cb_registry).await;
+        expect(&mut c, ids.cfg_cb_finish).await;
+        c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+            .await
+            .unwrap();
+        expect(&mut c, ids.play_cb_system_chat).await; // welcome to b
+        // Re-sends npc_b after reconfiguration switch finishes
+        expect(&mut c, ids.play_cb_player_info_update).await;
+        expect(&mut c, ids.play_cb_spawn_entity).await;
+        expect(&mut c, ids.play_cb_entity_metadata).await;
+        expect(&mut c, ids.play_cb_head_rotation).await;
+        expect(&mut c, ids.play_cb_teams).await;
+        expect(&mut c, ids.play_cb_commands).await;
+    }
 }

@@ -1,7 +1,7 @@
 //! A player's connection: handshake, status, login, then relaying between the client
 //! and its current backend, with server switching via the configuration phase.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -36,6 +36,7 @@ use crate::items::GuiItem;
 use crate::limits::Limiter;
 use crate::messages;
 use crate::metrics::{Metrics, Snapshot, SwitchKind};
+use crate::npc;
 use crate::packets::{self, PlayPackets};
 use crate::perms::Permissions;
 use crate::ping;
@@ -87,6 +88,32 @@ pub struct Proxy {
     last_hud_render: Mutex<Option<Instant>>,
     next_session_seq: AtomicU64,
     next_gui_seq: AtomicU64,
+    npcs: std::sync::RwLock<HashMap<(String, String), Arc<npc::Npc>>>,
+    pending_skins: Mutex<HashMap<(String, String), u64>>,
+    next_skin_req_id: AtomicU64,
+    skin_cache: Mutex<HashMap<String, SkinCacheEntry>>,
+    fetch_skins: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedPosition {
+    world: Option<String>,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+}
+
+struct SkinCacheEntry {
+    skin: npc::Skin,
+    fetched_at: Instant,
+}
+
+struct SpawnedNpc {
+    npc: Arc<npc::Npc>,
+    yaw_b: i8,
+    pitch_b: i8,
 }
 
 struct TimerEntry {
@@ -103,6 +130,7 @@ struct PlayerEntry {
     properties: Arc<Vec<Property>>,
     ping: Arc<AtomicU32>,
     in_play: Arc<AtomicBool>,
+    position: Arc<Mutex<Option<TrackedPosition>>>,
     session_seq: u64,
     control: mpsc::UnboundedSender<Control>,
     open_gui: Option<gui::OpenGuiMeta>,
@@ -125,6 +153,12 @@ const MAX_HTTP_TIMEOUT_MS: u64 = 30_000;
 const MAX_HTTP_INFLIGHT_PER_PLUGIN: usize = 32;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const MAX_LOGIN_HOLD_MS: u64 = 10_000;
+const MAX_NPCS_PER_PLUGIN: usize = 256;
+const MAX_NPC_ID_CHARS: usize = 64;
+const MAX_NPC_HOLOGRAM_LINES: usize = 8;
+const MAX_SKIN_CACHE: usize = 512;
+const SKIN_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const NPC_RIGHT_CLICK_DEBOUNCE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundCategory {
@@ -235,6 +269,11 @@ pub enum Control {
     GuiClose {
         seq: u64,
     },
+    NpcChanged(Arc<npc::Npc>),
+    NpcRemoved {
+        plugin: String,
+        id: String,
+    },
 }
 
 impl Proxy {
@@ -281,6 +320,11 @@ impl Proxy {
             last_hud_render: Mutex::new(None),
             next_session_seq: AtomicU64::new(1),
             next_gui_seq: AtomicU64::new(1),
+            npcs: std::sync::RwLock::new(HashMap::new()),
+            pending_skins: Mutex::new(HashMap::new()),
+            next_skin_req_id: AtomicU64::new(1),
+            skin_cache: Mutex::new(HashMap::new()),
+            fetch_skins: !cfg!(test),
         })
     }
 
@@ -1773,6 +1817,642 @@ impl Proxy {
         let ok = entry.control.send(Control::GuiClose { seq }).is_ok();
         serde_json::json!({"ok": ok})
     }
+
+    fn op_npc_create(&self, plugin: &str, request: &Value) -> Value {
+        let Some(obj) = request.as_object() else {
+            return err_json("npc_create request must be an object");
+        };
+        let id = match parse_npc_id(obj) {
+            Ok(id) => id,
+            Err(msg) => return err_json(&msg),
+        };
+        let server = match obj
+            .get("server")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => s.to_string(),
+            None => return err_json("missing or empty 'server'"),
+        };
+        let world = match obj.get("world") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::String(_)) => return err_json("empty 'world'"),
+            Some(_) => return err_json("invalid 'world'"),
+        };
+        let x = match parse_req_f64(obj, "x") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let y = match parse_req_f64(obj, "y") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let z = match parse_req_f64(obj, "z") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let yaw = match parse_opt_f32(obj, "yaw") {
+            Ok(v) => v.unwrap_or(0.0),
+            Err(msg) => return err_json(&msg),
+        };
+        let pitch = match parse_opt_f32(obj, "pitch") {
+            Ok(v) => v.unwrap_or(0.0),
+            Err(msg) => return err_json(&msg),
+        };
+        let hologram = match parse_npc_hologram(obj) {
+            Ok(Some(h)) => h,
+            Ok(None) => Vec::new(),
+            Err(msg) => return err_json(&msg),
+        };
+        let look_at_players = match obj.get("look_at_players") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return err_json("invalid 'look_at_players'"),
+        };
+        let skin_spec = match parse_npc_skin_spec(obj) {
+            Ok(s) => s,
+            Err(msg) => return err_json(&msg),
+        };
+
+        let (skin, fetch_target) = match skin_spec {
+            NpcSkinPatch::Keep | NpcSkinPatch::Clear => (None, None),
+            NpcSkinPatch::Direct(s) => (Some(s), None),
+            NpcSkinPatch::Player(name) => match self.resolve_skin_player(&name) {
+                Some(s) => (Some(s), None),
+                None => (None, Some(name)),
+            },
+        };
+
+        let npc = Arc::new(npc::Npc::new(
+            plugin,
+            id.clone(),
+            server,
+            world,
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            skin,
+            hologram,
+            look_at_players,
+        ));
+        let key = (plugin.to_string(), id.clone());
+        let skin_req_id = fetch_target
+            .as_ref()
+            .map(|_| self.next_skin_req_id.fetch_add(1, Ordering::Relaxed));
+
+        {
+            let mut npcs = self.npcs.write().unwrap();
+            if !npcs.contains_key(&key)
+                && npcs.keys().filter(|(p, _)| p == plugin).count() >= MAX_NPCS_PER_PLUGIN
+            {
+                return err_json("NPC limit reached (max 256 per plugin)");
+            }
+            npcs.insert(key.clone(), Arc::clone(&npc));
+            let mut pending = self.pending_skins.lock().unwrap();
+            if let Some(req_id) = skin_req_id {
+                pending.insert(key, req_id);
+            } else {
+                pending.remove(&key);
+            }
+        }
+
+        self.broadcast(|| Control::NpcChanged(Arc::clone(&npc)));
+        if let (Some(target), Some(req_id)) = (fetch_target, skin_req_id) {
+            self.spawn_skin_fetch(plugin, &id, npc.uuid, &target, req_id);
+        }
+        serde_json::json!({"ok": true})
+    }
+
+    fn op_npc_update(&self, plugin: &str, request: &Value) -> Value {
+        let Some(obj) = request.as_object() else {
+            return err_json("npc_update request must be an object");
+        };
+        let id = match parse_npc_id(obj) {
+            Ok(id) => id,
+            Err(msg) => return err_json(&msg),
+        };
+        if obj.contains_key("server") || obj.contains_key("world") {
+            return err_json("'server' and 'world' cannot be updated");
+        }
+        let x = match parse_patch_f64(obj, "x") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let y = match parse_patch_f64(obj, "y") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let z = match parse_patch_f64(obj, "z") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let yaw = match parse_patch_f32(obj, "yaw") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let pitch = match parse_patch_f32(obj, "pitch") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let hologram = match parse_npc_hologram(obj) {
+            Ok(h) => h,
+            Err(msg) => return err_json(&msg),
+        };
+        let look_at_players = match obj.get("look_at_players") {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return err_json("invalid 'look_at_players'"),
+        };
+        let skin_spec = match parse_npc_skin_spec(obj) {
+            Ok(s) => s,
+            Err(msg) => return err_json(&msg),
+        };
+
+        let mut fetch_target = None;
+        let resolved_skin: Option<Option<npc::Skin>> = match skin_spec {
+            NpcSkinPatch::Keep => None,
+            NpcSkinPatch::Clear => Some(None),
+            NpcSkinPatch::Direct(s) => Some(Some(s)),
+            NpcSkinPatch::Player(name) => match self.resolve_skin_player(&name) {
+                Some(s) => Some(Some(s)),
+                None => {
+                    fetch_target = Some(name);
+                    Some(None)
+                }
+            },
+        };
+
+        let key = (plugin.to_string(), id.clone());
+        let skin_req_id = fetch_target
+            .as_ref()
+            .map(|_| self.next_skin_req_id.fetch_add(1, Ordering::Relaxed));
+
+        let is_skin_patched = resolved_skin.is_some();
+        let updated = {
+            let mut npcs = self.npcs.write().unwrap();
+            let Some(existing) = npcs.get(&key) else {
+                return serde_json::json!({"ok": false});
+            };
+            let mut next = (**existing).clone();
+            if let Some(v) = x {
+                next.x = v;
+            }
+            if let Some(v) = y {
+                next.y = v;
+            }
+            if let Some(v) = z {
+                next.z = v;
+            }
+            if let Some(v) = yaw {
+                next.yaw = v;
+            }
+            if let Some(v) = pitch {
+                next.pitch = v;
+            }
+            if let Some(h) = hologram {
+                next.hologram = h;
+            }
+            if let Some(l) = look_at_players {
+                next.look_at_players = l;
+            }
+            if let Some(s) = resolved_skin {
+                next.skin = s;
+            }
+            let arc = Arc::new(next);
+            npcs.insert(key.clone(), Arc::clone(&arc));
+
+            let mut pending = self.pending_skins.lock().unwrap();
+            if let Some(req_id) = skin_req_id {
+                pending.insert(key, req_id);
+            } else if is_skin_patched {
+                pending.remove(&key);
+            }
+            arc
+        };
+
+        self.broadcast(|| Control::NpcChanged(Arc::clone(&updated)));
+        if let (Some(target), Some(req_id)) = (fetch_target, skin_req_id) {
+            self.spawn_skin_fetch(plugin, &id, updated.uuid, &target, req_id);
+        }
+        serde_json::json!({"ok": true})
+    }
+
+    fn op_npc_remove(&self, plugin: &str, request: &Value) -> Value {
+        let Some(obj) = request.as_object() else {
+            return err_json("npc_remove request must be an object");
+        };
+        let id = match parse_npc_id(obj) {
+            Ok(id) => id,
+            Err(msg) => return err_json(&msg),
+        };
+        let key = (plugin.to_string(), id.clone());
+        let removed = {
+            let mut npcs = self.npcs.write().unwrap();
+            let removed = npcs.remove(&key).is_some();
+            if removed {
+                self.pending_skins.lock().unwrap().remove(&key);
+            }
+            removed
+        };
+        if removed {
+            self.broadcast(|| Control::NpcRemoved {
+                plugin: plugin.to_string(),
+                id: id.clone(),
+            });
+        }
+        serde_json::json!({"ok": removed})
+    }
+
+    fn op_npc_list(&self, plugin: &str) -> Value {
+        let mut items: Vec<Arc<npc::Npc>> = {
+            let npcs = self.npcs.read().unwrap();
+            npcs.iter()
+                .filter(|((p, _), _)| p == plugin)
+                .map(|(_, n)| Arc::clone(n))
+                .collect()
+        };
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Value::Array(items.iter().map(|n| npc_to_json(n)).collect())
+    }
+
+    fn op_player_position(&self, request: &Value) -> Value {
+        let Some(target) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let found = {
+            let players = self.players.lock().unwrap();
+            let Some(entry) = find_player_entry(&players, target) else {
+                return Value::Null;
+            };
+            if !entry.in_play.load(Ordering::Acquire) || entry.server.is_empty() {
+                return Value::Null;
+            }
+            (entry.server.clone(), Arc::clone(&entry.position))
+        };
+        let (server, pos_arc) = found;
+        let guard = pos_arc.lock().unwrap();
+        let Some(pos) = guard.as_ref() else {
+            return Value::Null;
+        };
+        serde_json::json!({
+            "server": server,
+            "world": pos.world,
+            "x": pos.x,
+            "y": pos.y,
+            "z": pos.z,
+            "yaw": pos.yaw,
+            "pitch": pos.pitch,
+        })
+    }
+
+    fn resolve_skin_player(&self, target: &str) -> Option<npc::Skin> {
+        {
+            let players = self.players.lock().unwrap();
+            if let Some((_, entry)) = find_player_with_uuid(&players, target)
+                && let Some(prop) = entry.properties.iter().find(|p| p.name == "textures")
+                && let Some(sig) = &prop.signature
+                && !prop.value.is_empty()
+                && !sig.is_empty()
+            {
+                return Some(npc::Skin {
+                    value: prop.value.clone(),
+                    signature: sig.clone(),
+                });
+            }
+        }
+        self.cached_skin(target)
+    }
+
+    fn cached_skin(&self, target: &str) -> Option<npc::Skin> {
+        let key = target.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut cache = self.skin_cache.lock().unwrap();
+        if let Some(entry) = cache.get(&key) {
+            if now.duration_since(entry.fetched_at) < SKIN_CACHE_TTL {
+                return Some(entry.skin.clone());
+            }
+            cache.remove(&key);
+        }
+        None
+    }
+
+    fn cache_skin(&self, target: &str, skin: npc::Skin) {
+        let key = target.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut cache = self.skin_cache.lock().unwrap();
+        cache.retain(|_, v| now.duration_since(v.fetched_at) < SKIN_CACHE_TTL);
+        if !cache.contains_key(&key)
+            && cache.len() >= MAX_SKIN_CACHE
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.fetched_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            key,
+            SkinCacheEntry {
+                skin,
+                fetched_at: now,
+            },
+        );
+    }
+
+    fn spawn_skin_fetch(&self, plugin: &str, id: &str, npc_uuid: Uuid, target: &str, req_id: u64) {
+        // Skip Mojang network calls in unit tests (online player skins and cache still work).
+        if !self.fetch_skins {
+            return;
+        }
+        let Some(proxy) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let plugin = plugin.to_string();
+        let id = id.to_string();
+        let target = target.to_string();
+        handle.spawn(async move {
+            let Some(skin) = fetch_mojang_skin(&proxy.http, &target).await else {
+                return;
+            };
+            proxy.cache_skin(&target, skin.clone());
+            let updated = {
+                let key = (plugin, id);
+                let mut npcs = proxy.npcs.write().unwrap();
+                let mut pending = proxy.pending_skins.lock().unwrap();
+                if pending.get(&key) != Some(&req_id) {
+                    None
+                } else if let Some(cur) = npcs.get(&key)
+                    && cur.uuid == npc_uuid
+                {
+                    pending.remove(&key);
+                    let mut next = (**cur).clone();
+                    next.skin = Some(skin);
+                    let arc = Arc::new(next);
+                    npcs.insert(key, Arc::clone(&arc));
+                    Some(arc)
+                } else {
+                    None
+                }
+            };
+            if let Some(npc) = updated {
+                proxy.broadcast(|| Control::NpcChanged(Arc::clone(&npc)));
+            }
+        });
+    }
+}
+
+enum NpcSkinPatch {
+    Keep,
+    Clear,
+    Direct(npc::Skin),
+    Player(String),
+}
+
+fn parse_npc_id(obj: &serde_json::Map<String, Value>) -> std::result::Result<String, String> {
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing or empty 'id'".to_string())?;
+    if id.chars().count() > MAX_NPC_ID_CHARS {
+        return Err(format!(
+            "'id' must be at most {MAX_NPC_ID_CHARS} characters"
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn parse_req_f64(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<f64, String> {
+    obj.get(field)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("missing or invalid '{field}'"))
+}
+
+fn parse_opt_f32(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<f32>, String> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(|n| Some(n as f32))
+            .ok_or_else(|| format!("invalid '{field}'")),
+    }
+}
+
+fn parse_patch_f64(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<f64>, String> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("invalid '{field}'")),
+    }
+}
+
+fn parse_patch_f32(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+) -> std::result::Result<Option<f32>, String> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(|n| Some(n as f32))
+            .ok_or_else(|| format!("invalid '{field}'")),
+    }
+}
+
+fn parse_npc_hologram(
+    obj: &serde_json::Map<String, Value>,
+) -> std::result::Result<Option<Vec<String>>, String> {
+    match obj.get("hologram") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(Vec::new())),
+        Some(Value::Array(arr)) => {
+            if arr.len() > MAX_NPC_HOLOGRAM_LINES {
+                return Err(format!(
+                    "'hologram' may have at most {MAX_NPC_HOLOGRAM_LINES} lines"
+                ));
+            }
+            let mut lines = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err("'hologram' entries must be strings".to_string());
+                };
+                if s.contains('\n') {
+                    return Err("'hologram' lines must not contain '\\n'".to_string());
+                }
+                lines.push(s.to_string());
+            }
+            Ok(Some(lines))
+        }
+        Some(_) => Err("'hologram' must be an array or null".to_string()),
+    }
+}
+
+fn parse_npc_skin_spec(
+    obj: &serde_json::Map<String, Value>,
+) -> std::result::Result<NpcSkinPatch, String> {
+    let raw_skin = obj.get("skin");
+    let raw_player = obj.get("skin_player");
+    let has_skin = raw_skin.is_some_and(|v| !v.is_null());
+    let has_player = raw_player.is_some_and(|v| !v.is_null());
+    if has_skin && has_player {
+        return Err("cannot set both 'skin' and 'skin_player'".to_string());
+    }
+    if let Some(v) = raw_skin
+        && !v.is_null()
+    {
+        let skin_obj = v.as_object().ok_or_else(|| "invalid 'skin'".to_string())?;
+        let value = skin_obj
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "'skin' requires non-empty 'value'".to_string())?
+            .to_string();
+        let signature = skin_obj
+            .get("signature")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "'skin' requires non-empty 'signature'".to_string())?
+            .to_string();
+        return Ok(NpcSkinPatch::Direct(npc::Skin { value, signature }));
+    }
+    if let Some(v) = raw_player
+        && !v.is_null()
+    {
+        let name = v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "invalid 'skin_player'".to_string())?
+            .to_string();
+        return Ok(NpcSkinPatch::Player(name));
+    }
+    if raw_skin.is_some() || raw_player.is_some() {
+        Ok(NpcSkinPatch::Clear)
+    } else {
+        Ok(NpcSkinPatch::Keep)
+    }
+}
+
+fn npc_to_json(npc: &npc::Npc) -> Value {
+    let skin = npc.skin.as_ref().map(|s| {
+        serde_json::json!({
+            "value": s.value,
+            "signature": s.signature,
+        })
+    });
+    serde_json::json!({
+        "id": npc.id,
+        "server": npc.server,
+        "world": npc.world,
+        "x": npc.x,
+        "y": npc.y,
+        "z": npc.z,
+        "yaw": npc.yaw,
+        "pitch": npc.pitch,
+        "skin": skin,
+        "hologram": npc.hologram,
+        "look_at_players": npc.look_at_players,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct MojangUuidResp {
+    id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct MojangProfileResp {
+    #[serde(default)]
+    properties: Vec<Property>,
+}
+
+async fn fetch_mojang_skin(http: &reqwest::Client, target: &str) -> Option<npc::Skin> {
+    let id = if let Ok(uuid) = Uuid::parse_str(target) {
+        uuid.simple().to_string()
+    } else if auth::valid_username(target) {
+        let url = format!("https://api.mojang.com/users/profiles/minecraft/{target}");
+        let resp = match http.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!("skin lookup failed for {target}: {e:#}");
+                return None;
+            }
+        };
+        if !resp.status().is_success() {
+            tracing::debug!("skin lookup for {target} returned {}", resp.status());
+            return None;
+        }
+        match resp.json::<MojangUuidResp>().await {
+            Ok(body) if !body.id.is_empty() => body.id,
+            Ok(_) => return None,
+            Err(e) => {
+                tracing::debug!("invalid Mojang profile JSON for {target}: {e:#}");
+                return None;
+            }
+        }
+    } else {
+        return None;
+    };
+
+    let url =
+        format!("https://sessionserver.mojang.com/session/minecraft/profile/{id}?unsigned=false");
+    let resp = match http.get(url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!("sessionserver skin fetch failed for {target}: {e:#}");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        tracing::debug!(
+            "sessionserver skin fetch for {target} returned {}",
+            resp.status()
+        );
+        return None;
+    }
+    let profile: MojangProfileResp = match resp.json().await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!("invalid sessionserver JSON for {target}: {e:#}");
+            return None;
+        }
+    };
+    let prop = profile
+        .properties
+        .into_iter()
+        .find(|p| p.name == "textures")?;
+    let sig = prop.signature.filter(|s| !s.is_empty())?;
+    if prop.value.is_empty() {
+        return None;
+    }
+    Some(npc::Skin {
+        value: prop.value,
+        signature: sig,
+    })
 }
 
 struct PlayerSnap {
@@ -2273,6 +2953,11 @@ impl Host for Proxy {
             "gui_open" => self.op_gui_open(plugin, request),
             "gui_set" => self.op_gui_set(plugin, request),
             "gui_close" => self.op_gui_close(plugin, request),
+            "npc_create" => self.op_npc_create(plugin, request),
+            "npc_update" => self.op_npc_update(plugin, request),
+            "npc_remove" => self.op_npc_remove(plugin, request),
+            "npc_list" => self.op_npc_list(plugin),
+            "player_position" => self.op_player_position(request),
             "http" => self.op_http(plugin, request),
             "login_decision" => self.op_login_decision(plugin, request),
             "console" => {
@@ -2872,6 +3557,7 @@ async fn login(
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let ping = Arc::new(AtomicU32::new(u32::MAX));
         let in_play = Arc::new(AtomicBool::new(false));
+        let position = Arc::new(Mutex::new(None));
         let properties = Arc::new(profile.properties.clone());
         let session_seq = proxy.next_session_seq.fetch_add(1, Ordering::Relaxed);
         let conflict = {
@@ -2889,6 +3575,7 @@ async fn login(
                         properties,
                         ping: ping.clone(),
                         in_play: in_play.clone(),
+                        position: position.clone(),
                         session_seq,
                         control: control_tx,
                         open_gui: None,
@@ -2946,13 +3633,24 @@ async fn login(
             control_rx,
             ping,
             in_play,
+            position,
             perms_guard,
             online_guard,
         )))
     })
     .await?;
 
-    let Some((ids, profile, conn, control_rx, ping, in_play, _perms_guard, _online_guard)) = ready
+    let Some((
+        ids,
+        profile,
+        conn,
+        control_rx,
+        ping,
+        in_play,
+        position,
+        _perms_guard,
+        _online_guard,
+    )) = ready
     else {
         return Ok(());
     };
@@ -3016,6 +3714,10 @@ async fn login(
         awaiting_login: true,
         open_menu: None,
         backend_window: None,
+        position,
+        pos: None,
+        spawned_npcs: HashMap::new(),
+        last_right_click: None,
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -3187,6 +3889,14 @@ struct Session<'a> {
     open_menu: Option<gui::OpenMenu>,
     /// Currently open backend container window id (if known), used to close/resync safely.
     backend_window: Option<i32>,
+    /// Latest tracked player position in PLAY, shared with `PlayerEntry` for `player_position`.
+    position: Arc<Mutex<Option<TrackedPosition>>>,
+    /// Local copy of tracked player `(x, y, z, yaw, pitch)` for look-at calculations.
+    pos: Option<(f64, f64, f64, f32, f32)>,
+    /// Proxy NPCs currently spawned on this client, keyed by `(plugin, id)`.
+    spawned_npcs: HashMap<(String, String), SpawnedNpc>,
+    /// Last NPC right-click `(key, time)` for 100 ms dual-hand debounce.
+    last_right_click: Option<((String, String), Instant)>,
 }
 
 #[derive(Default)]
@@ -3622,6 +4332,34 @@ impl Session<'_> {
                 }
                 Ok(Flow::Continue)
             }
+            Control::NpcChanged(npc) => {
+                if npc::entity_data(self.player.protocol).is_some() {
+                    if self.is_npc_visible(&npc) {
+                        self.upsert_spawned_npc(npc).await?;
+                    } else {
+                        let key = (npc.plugin.clone(), npc.id.clone());
+                        if let Some(old) = self.spawned_npcs.remove(&key)
+                            && self.state == State::Play
+                        {
+                            for pkt in npc::despawn_packets(&old.npc, self.player.protocol) {
+                                self.send_client(&pkt).await?;
+                            }
+                        }
+                    }
+                }
+                Ok(Flow::Continue)
+            }
+            Control::NpcRemoved { plugin, id } => {
+                if npc::entity_data(self.player.protocol).is_some()
+                    && let Some(old) = self.spawned_npcs.remove(&(plugin, id))
+                    && self.state == State::Play
+                {
+                    for pkt in npc::despawn_packets(&old.npc, self.player.protocol) {
+                        self.send_client(&pkt).await?;
+                    }
+                }
+                Ok(Flow::Continue)
+            }
         }
     }
 
@@ -3831,6 +4569,15 @@ impl Session<'_> {
                     }
                     self.backend_window = None;
                 }
+                if npc::entity_data(self.player.protocol).is_some()
+                    && (p.id == ids.play_sb_interact || Some(p.id) == ids.play_sb_attack)
+                    && self.handle_npc_interact(&p).await?
+                {
+                    return Ok(Flow::Continue);
+                }
+                if p.id == ids.play_sb_move_pos || p.id == ids.play_sb_move_pos_rot {
+                    self.record_player_move(&p).await?;
+                }
                 if let Some(t) = &self.play
                     && let Some(layout) = t.sb.get(p.id)
                 {
@@ -3847,6 +4594,9 @@ impl Session<'_> {
                     self.config_hash = Sha256::new();
                     self.world.reset();
                     self.keepalives.clear();
+                    self.spawned_npcs.clear();
+                    self.clear_pos();
+                    self.last_right_click = None;
                     // The client left play: it closes its screens itself.
                     self.clear_gui_on_switch(false).await?;
                 } else if p.id == ids.play_sb_keepalive {
@@ -3911,6 +4661,9 @@ impl Session<'_> {
                     self.awaiting_login = true;
                     self.config_hash = Sha256::new();
                     self.world.reset();
+                    self.spawned_npcs.clear();
+                    self.clear_pos();
+                    self.last_right_click = None;
                     if !std::mem::take(&mut self.settings_sent) {
                         self.replay_client_settings().await?;
                     }
@@ -4205,10 +4958,24 @@ impl Session<'_> {
         {
             b.kicked = true;
         }
+        let (is_login, is_respawn) = match &self.play {
+            Some(t) if self.state == State::Play => {
+                (t.pp.cb_login == Some(p.id), t.pp.cb_respawn == Some(p.id))
+            }
+            _ => (false, false),
+        };
         self.send_client(&p).await?;
         // The first play packet after configuration is the backend's Login.
-        if self.awaiting_login && self.state == State::Play {
-            self.flush_pending_effects().await?;
+        if self.state == State::Play {
+            if is_login || is_respawn {
+                self.spawned_npcs.clear();
+                self.clear_pos();
+            }
+            if self.awaiting_login {
+                self.flush_pending_effects().await?;
+            } else if is_login || is_respawn {
+                self.sync_npcs().await?;
+            }
         }
         Ok(Flow::Continue)
     }
@@ -4218,7 +4985,233 @@ impl Session<'_> {
         for pkt in std::mem::take(&mut self.pending_effects) {
             self.send_client(&pkt).await?;
         }
+        self.sync_npcs().await?;
         Ok(())
+    }
+
+    fn is_npc_visible(&self, npc: &npc::Npc) -> bool {
+        if npc::entity_data(self.player.protocol).is_none()
+            || self.state != State::Play
+            || self.awaiting_login
+        {
+            return false;
+        }
+        if self.current() != npc.server {
+            return false;
+        }
+        match &npc.world {
+            None => true,
+            Some(w) => self.world.dimension.as_ref().is_some_and(|d| d.name == *w),
+        }
+    }
+
+    async fn sync_npcs(&mut self) -> Result<()> {
+        if npc::entity_data(self.player.protocol).is_none()
+            || self.state != State::Play
+            || self.awaiting_login
+        {
+            return Ok(());
+        }
+        let server = self.current();
+        let world = self.world.dimension.as_ref().map(|d| d.name.as_str());
+        let desired: Vec<Arc<npc::Npc>> = {
+            let npcs = self.proxy.npcs.read().unwrap();
+            let mut list: Vec<Arc<npc::Npc>> = npcs
+                .values()
+                .filter(|n| {
+                    n.server == server && n.world.as_deref().is_none_or(|w| world == Some(w))
+                })
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| a.plugin.cmp(&b.plugin).then_with(|| a.id.cmp(&b.id)));
+            list
+        };
+        let desired_keys: HashSet<(String, String)> = desired
+            .iter()
+            .map(|n| (n.plugin.clone(), n.id.clone()))
+            .collect();
+        let stale_keys: Vec<(String, String)> = self
+            .spawned_npcs
+            .keys()
+            .filter(|k| !desired_keys.contains(*k))
+            .cloned()
+            .collect();
+        for k in stale_keys {
+            if let Some(old) = self.spawned_npcs.remove(&k) {
+                for pkt in npc::despawn_packets(&old.npc, self.player.protocol) {
+                    self.send_client(&pkt).await?;
+                }
+            }
+        }
+        for npc in desired {
+            self.upsert_spawned_npc(npc).await?;
+        }
+        Ok(())
+    }
+
+    async fn upsert_spawned_npc(&mut self, npc: Arc<npc::Npc>) -> Result<()> {
+        let protocol = self.player.protocol;
+        let key = (npc.plugin.clone(), npc.id.clone());
+        let needs_respawn = self.spawned_npcs.get(&key).is_some_and(|old| {
+            old.npc.entity_id != npc.entity_id
+                || old.npc.uuid != npc.uuid
+                || old.npc.skin != npc.skin
+        });
+        if needs_respawn && let Some(old) = self.spawned_npcs.remove(&key) {
+            for pkt in npc::despawn_packets(&old.npc, protocol) {
+                self.send_client(&pkt).await?;
+            }
+        }
+        if let Some(existing) = self.spawned_npcs.get_mut(&key) {
+            let pos_or_rot_changed = existing.npc.x != npc.x
+                || existing.npc.y != npc.y
+                || existing.npc.z != npc.z
+                || existing.npc.yaw != npc.yaw
+                || existing.npc.pitch != npc.pitch;
+            let holo_changed = existing.npc.hologram != npc.hologram;
+            let had_holo = !existing.npc.hologram.is_empty();
+            let mut pkts = Vec::new();
+            if pos_or_rot_changed {
+                pkts.extend(npc::move_packets(&npc, protocol));
+                existing.yaw_b = npc::angle_byte(npc.yaw);
+                existing.pitch_b = npc::angle_byte(npc.pitch);
+            }
+            if holo_changed {
+                pkts.extend(npc::hologram_update_packets(&npc, protocol, had_holo));
+            }
+            existing.npc = npc;
+            for pkt in pkts {
+                self.send_client(&pkt).await?;
+            }
+            self.apply_look_for_key(&key).await?;
+            return Ok(());
+        }
+
+        for pkt in npc::spawn_packets(&npc, protocol) {
+            self.send_client(&pkt).await?;
+        }
+        let spawned = SpawnedNpc {
+            yaw_b: npc::angle_byte(npc.yaw),
+            pitch_b: npc::angle_byte(npc.pitch),
+            npc,
+        };
+        self.spawned_npcs.insert(key.clone(), spawned);
+        self.apply_look_for_key(&key).await?;
+        Ok(())
+    }
+
+    async fn apply_look_for_key(&mut self, key: &(String, String)) -> Result<()> {
+        let protocol = self.player.protocol;
+        let pkts = {
+            let Some(s) = self.spawned_npcs.get_mut(key) else {
+                return Ok(());
+            };
+            compute_look_update(s, self.pos, protocol)
+        };
+        for pkt in pkts {
+            self.send_client(&pkt).await?;
+        }
+        Ok(())
+    }
+
+    async fn update_npc_looks(&mut self) -> Result<()> {
+        let protocol = self.player.protocol;
+        let mut pkts = Vec::new();
+        for s in self.spawned_npcs.values_mut() {
+            pkts.extend(compute_look_update(s, self.pos, protocol));
+        }
+        for pkt in pkts {
+            self.send_client(&pkt).await?;
+        }
+        Ok(())
+    }
+
+    async fn record_player_move(&mut self, p: &Packet) -> Result<()> {
+        let Some((x, y, z)) = npc::parse_move(&p.data) else {
+            return Ok(());
+        };
+        let (yaw, pitch) = if p.id == self.ids.play_sb_move_pos_rot && p.data.len() >= 32 {
+            let yaw = f32::from_be_bytes(p.data[24..28].try_into().unwrap());
+            let pitch = f32::from_be_bytes(p.data[28..32].try_into().unwrap());
+            if yaw.is_finite() && pitch.is_finite() {
+                (yaw, pitch)
+            } else {
+                self.pos.map_or((0.0, 0.0), |(_, _, _, yw, pt)| (yw, pt))
+            }
+        } else {
+            self.pos.map_or((0.0, 0.0), |(_, _, _, yw, pt)| (yw, pt))
+        };
+        self.pos = Some((x, y, z, yaw, pitch));
+        let world = self.world.dimension.as_ref().map(|d| d.name.clone());
+        *self.position.lock().unwrap() = Some(TrackedPosition {
+            world,
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+        });
+        if npc::entity_data(self.player.protocol).is_some() {
+            self.update_npc_looks().await?;
+        }
+        Ok(())
+    }
+
+    fn clear_pos(&mut self) {
+        self.pos = None;
+        *self.position.lock().unwrap() = None;
+    }
+
+    async fn handle_npc_interact(&mut self, p: &Packet) -> Result<bool> {
+        let Ok(target) = p.reader().varint() else {
+            return Ok(false);
+        };
+        let Some((plugin, id)) = self
+            .spawned_npcs
+            .values()
+            .find(|s| {
+                s.npc.entity_id == target
+                    || (!s.npc.hologram.is_empty() && s.npc.hologram_entity_id() == target)
+            })
+            .map(|s| (s.npc.plugin.clone(), s.npc.id.clone()))
+        else {
+            return Ok(false);
+        };
+
+        let parsed = if p.id == self.ids.play_sb_interact {
+            npc::parse_interact(&p.data, self.player.protocol)
+        } else {
+            npc::parse_attack(&p.data).map(|t| (t, npc::Click::Left, false))
+        };
+        if let Some((_, click, sneaking)) = parsed {
+            if click == npc::Click::Right {
+                let now = Instant::now();
+                let key = (plugin.clone(), id.clone());
+                if let Some((prev_key, prev_at)) = &self.last_right_click
+                    && *prev_key == key
+                    && now.duration_since(*prev_at) < NPC_RIGHT_CLICK_DEBOUNCE
+                {
+                    return Ok(true);
+                }
+                self.last_right_click = Some((key, now));
+            }
+            let click_str = match click {
+                npc::Click::Left => "left",
+                npc::Click::Right => "right",
+            };
+            self.proxy.plugins().dispatch_to(
+                &plugin,
+                &Event::NpcClick {
+                    player: self.player_json(),
+                    id,
+                    click: click_str.to_string(),
+                    sneaking,
+                },
+                self.proxy,
+            );
+        }
+        // Always drop interact/attack packets targeting proxy NPCs (never forward to backend).
+        Ok(true)
     }
 
     /// Entity id rewriting and world tracking for a clientbound play packet.
@@ -4390,6 +5383,8 @@ impl Session<'_> {
         self.can_receive_chat = false;
         self.pending_swap_metric = false;
         self.keepalives.clear();
+        self.clear_pos();
+        self.last_right_click = None;
         let client_in_play = self.state == State::Play;
         self.clear_gui_on_switch(client_in_play).await?;
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
@@ -4401,6 +5396,7 @@ impl Session<'_> {
                     for pkt in self.view.after_switch(false) {
                         self.send_client(&pkt).await?;
                     }
+                    self.awaiting_login = true;
                     // Turn the backend's Login into a world swap, if the client's world allows.
                     self.swap_pending = self.play.is_some() && self.world.dimension.is_some();
                     if is_fallback {
@@ -4435,6 +5431,8 @@ impl Session<'_> {
         self.send_client(&Packet::new(self.ids.play_cb_start_config, vec![]))
             .await?;
         self.state = State::Switching;
+        self.awaiting_login = true;
+        self.spawned_npcs.clear();
         self.swap_pending = false;
         Ok(())
     }
@@ -5029,6 +6027,30 @@ fn parse_chat_offset(r: &mut Reader<'_>) -> Result<i32> {
         r.bytes(256)?; // signature
     }
     r.varint()
+}
+
+fn compute_look_update(
+    s: &mut SpawnedNpc,
+    pos: Option<(f64, f64, f64, f32, f32)>,
+    protocol: i32,
+) -> Vec<Packet> {
+    let target = if s.npc.look_at_players
+        && let Some((px, py, pz, _, _)) = pos
+    {
+        npc::look_angles(&s.npc, px, py, pz)
+    } else {
+        None
+    };
+    let (yaw, pitch) = target.unwrap_or((s.npc.yaw, s.npc.pitch));
+    let yb = npc::angle_byte(yaw);
+    let pb = npc::angle_byte(pitch);
+    if yb != s.yaw_b || pb != s.pitch_b {
+        s.yaw_b = yb;
+        s.pitch_b = pb;
+        npc::look_packets(&s.npc, protocol, yaw, pitch)
+    } else {
+        Vec::new()
+    }
 }
 
 /// System chat payload: component followed by the "overlay" (action bar) flag.

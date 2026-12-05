@@ -136,6 +136,14 @@ pub enum Event {
         protocol: i32,
         host: String,
     },
+    /// Click on a proxy-side NPC (added in 1.6).
+    /// Route with [`Plugins::dispatch_to`].
+    NpcClick {
+        player: Value,
+        id: String,
+        click: String,
+        sneaking: bool,
+    },
 }
 
 /// Cancellation result for `switch` and `chat` events (boolean or message string).
@@ -316,7 +324,7 @@ impl Plugins {
     /// their responses (first value set for each field wins). `Command` and
     /// `TabComplete` events go only to the plugin owning that command; `PluginMessage`
     /// goes only to plugins that declared that channel. `Timer`, `HttpResponse`, `GuiClick`,
-    /// and `GuiClose` events are plugin-owned and must be sent with [`Plugins::dispatch_to`].
+    /// `GuiClose`, and `NpcClick` events are plugin-owned and must be sent with [`Plugins::dispatch_to`].
     pub fn dispatch(&self, event: &Event, host: &dyn Host) -> Response {
         if matches!(
             event,
@@ -324,6 +332,7 @@ impl Plugins {
                 | Event::HttpResponse { .. }
                 | Event::GuiClick { .. }
                 | Event::GuiClose { .. }
+                | Event::NpcClick { .. }
         ) {
             tracing::warn!(
                 "plugin-owned event `{}` must be dispatched with Plugins::dispatch_to",
@@ -504,6 +513,11 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
         },
         Event::ServerList { .. } => EventMeta {
             name: "server_list",
+            command: None,
+            channel: None,
+        },
+        Event::NpcClick { .. } => EventMeta {
+            name: "npc_click",
             command: None,
             channel: None,
         },
@@ -966,6 +980,22 @@ mod tests {
             })
             .unwrap(),
             json!({"event": "server_list", "address": "1.2.3.4", "protocol": 774, "host": "play.example.com"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::NpcClick {
+                player: player.clone(),
+                id: "survival".into(),
+                click: "right".into(),
+                sneaking: false,
+            })
+            .unwrap(),
+            json!({
+                "event": "npc_click",
+                "player": player,
+                "id": "survival",
+                "click": "right",
+                "sneaking": false
+            })
         );
     }
 
@@ -2084,5 +2114,34 @@ mod tests {
         assert_eq!(recorded[0].1, serde_json::to_value(&click_ev).unwrap());
         assert_eq!(recorded[1].0, "alpha");
         assert_eq!(recorded[1].1, serde_json::to_value(&close_ev).unwrap());
+    }
+
+    #[test]
+    fn npc_click_event_routes_only_to_owner_and_never_broadcasts() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let p_a =
+            echo_event_wat(r#"{"abi":1,"name":"alpha","version":"1.6","events":["npc_click"]}"#);
+        let p_b =
+            echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.6","events":["npc_click"]}"#);
+        plugins.load_bytes("01_alpha.wasm", &p_a, &host).unwrap();
+        plugins.load_bytes("02_beta.wasm", &p_b, &host).unwrap();
+
+        let click_ev = Event::NpcClick {
+            player: json!({"name": "Steve"}),
+            id: "guide".into(),
+            click: "left".into(),
+            sneaking: true,
+        };
+
+        // dispatch() must never broadcast NpcClick.
+        let _ = plugins.dispatch(&click_ev, &host);
+        assert!(host.recorded().is_empty());
+
+        let _ = plugins.dispatch_to("alpha", &click_ev, &host);
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "alpha");
+        assert_eq!(recorded[0].1, serde_json::to_value(&click_ev).unwrap());
     }
 }

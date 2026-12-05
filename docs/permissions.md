@@ -52,6 +52,8 @@ Like LuckPerms, meta is stored as ordinary permission nodes in the same tables:
 | `sweep.command.send` | Use `/send` | Denied unless granted |
 | `sweep.command.glist` | Use `/glist` | Denied unless granted |
 | `sweep.command.alert` | Use `/alert` | Denied unless granted |
+| `sweep.command.kick` | Use `/kick` | Denied unless granted |
+| `sweep.command.reload` | Use `/reload` | Denied unless granted |
 | `sweep.command.perm` | Use `/perm` | Denied unless granted |
 
 Plugin commands check the permission declared by the plugin (denied unless granted). The console can run everything without permission checks.
@@ -64,6 +66,7 @@ Run permission commands in game with `/perm ...` or from the console with `perm 
 /perm user <player> info
 /perm user <player> permission set <node> [true|false] [server=<name>] [expiry=<duration>]
 /perm user <player> permission unset <node> [server=<name>]
+/perm user <player> permission check <node> [server=<name>]
 /perm user <player> parent add <group>
 /perm user <player> parent remove <group>
 /perm user <player> parent set <group>
@@ -88,6 +91,7 @@ Run permission commands in game with `/perm ...` or from the console with `perm 
 /perm group <group> meta removesuffix <priority>
 
 /perm groups
+/perm sync
 ```
 
 - `parent set <group>` makes `<group>` the player's primary group and removes other parents.
@@ -100,6 +104,8 @@ In-game admin commands match the console commands:
 - `/send <player|all> <server>` — move a player (or everyone) to a server.
 - `/glist` — list online players per server.
 - `/alert <message>` — broadcast a message to all players.
+- `/kick <player> [reason]` — disconnect a player.
+- `/reload` — reload `sweep.toml`.
 
 ## Quick start
 

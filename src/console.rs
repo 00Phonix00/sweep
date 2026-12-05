@@ -76,7 +76,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
                 .plugins()
                 .commands()
                 .into_iter()
-                .find(|c| c.name.eq_ignore_ascii_case(cmd_raw))
+                .find(|c| c.matches(cmd_raw))
             {
                 let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
                 let resp = proxy.plugins().dispatch(
@@ -252,6 +252,7 @@ pub async fn run(proxy: Arc<Proxy>) {
 /// Kicks everyone and exits after a brief pause so disconnect packets flush.
 pub async fn shutdown(proxy: &Proxy) {
     tracing::info!("shutting down");
+    proxy.dispatch_shutdown_disable();
     proxy.cleanup_control_socket();
     proxy.broadcast(|| Control::Kick(messages::shutdown()));
     tokio::time::sleep(Duration::from_millis(500)).await;

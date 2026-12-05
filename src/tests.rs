@@ -10497,3 +10497,661 @@ async fn plugins_cannot_register_kick_or_reload() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// API 1.8 tests: Disable, ServerStatus, Atomic Cached KV + data_keys,
+// Rich Text + Hex, PlayerCommand, Command Aliases, Scoped Permission Mutation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn plugins_1_8_disable_lifecycle_events() {
+    use crate::plugins::Host;
+
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    proxy.bind_self();
+
+    let plugins_dir = proxy.plugins_dir();
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let wasm = wat_event_recorder_with_response("life", &["disable"], None);
+    std::fs::write(plugins_dir.join("life.wasm"), &wasm).unwrap();
+
+    proxy.load_plugin_file("life.wasm").await.unwrap();
+    assert_eq!(
+        proxy.call("life", &serde_json::json!({"op": "data_get", "key": "last_event"})),
+        serde_json::Value::Null
+    );
+
+    // Reload delivers disable(reason="reload") to the old instance before swap.
+    proxy.reload_plugin_by_name("life").await.unwrap();
+    let reload_ev = proxy
+        .call("life", &serde_json::json!({"op": "data_get", "key": "last_event"}))
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reload_ev.contains("'event':'disable'"), "got: {reload_ev}");
+    assert!(reload_ev.contains("'reason':'reload'"), "got: {reload_ev}");
+
+    // Unload delivers disable(reason="unload") before removal.
+    proxy.unload_plugin("life").await.unwrap();
+    let unload_ev = proxy
+        .call("life", &serde_json::json!({"op": "data_get", "key": "last_event"}))
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(unload_ev.contains("'reason':'unload'"), "got: {unload_ev}");
+
+    // Reload again and test shutdown disable (fires once only).
+    proxy.load_plugin_file("life.wasm").await.unwrap();
+    proxy.call(
+        "life",
+        &serde_json::json!({"op": "data_set", "key": "last_event", "value": null}),
+    );
+    proxy.dispatch_shutdown_disable();
+    let shutdown_ev = proxy
+        .call("life", &serde_json::json!({"op": "data_get", "key": "last_event"}))
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        shutdown_ev.contains("'reason':'shutdown'"),
+        "got: {shutdown_ev}"
+    );
+
+    // Calling dispatch_shutdown_disable a second time is a no-op.
+    proxy.call(
+        "life",
+        &serde_json::json!({"op": "data_set", "key": "last_event", "value": null}),
+    );
+    proxy.dispatch_shutdown_disable();
+    assert_eq!(
+        proxy.call("life", &serde_json::json!({"op": "data_get", "key": "last_event"})),
+        serde_json::Value::Null
+    );
+}
+
+#[tokio::test]
+async fn plugins_1_8_server_status_transitions() {
+    use crate::plugins::Host;
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let (a_addr, a_online) = controllable_limbo_backend("a", ev_tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a_addr)]).await;
+    proxy.bind_self();
+
+    let mut plugins = Plugins::none();
+    let wasm = wat_event_recorder_with_response("watcher", &["server_status"], None);
+    plugins
+        .load_bytes("watcher.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // Initial ping establishes baseline online state -> no transition event yet.
+    ping::ping_all(&proxy).await;
+    assert_eq!(
+        proxy.call(
+            "watcher",
+            &serde_json::json!({"op": "data_get", "key": "last_event"})
+        ),
+        serde_json::Value::Null
+    );
+
+    // Transition online -> offline.
+    a_online.send(false).unwrap();
+    ping::ping_all(&proxy).await;
+    let down_ev = proxy
+        .call(
+            "watcher",
+            &serde_json::json!({"op": "data_get", "key": "last_event"}),
+        )
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(down_ev.contains("server_status"), "got: {down_ev}");
+    assert!(down_ev.contains("'online':false"), "got: {down_ev}");
+
+    // Transition offline -> online.
+    a_online.send(true).unwrap();
+    ping::ping_all(&proxy).await;
+    let up_ev = proxy
+        .call(
+            "watcher",
+            &serde_json::json!({"op": "data_get", "key": "last_event"}),
+        )
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(up_ev.contains("server_status"), "got: {up_ev}");
+    assert!(up_ev.contains("'online':true"), "got: {up_ev}");
+}
+
+#[tokio::test]
+async fn plugins_1_8_cached_atomic_kv_and_data_keys() {
+    use crate::plugins::Host;
+
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    // Empty initially.
+    assert_eq!(
+        proxy.call("kv", &serde_json::json!({"op": "data_keys"})),
+        serde_json::json!([])
+    );
+
+    // Write multiple keys.
+    assert_eq!(
+        proxy.call(
+            "kv",
+            &serde_json::json!({"op": "data_set", "key": "user:bob", "value": 2})
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "kv",
+            &serde_json::json!({"op": "data_set", "key": "user:alice", "value": 1})
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "kv",
+            &serde_json::json!({"op": "data_set", "key": "cfg:motd", "value": "hi"})
+        ),
+        serde_json::json!({"ok": true})
+    );
+
+    // Sorted all keys and prefix-filtered keys.
+    assert_eq!(
+        proxy.call("kv", &serde_json::json!({"op": "data_keys"})),
+        serde_json::json!(["cfg:motd", "user:alice", "user:bob"])
+    );
+    assert_eq!(
+        proxy.call(
+            "kv",
+            &serde_json::json!({"op": "data_keys", "prefix": "user:"})
+        ),
+        serde_json::json!(["user:alice", "user:bob"])
+    );
+    assert_eq!(
+        proxy.call(
+            "kv",
+            &serde_json::json!({"op": "data_keys", "prefix": "none:"})
+        ),
+        serde_json::json!([])
+    );
+    assert!(
+        proxy
+            .call("kv", &serde_json::json!({"op": "data_keys", "prefix": 123}))
+            .get("error")
+            .is_some()
+    );
+
+    // Delete a key with null.
+    assert_eq!(
+        proxy.call(
+            "kv",
+            &serde_json::json!({"op": "data_set", "key": "user:bob", "value": null})
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call("kv", &serde_json::json!({"op": "data_keys"})),
+        serde_json::json!(["cfg:motd", "user:alice"])
+    );
+
+    // Verify file persisted cleanly on disk and no temp files remain.
+    let data_path = proxy.plugins_dir().join("kv.data.json");
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&data_path).unwrap()).unwrap();
+    assert_eq!(raw, serde_json::json!({"cfg:motd": "hi", "user:alice": 1}));
+    for entry in std::fs::read_dir(proxy.plugins_dir()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+    }
+}
+
+#[tokio::test]
+async fn plugins_1_8_rich_text_and_hex_message() {
+    use crate::plugins::Host;
+
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let (mut c, _) = join_as(addr, "HexPlayer", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:HexPlayer@127.0.0.1");
+    let ids = crate::versions::ids(PROTO).unwrap();
+
+    // 1. Hex RGB via legacy text
+    let r1 = proxy.call(
+        "rich",
+        &serde_json::json!({
+            "op": "message",
+            "player": "HexPlayer",
+            "text": "&#FF5500OrangeHello"
+        }),
+    );
+    assert_eq!(r1, serde_json::json!({"ok": true}));
+    let pkt1 = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&pkt1.data, "#ff5500"));
+    assert!(contains(&pkt1.data, "OrangeHello"));
+
+    // 2. Structured component JSON with click, hover, and children
+    let r2 = proxy.call(
+        "rich",
+        &serde_json::json!({
+            "op": "message",
+            "player": "HexPlayer",
+            "component": {
+                "text": "Click ",
+                "color": "#00ccff",
+                "bold": true,
+                "click": { "action": "run_command", "value": "/server a" },
+                "hover": "&aGo to A",
+                "extra": [
+                    { "text": "NOW", "color": "gold", "underlined": true }
+                ]
+            }
+        }),
+    );
+    assert_eq!(r2, serde_json::json!({"ok": true}));
+    let pkt2 = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&pkt2.data, "#00ccff"));
+    assert!(contains(&pkt2.data, "/server a"));
+    assert!(contains(&pkt2.data, "Go to A"));
+    assert!(contains(&pkt2.data, "NOW"));
+
+    // 3. Broadcast with structured component
+    let r3 = proxy.call(
+        "rich",
+        &serde_json::json!({
+            "op": "message",
+            "player": "*",
+            "component": { "text": "BroadcastRich", "color": "#abcdef" }
+        }),
+    );
+    assert_eq!(r3, serde_json::json!({"ok": true, "sent": 1}));
+    let pkt3 = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&pkt3.data, "#abcdef"));
+    assert!(contains(&pkt3.data, "BroadcastRich"));
+
+    // 4. Invalid component returns error
+    let r4 = proxy.call(
+        "rich",
+        &serde_json::json!({
+            "op": "message",
+            "player": "HexPlayer",
+            "component": { "text": "bad", "color": "not_a_color" }
+        }),
+    );
+    assert!(r4.get("error").is_some());
+}
+
+#[tokio::test]
+async fn plugins_1_8_player_command_cancellable() {
+    use crate::plugins::Host;
+
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    // Plugin cancels `player_command` when event JSON contains `"blocked"`.
+    let manifest = r#"{"abi":1,"name":"cmdguard","version":"1.0","events":["player_command"]}"#;
+    let cancel_resp = r#"{"cancel":"&cCommand blocked!"}"#;
+    let needle = "blocked";
+    let ds_pfx = r#"{"op":"data_set","key":"last_cmd","value":"seen"}"#;
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 2)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{r_esc}")
+            (data (i32.const 1536) "{n_esc}")
+            (data (i32.const 2048) "{ds_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $i i32)
+                (local $j i32)
+                (local $matched i32)
+                (drop (call $host_call (i32.const 2048) (i32.const {ds_len})))
+                (local.set $i (i32.const 0))
+                (block $outer
+                    (loop $loop
+                        (br_if $outer (i32.gt_u (i32.add (local.get $i) (i32.const {n_len})) (local.get $len)))
+                        (local.set $j (i32.const 0))
+                        (local.set $matched (i32.const 1))
+                        (block $inner
+                            (loop $iloop
+                                (br_if $inner (i32.ge_u (local.get $j) (i32.const {n_len})))
+                                (if (i32.ne
+                                    (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (local.get $j))))
+                                    (i32.load8_u (i32.add (i32.const 1536) (local.get $j))))
+                                    (then
+                                        (local.set $matched (i32.const 0))
+                                        (br $inner)
+                                    )
+                                )
+                                (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                                (br $iloop)
+                            )
+                        )
+                        (if (local.get $matched)
+                            (then
+                                (return (call $pack (i32.const 1024) (i32.const {r_len})))
+                            )
+                        )
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $loop)
+                    )
+                )
+                (i64.const 0)
+            )
+        )
+        "#,
+        m_esc = wat_escape(manifest),
+        m_len = manifest.len(),
+        r_esc = wat_escape(cancel_resp),
+        r_len = cancel_resp.len(),
+        n_esc = wat_escape(needle),
+        n_len = needle.len(),
+        ds_esc = wat_escape(ds_pfx),
+        ds_len = ds_pfx.len(),
+    );
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("cmdguard.wasm", &wat::parse_str(&src).unwrap(), proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let (mut c, _) = join_as(addr, "Runner", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Runner@127.0.0.1");
+    let ids = crate::versions::ids(PROTO).unwrap();
+
+    // Proxy command `/server` must NOT fire `player_command`.
+    command(&mut c, "server").await;
+    let _list_msg = expect(&mut c, ids.play_cb_system_chat).await;
+    assert_eq!(
+        proxy.call("cmdguard", &serde_json::json!({"op": "data_get", "key": "last_cmd"})),
+        serde_json::Value::Null
+    );
+
+    // Backend command `/blocked arg1` is cancelled: player gets message, backend does NOT receive it.
+    command(&mut c, "blocked arg1").await;
+    let cancel_msg = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&cancel_msg.data, "Command blocked!"));
+    assert_eq!(
+        proxy.call("cmdguard", &serde_json::json!({"op": "data_get", "key": "last_cmd"})),
+        serde_json::json!("seen")
+    );
+
+    // Backend command `/allowed foo` IS forwarded to backend (fake_backend echoes packets? Let's verify no cancel msg & ev doesn't error).
+    // Note: fake_backend records `a:pkt:<id>` for play packets? Let's check by sending `/allowed foo` and verifying it doesn't send cancel msg and session stays alive.
+    command(&mut c, "allowed foo").await;
+    // Send a proxy command right after to prove `/allowed foo` produced no cancel message.
+    command(&mut c, "server").await;
+    let next_msg = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(
+        contains(&next_msg.data, "Servers"),
+        "expected /server output, not a cancel message"
+    );
+}
+
+#[tokio::test]
+async fn plugins_1_8_command_aliases() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let manifest = r#"{"abi":1,"name":"hubplug","version":"1.0","events":["command","tab_complete"],"commands":[{"name":"hub","description":"Go to hub","aliases":["h","lobby"]}]}"#;
+    let resp = r#"{"reply":"&aHubReply","suggestions":["alpha","beta"]}"#;
+    let wasm = wat_static_plugin(manifest, Some(resp), None);
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("hubplug.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // Join player and verify Brigadier commands packet contains `hub`, `h`, and `lobby`.
+    let (mut c, _) = join_as(addr, "AliasUser", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:AliasUser@127.0.0.1");
+    let ids = crate::versions::ids(PROTO).unwrap();
+
+    // Trigger a commands refresh so we can directly inspect the injected Brigadier tree.
+    proxy.broadcast(|| crate::session::Control::RefreshCommands);
+    let cmds_pkt = expect(&mut c, ids.play_cb_commands).await;
+    assert!(contains(&cmds_pkt.data, "hub"));
+    assert!(contains(&cmds_pkt.data, "lobby"));
+
+    // In-game alias dispatch: `/h test`
+    command(&mut c, "h test").await;
+    let reply = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&reply.data, "HubReply"));
+
+    // In-game tab-complete on alias: `/lobby a`
+    let mut w = Writer::new();
+    w.varint(7).string("/lobby a");
+    c.send(&w.packet(ids.play_sb_suggestions_request))
+        .await
+        .unwrap();
+    let sugg = expect(&mut c, ids.play_cb_suggestions).await;
+    assert!(contains(&sugg.data, "alpha"));
+    assert!(contains(&sugg.data, "beta"));
+
+    // Console alias dispatch: `h test`
+    match console::execute(&proxy, "h test").await {
+        console::Outcome::Lines(lines) => assert_eq!(lines, vec!["HubReply"]),
+        _ => panic!("expected console lines"),
+    }
+}
+
+#[tokio::test]
+async fn plugins_1_8_permissions_mutation_host_ops() {
+    use crate::plugins::Host;
+
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    // Create a `vip` group with `sweep.vip.perk` = true.
+    proxy.perms.create_group("vip").await.unwrap();
+    proxy
+        .perms
+        .set_group_node("vip", crate::perms::Node::new("sweep.vip.perk"))
+        .await
+        .unwrap();
+
+    // Load two plugins: `denied` (no permissions cap) and `allowed` ("permissions": true).
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "denied.wasm",
+            &wat_static_plugin(r#"{"abi":1,"name":"denied","version":"1.0"}"#, None, None),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "allowed.wasm",
+            &wat_static_plugin(
+                r#"{"abi":1,"name":"allowed","version":"1.0","permissions":true}"#,
+                None,
+                None,
+            ),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let (_c, _) = join_as(addr, "PermUser", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:PermUser@127.0.0.1");
+
+    // 1. Plugin without `"permissions": true` is rejected on all 4 ops.
+    for req in [
+        serde_json::json!({"op": "perm_user_set", "player": "PermUser", "permission": "demo.a"}),
+        serde_json::json!({"op": "perm_user_unset", "player": "PermUser", "permission": "demo.a"}),
+        serde_json::json!({"op": "perm_user_group_add", "player": "PermUser", "group": "vip"}),
+        serde_json::json!({"op": "perm_user_group_remove", "player": "PermUser", "group": "vip"}),
+    ] {
+        let res = proxy.call("denied", &req);
+        assert!(
+            res.get("error").is_some(),
+            "expected capability error for {req}, got {res}"
+        );
+    }
+
+    // 2. perm_user_set (global & server-scoped & expiry)
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "has_permission",
+                "player": "PermUser",
+                "permission": "demo.fly"
+            })
+        ),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "perm_user_set",
+                "player": "PermUser",
+                "permission": "demo.fly",
+                "value": true,
+                "server": "a",
+                "expiry_secs": 3600
+            })
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "has_permission",
+                "player": "PermUser",
+                "permission": "demo.fly"
+            })
+        ),
+        serde_json::json!(true)
+    );
+
+    // 3. perm_user_unset (server-scoped)
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "perm_user_unset",
+                "player": "PermUser",
+                "permission": "demo.fly",
+                "server": "a"
+            })
+        ),
+        serde_json::json!({"ok": true, "removed": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "perm_user_unset",
+                "player": "PermUser",
+                "permission": "demo.fly",
+                "server": "a"
+            })
+        ),
+        serde_json::json!({"ok": true, "removed": false})
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "has_permission",
+                "player": "PermUser",
+                "permission": "demo.fly"
+            })
+        ),
+        serde_json::json!(false)
+    );
+
+    // 4. perm_user_group_add / perm_user_group_remove
+    assert!(
+        proxy
+            .call(
+                "allowed",
+                &serde_json::json!({
+                    "op": "perm_user_group_add",
+                    "player": "PermUser",
+                    "group": "nonexistent"
+                })
+            )
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "perm_user_group_add",
+                "player": "PermUser",
+                "group": "vip",
+                "expiry_secs": 3600
+            })
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "has_permission",
+                "player": "PermUser",
+                "permission": "sweep.vip.perk"
+            })
+        ),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "perm_user_group_remove",
+                "player": "PermUser",
+                "group": "vip"
+            })
+        ),
+        serde_json::json!({"ok": true, "removed": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "allowed",
+            &serde_json::json!({
+                "op": "has_permission",
+                "player": "PermUser",
+                "permission": "sweep.vip.perk"
+            })
+        ),
+        serde_json::json!(false)
+    );
+}

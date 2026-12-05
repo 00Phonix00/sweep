@@ -41,9 +41,9 @@ use crate::messages;
 use crate::metrics::{Metrics, Snapshot, SwitchKind};
 use crate::npc;
 use crate::packets::{self, PlayPackets};
-use crate::perms::Permissions;
+use crate::perms::{Node as PermNode, Permissions};
 use crate::ping;
-use crate::plugins::{EnableReason, Event, Host, MessageSide, PluginInfo, Plugins};
+use crate::plugins::{DisableReason, EnableReason, Event, Host, MessageSide, PluginInfo, Plugins};
 use crate::protocol::{Packet, Reader, Writer};
 use crate::proxy_protocol;
 use crate::seamless::{self as swap, EntityMap, LayoutTable, WorldTracker};
@@ -66,6 +66,7 @@ pub struct Proxy {
     pub metrics: Arc<Metrics>,
     plugins: std::sync::RwLock<Arc<Plugins>>,
     startup_enabled: AtomicBool,
+    shutdown_disabled: AtomicBool,
     plugin_op_lock: tokio::sync::Mutex<()>,
     init_instances: Mutex<HashMap<String, u64>>,
     seen_plugin_files: Mutex<HashMap<String, (SystemTime, u64)>>,
@@ -79,7 +80,8 @@ pub struct Proxy {
     http_inflight: Mutex<HashMap<String, HashMap<u64, u64>>>,
     console_tx: mpsc::UnboundedSender<String>,
     console_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
-    data_lock: Mutex<()>,
+    data_cache: Mutex<HashMap<String, serde_json::Map<String, Value>>>,
+    data_tmp_seq: AtomicU64,
     looks: tab::Looks,
     global_groups: std::sync::RwLock<Option<Vec<Vec<String>>>>,
     /// Last shared tab entry per player, reused while unchanged so sessions can skip it
@@ -370,6 +372,7 @@ impl Proxy {
             metrics: Arc::new(Metrics::new()),
             plugins: std::sync::RwLock::new(Arc::new(Plugins::none())),
             startup_enabled: AtomicBool::new(false),
+            shutdown_disabled: AtomicBool::new(false),
             plugin_op_lock: tokio::sync::Mutex::new(()),
             init_instances: Mutex::new(HashMap::new()),
             seen_plugin_files: Mutex::new(HashMap::new()),
@@ -382,7 +385,8 @@ impl Proxy {
             http_inflight: Mutex::new(HashMap::new()),
             console_tx,
             console_rx: Mutex::new(Some(console_rx)),
-            data_lock: Mutex::new(()),
+            data_cache: Mutex::new(HashMap::new()),
+            data_tmp_seq: AtomicU64::new(0),
             looks: tab::Looks::default(),
             global_groups: std::sync::RwLock::new(None),
             global_entries: Mutex::new(HashMap::new()),
@@ -517,6 +521,20 @@ impl Proxy {
         self.plugins().dispatch(
             &Event::Enable {
                 reason: EnableReason::Startup,
+            },
+            self,
+        );
+    }
+
+    /// Delivers `{"event":"disable","reason":"shutdown"}` once to all subscribed plugins
+    /// in load order right before the proxy shuts down.
+    pub fn dispatch_shutdown_disable(&self) {
+        if self.shutdown_disabled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.plugins().dispatch(
+            &Event::Disable {
+                reason: DisableReason::Shutdown,
             },
             self,
         );
@@ -712,11 +730,18 @@ impl Proxy {
 
         let old_cmds = snap.commands();
         let new_cmds = new_plugins.commands();
+        init_guard.clear();
+        snap.dispatch_to(
+            &old_name,
+            &Event::Disable {
+                reason: DisableReason::Reload,
+            },
+            self,
+        );
         {
             let mut guard = self.plugins.write().unwrap();
             self.release_plugin_resources(&old_name, old_id);
             *guard = Arc::new(new_plugins);
-            init_guard.clear();
         }
         if old_cmds != new_cmds {
             self.broadcast(|| Control::RefreshCommands);
@@ -755,6 +780,13 @@ impl Proxy {
 
         let old_cmds = snap.commands();
         let new_cmds = new_plugins.commands();
+        snap.dispatch_to(
+            &existing.name,
+            &Event::Disable {
+                reason: DisableReason::Unload,
+            },
+            self,
+        );
         {
             let mut guard = self.plugins.write().unwrap();
             self.release_plugin_resources(&existing.name, old_id);
@@ -1311,50 +1343,108 @@ impl Proxy {
         self.plugins_dir().join(format!("{plugin}.data.json"))
     }
 
+    fn load_plugin_data_locked<'a>(
+        &self,
+        cache: &'a mut HashMap<String, serde_json::Map<String, Value>>,
+        plugin: &str,
+    ) -> std::result::Result<&'a mut serde_json::Map<String, Value>, std::io::Error> {
+        if !cache.contains_key(plugin) {
+            let path = self.plugin_data_path(plugin);
+            let map = match std::fs::read(&path) {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(Value::Object(m)) => m,
+                    _ => serde_json::Map::new(),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+                Err(e) => return Err(e),
+            };
+            cache.insert(plugin.to_string(), map);
+        }
+        Ok(cache.get_mut(plugin).expect("just inserted"))
+    }
+
     fn plugin_data_get(&self, plugin: &str, key: &str) -> Value {
-        let _guard = self.data_lock.lock().unwrap();
-        let path = self.plugin_data_path(plugin);
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Value::Null;
-        };
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+        let mut cache = self.data_cache.lock().unwrap();
+        let Ok(map) = self.load_plugin_data_locked(&mut cache, plugin) else {
             return Value::Null;
         };
         map.get(key).cloned().unwrap_or(Value::Null)
     }
 
+    fn plugin_data_keys(&self, plugin: &str, prefix: Option<&str>) -> Value {
+        let mut cache = self.data_cache.lock().unwrap();
+        let Ok(map) = self.load_plugin_data_locked(&mut cache, plugin) else {
+            return Value::Array(Vec::new());
+        };
+        let mut keys: Vec<String> = map
+            .keys()
+            .filter(|k| prefix.is_none_or(|p| k.starts_with(p)))
+            .cloned()
+            .collect();
+        keys.sort();
+        Value::Array(keys.into_iter().map(Value::String).collect())
+    }
+
     fn plugin_data_set(&self, plugin: &str, key: &str, value: &Value) -> Value {
-        let _guard = self.data_lock.lock().unwrap();
+        let mut cache = self.data_cache.lock().unwrap();
         let path = self.plugin_data_path(plugin);
-        if value.is_null() && !path.exists() {
-            return serde_json::json!({"ok": true});
-        }
-        let mut map = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(m)) => m,
-                _ => serde_json::Map::new(),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        let map = match self.load_plugin_data_locked(&mut cache, plugin) {
+            Ok(m) => m,
             Err(e) => return serde_json::json!({"error": format!("read data failed: {e}")}),
         };
-        if value.is_null() {
-            map.remove(key);
-        } else {
-            map.insert(key.to_string(), value.clone());
+        if value.is_null() && !map.contains_key(key) && !path.exists() {
+            return serde_json::json!({"ok": true});
         }
+        let prev = if value.is_null() {
+            map.remove(key)
+        } else {
+            map.insert(key.to_string(), value.clone())
+        };
+        let out = match serde_json::to_vec_pretty(&Value::Object(map.clone())) {
+            Ok(b) => b,
+            Err(e) => {
+                match prev {
+                    Some(old) => {
+                        map.insert(key.to_string(), old);
+                    }
+                    None => {
+                        map.remove(key);
+                    }
+                }
+                return serde_json::json!({"error": format!("serialize data failed: {e}")});
+            }
+        };
         if let Some(parent) = path.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
+            match prev {
+                Some(old) => {
+                    map.insert(key.to_string(), old);
+                }
+                None => {
+                    map.remove(key);
+                }
+            }
             return serde_json::json!({"error": format!("create data dir failed: {e}")});
         }
-        let out = match serde_json::to_vec_pretty(&Value::Object(map)) {
-            Ok(b) => b,
-            Err(e) => return serde_json::json!({"error": format!("serialize data failed: {e}")}),
-        };
-        match std::fs::write(&path, out) {
-            Ok(()) => serde_json::json!({"ok": true}),
-            Err(e) => serde_json::json!({"error": format!("write data failed: {e}")}),
+        let seq = self.data_tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{plugin}.data.json.tmp.{}.{seq}", std::process::id());
+        let tmp_path = path.with_file_name(tmp_name);
+        if let Err(e) = std::fs::write(&tmp_path, &out)
+            .and_then(|()| std::fs::rename(&tmp_path, &path))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            match prev {
+                Some(old) => {
+                    map.insert(key.to_string(), old);
+                }
+                None => {
+                    map.remove(key);
+                }
+            }
+            return serde_json::json!({"error": format!("write data failed: {e}")});
         }
+        serde_json::json!({"ok": true})
     }
 
     pub fn mark_global_dirty(&self) {
@@ -1731,7 +1821,7 @@ impl Proxy {
     }
 
     fn plugin_config(&self, plugin: &str, default_toml: &str) -> Value {
-        let _guard = self.data_lock.lock().unwrap();
+        let _guard = self.data_cache.lock().unwrap();
         let path = self.plugins_dir().join(format!("{plugin}.toml"));
         let text = match std::fs::read_to_string(&path) {
             Ok(s) => s,
@@ -2781,6 +2871,210 @@ impl Proxy {
         Value::Array(items.iter().map(|n| npc_to_json(n)).collect())
     }
 
+    fn resolve_perm_user_uuid(&self, player: &str) -> std::result::Result<Uuid, String> {
+        if let Some((uuid, _)) = self.lookup_player_perm(player) {
+            return Ok(uuid);
+        }
+        let perms = Arc::clone(&self.perms);
+        let target = player.to_string();
+        let found = block_on_runtime(async move { perms.find_user(&target).await })?
+            .map_err(|e| format!("failed to look up player '{player}': {e:#}"))?;
+        found
+            .map(|u| u.uuid)
+            .ok_or_else(|| format!("unknown player '{player}'"))
+    }
+
+    fn op_perm_user_set(&self, plugin: &str, request: &Value) -> Value {
+        if !self.plugins().permissions_allowed(plugin) {
+            return err_json(
+                "permission mutation ops require \"permissions\": true in plugin manifest",
+            );
+        }
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let Some(permission) = request
+            .get("permission")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        else {
+            return err_json("missing or invalid 'permission'");
+        };
+        let value = match request.get("value") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return err_json("invalid 'value'"),
+        };
+        let server = match parse_opt_perm_server(request) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e),
+        };
+        let expiry = match parse_opt_expiry_secs(request) {
+            Ok(e) => e,
+            Err(e) => return err_json(&e),
+        };
+        let uuid = match self.resolve_perm_user_uuid(player) {
+            Ok(u) => u,
+            Err(e) => return err_json(&e),
+        };
+        let mut node = PermNode::new(permission);
+        node.value = value;
+        node.server = server;
+        node.expiry = expiry;
+        let perms = Arc::clone(&self.perms);
+        match block_on_runtime(async move { perms.set_user_node(uuid, node).await }) {
+            Ok(Ok(())) => {
+                self.mark_hud_dirty();
+                serde_json::json!({"ok": true})
+            }
+            Ok(Err(e)) => err_json(&format!("failed to set permission: {e:#}")),
+            Err(e) => err_json(&e),
+        }
+    }
+
+    fn op_perm_user_unset(&self, plugin: &str, request: &Value) -> Value {
+        if !self.plugins().permissions_allowed(plugin) {
+            return err_json(
+                "permission mutation ops require \"permissions\": true in plugin manifest",
+            );
+        }
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let Some(permission) = request
+            .get("permission")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        else {
+            return err_json("missing or invalid 'permission'");
+        };
+        let server = match parse_opt_perm_server(request) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e),
+        };
+        let uuid = match self.resolve_perm_user_uuid(player) {
+            Ok(u) => u,
+            Err(e) => return err_json(&e),
+        };
+        let perms = Arc::clone(&self.perms);
+        let key = permission.to_string();
+        match block_on_runtime(async move {
+            perms.unset_user_node(uuid, &key, server.as_deref()).await
+        }) {
+            Ok(Ok(removed)) => {
+                if removed {
+                    self.mark_hud_dirty();
+                }
+                serde_json::json!({"ok": true, "removed": removed})
+            }
+            Ok(Err(e)) => err_json(&format!("failed to unset permission: {e:#}")),
+            Err(e) => err_json(&e),
+        }
+    }
+
+    fn op_perm_user_group_add(&self, plugin: &str, request: &Value) -> Value {
+        if !self.plugins().permissions_allowed(plugin) {
+            return err_json(
+                "permission mutation ops require \"permissions\": true in plugin manifest",
+            );
+        }
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let Some(group) = request
+            .get("group")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        else {
+            return err_json("missing or invalid 'group'");
+        };
+        let group_lower = group.to_ascii_lowercase();
+        if self.perms.group(&group_lower).is_none() {
+            return err_json(&format!("unknown group '{group_lower}'"));
+        }
+        let server = match parse_opt_perm_server(request) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e),
+        };
+        let expiry = match parse_opt_expiry_secs(request) {
+            Ok(e) => e,
+            Err(e) => return err_json(&e),
+        };
+        let uuid = match self.resolve_perm_user_uuid(player) {
+            Ok(u) => u,
+            Err(e) => return err_json(&e),
+        };
+        let mut node = PermNode::inherit(&group_lower);
+        node.server = server;
+        node.expiry = expiry;
+        let perms = Arc::clone(&self.perms);
+        match block_on_runtime(async move { perms.set_user_node(uuid, node).await }) {
+            Ok(Ok(())) => {
+                self.mark_hud_dirty();
+                serde_json::json!({"ok": true})
+            }
+            Ok(Err(e)) => err_json(&format!("failed to add group: {e:#}")),
+            Err(e) => err_json(&e),
+        }
+    }
+
+    fn op_perm_user_group_remove(&self, plugin: &str, request: &Value) -> Value {
+        if !self.plugins().permissions_allowed(plugin) {
+            return err_json(
+                "permission mutation ops require \"permissions\": true in plugin manifest",
+            );
+        }
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let Some(group) = request
+            .get("group")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        else {
+            return err_json("missing or invalid 'group'");
+        };
+        let group_lower = group.to_ascii_lowercase();
+        let server = match parse_opt_perm_server(request) {
+            Ok(s) => s,
+            Err(e) => return err_json(&e),
+        };
+        let uuid = match self.resolve_perm_user_uuid(player) {
+            Ok(u) => u,
+            Err(e) => return err_json(&e),
+        };
+        let perms = Arc::clone(&self.perms);
+        let key = format!("group.{group_lower}");
+        match block_on_runtime(async move {
+            perms.unset_user_node(uuid, &key, server.as_deref()).await
+        }) {
+            Ok(Ok(removed)) => {
+                if removed {
+                    self.mark_hud_dirty();
+                }
+                serde_json::json!({"ok": true, "removed": removed})
+            }
+            Ok(Err(e)) => err_json(&format!("failed to remove group: {e:#}")),
+            Err(e) => err_json(&e),
+        }
+    }
+
     fn op_player_position(&self, request: &Value) -> Value {
         let Some(target) = request
             .get("player")
@@ -3348,6 +3642,56 @@ fn toml_to_json(v: toml::Value) -> Result<Value, &'static str> {
     })
 }
 
+fn block_on_runtime<F, T>(fut: F) -> std::result::Result<T, String>
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| "async runtime unavailable".to_string())?;
+    match handle.runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        }
+        _ => std::thread::scope(|s| {
+            let h = handle.clone();
+            s.spawn(move || h.block_on(fut))
+                .join()
+                .map_err(|_| "permission task panicked".to_string())
+        }),
+    }
+}
+
+fn parse_opt_perm_server(request: &Value) -> std::result::Result<Option<String>, String> {
+    match request.get("server") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() && !s.chars().any(char::is_whitespace) => {
+            Ok(Some(s.to_ascii_lowercase()))
+        }
+        Some(_) => Err("invalid 'server'".into()),
+    }
+}
+
+fn parse_opt_expiry_secs(request: &Value) -> std::result::Result<Option<i64>, String> {
+    match request.get("expiry_secs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(secs) = v.as_u64().filter(|&n| n >= 1) else {
+                return Err("'expiry_secs' must be a positive integer".into());
+            };
+            let secs = i64::try_from(secs).map_err(|_| "'expiry_secs' is too large".to_string())?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let exp = now
+                .checked_add(secs)
+                .ok_or_else(|| "'expiry_secs' overflow".to_string())?;
+            Ok(Some(exp))
+        }
+    }
+}
+
 fn err_json(msg: &str) -> Value {
     serde_json::json!({"error": msg})
 }
@@ -3521,10 +3865,16 @@ impl Host for Proxy {
                 let Some(player) = request.get("player").and_then(Value::as_str) else {
                     return err_json("missing 'player'");
                 };
-                let Some(text) = request.get("text").and_then(Value::as_str) else {
-                    return err_json("missing 'text'");
+                let msg = if let Some(comp) = request.get("component").filter(|v| !v.is_null()) {
+                    match Text::from_component_json(comp) {
+                        Ok(t) => t,
+                        Err(e) => return err_json(&e),
+                    }
+                } else if let Some(text) = request.get("text").and_then(Value::as_str) {
+                    messages::legacy(text)
+                } else {
+                    return err_json("missing 'text' or 'component'");
                 };
-                let msg = messages::legacy(text);
                 if player == "*" {
                     let server_filter = match parse_opt_str(request, "server") {
                         Ok(s) => s,
@@ -3616,6 +3966,13 @@ impl Host for Proxy {
                     return err_json("missing 'value'");
                 };
                 self.plugin_data_set(plugin, key, value)
+            }
+            "data_keys" => {
+                let prefix = match parse_opt_str(request, "prefix") {
+                    Ok(p) => p,
+                    Err(msg) => return err_json(&msg),
+                };
+                self.plugin_data_keys(plugin, prefix)
             }
             "schedule" => {
                 let Some(id) = request
@@ -3793,6 +4150,10 @@ impl Host for Proxy {
                     Err(_) => err_json("console queue unavailable"),
                 }
             }
+            "perm_user_set" => self.op_perm_user_set(plugin, request),
+            "perm_user_unset" => self.op_perm_user_unset(plugin, request),
+            "perm_user_group_add" => self.op_perm_user_group_add(plugin, request),
+            "perm_user_group_remove" => self.op_perm_user_group_remove(plugin, request),
             other => err_json(&format!("unknown op '{other}'")),
         }
     }
@@ -6540,6 +6901,35 @@ impl Session<'_> {
                         self.message(&messages::unknown_command()).await?;
                         return Ok(Flow::Continue);
                     }
+                    let mut r = p.reader();
+                    if let Ok(raw_cmd) = r.string(32767) {
+                        let trimmed = raw_cmd.trim();
+                        let (cmd_name, rest) = match trimmed.split_once(char::is_whitespace) {
+                            Some((c, rest)) => (c, rest.trim_start()),
+                            None => (trimmed, ""),
+                        };
+                        let args: Vec<String> =
+                            rest.split_whitespace().map(str::to_string).collect();
+                        let resp = self.proxy.plugins().dispatch(
+                            &Event::PlayerCommand {
+                                player: self.player_json(),
+                                command: cmd_name.to_string(),
+                                args,
+                            },
+                            self.proxy,
+                        );
+                        if let Some(cancel) = resp.cancel
+                            && cancel.is_cancelled()
+                        {
+                            if p.id == ids.play_sb_signed_command {
+                                self.acknowledge_chat(&mut r).await?;
+                            }
+                            if let Some(msg) = cancel.message() {
+                                self.message(&messages::legacy(msg)).await?;
+                            }
+                            return Ok(Flow::Continue);
+                        }
+                    }
                 } else if p.id == ids.play_sb_suggestions_request && self.try_suggest(&p).await? {
                     return Ok(Flow::Continue);
                 } else if p.id == ids.play_sb_chat {
@@ -7780,6 +8170,7 @@ impl Session<'_> {
                 .is_none_or(|p| self.has_perm(p, false))
             {
                 cmds.push(cmd.name);
+                cmds.extend(cmd.aliases);
             }
         }
         cmds
@@ -7824,7 +8215,7 @@ impl Session<'_> {
                 .plugins()
                 .commands()
                 .into_iter()
-                .find(|c| c.name.eq_ignore_ascii_case(cmd_raw))
+                .find(|c| c.matches(cmd_raw))
             {
                 Some(c) => Kind::Plugin(c),
                 None => return Ok(false),
@@ -8181,7 +8572,7 @@ impl Session<'_> {
                     .plugins()
                     .commands()
                     .into_iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(cmd_raw));
+                    .find(|c| c.matches(cmd_raw));
                 match cmd {
                     Some(c) => {
                         if let Some(perm) = &c.permission

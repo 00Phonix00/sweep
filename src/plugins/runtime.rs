@@ -92,6 +92,8 @@ struct RawManifest {
     #[serde(default)]
     console: bool,
     #[serde(default)]
+    permissions: bool,
+    #[serde(default)]
     http: Vec<String>,
     #[serde(default)]
     limbo: bool,
@@ -125,6 +127,7 @@ pub(super) struct LoadedPlugin {
     pub(super) commands: Vec<CommandInfo>,
     pub(super) channels: Vec<String>,
     pub(super) console: bool,
+    pub(super) permissions: bool,
     http: Vec<String>,
     pub(super) limbo: bool,
     enabled: AtomicBool,
@@ -326,12 +329,19 @@ impl LoadedPlugin {
 
         let mut accepted_commands = Vec::new();
         let mut seen_local: Vec<String> = Vec::new();
+        let is_taken = |name: &str, seen_local: &[String]| {
+            name.is_empty()
+                || name.chars().any(char::is_whitespace)
+                || RESERVED_COMMANDS
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(name))
+                || existing_commands
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(name))
+                || seen_local.iter().any(|c| c.eq_ignore_ascii_case(name))
+        };
         for mut cmd in manifest.commands {
-            if cmd.name.is_empty()
-                || RESERVED_COMMANDS.contains(&cmd.name.as_str())
-                || existing_commands.contains(&cmd.name.as_str())
-                || seen_local.iter().any(|c| c == &cmd.name)
-            {
+            if is_taken(&cmd.name, &seen_local) {
                 tracing::warn!(
                     "[plugin {}] skipping clashing or invalid command `{}`",
                     manifest.name,
@@ -340,6 +350,20 @@ impl LoadedPlugin {
                 continue;
             }
             seen_local.push(cmd.name.clone());
+            let mut accepted_aliases = Vec::new();
+            for alias in std::mem::take(&mut cmd.aliases) {
+                if is_taken(&alias, &seen_local) {
+                    tracing::warn!(
+                        "[plugin {}] skipping clashing or invalid command alias `{alias}` for `{}`",
+                        manifest.name,
+                        cmd.name
+                    );
+                    continue;
+                }
+                seen_local.push(alias.clone());
+                accepted_aliases.push(alias);
+            }
+            cmd.aliases = accepted_aliases;
             cmd.plugin = manifest.name.clone();
             accepted_commands.push(cmd);
         }
@@ -377,6 +401,7 @@ impl LoadedPlugin {
             commands: accepted_commands,
             channels: accepted_channels,
             console: manifest.console,
+            permissions: manifest.permissions,
             http: accepted_http,
             limbo: manifest.limbo,
             enabled: AtomicBool::new(true),
@@ -410,7 +435,7 @@ impl LoadedPlugin {
     }
 
     pub(super) fn owns_command(&self, command: &str) -> bool {
-        self.commands.iter().any(|c| c.name == command)
+        self.commands.iter().any(|c| c.matches(command))
     }
 
     pub(super) fn declares_channel(&self, channel: &str) -> bool {

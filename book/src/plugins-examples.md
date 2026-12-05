@@ -1,6 +1,6 @@
 # Example Plugins
 
-The `plugin-examples/` directory contains six working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm`, `plugin-tab.wasm`, `plugin-antivpn.wasm` and `plugin-selector.wasm`) are also attached to GitHub Releases.
+The `plugin-examples/` directory contains eight working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm`, `plugin-tab.wasm`, `plugin-antivpn.wasm`, `plugin-selector.wasm`, `plugin-chat.wasm` and `plugin-motd.wasm`) are also attached to GitHub Releases.
 
 ## Welcome (`plugin-examples/welcome`)
 
@@ -13,13 +13,14 @@ Greets players when they first join the network and adds a `/hello` command.
 
 ## Maintenance (`plugin-examples/maintenance`)
 
-Implements persistent network maintenance mode.
+Implements persistent network maintenance mode with configurable server-list status (plugin API 1.5).
 
-- Subscribes to `Login`, `Command`, and `TabComplete`.
+- Subscribes to `Login`, `ServerList`, `Command`, and `TabComplete`.
 - Registers `/maintenance` gated by the `maintenance.toggle` permission.
-- Stores the enabled state under key `"enabled"` via `sweep_pdk::data_get` and `sweep_pdk::data_set` (persisted in `plugins/maintenance.data.json`).
-- Supports `/maintenance` (shows current status), `/maintenance on`, and `/maintenance off`, with tab completion for `on` and `off`.
-- On `Event::Login`, denies joining players with `&cThe network is in maintenance. Try again later.` unless `sweep_pdk::has_permission(&player.name, "maintenance.bypass")` returns `true`.
+- Stores the enabled state under key `"enabled"` via `sweep_pdk::data_get` and `sweep_pdk::data_set` (persisted in `plugins/maintenance.data.json`), and loads `motd`, `version_name`, and `deny_message` from `plugins/maintenance.toml`.
+- Supports `/maintenance` (shows current status), `/maintenance on`, `/maintenance off`, and `/maintenance reload`, with tab completion for `on`, `off`, and `reload`.
+- On `Event::Login`, denies joining players with the configured `deny_message` (`&cThe network is in maintenance. Try again later.` by default) unless `sweep_pdk::has_permission(&player.name, "maintenance.bypass")` returns `true`.
+- On `Event::ServerList`, when maintenance mode is enabled, replies with `version_name` (`"&cMaintenance"`), `version_protocol = -1`, and the configured `motd`.
 
 ## Announcer (`plugin-examples/announcer`)
 
@@ -33,10 +34,10 @@ Broadcasts a rotating list of announcements to every player on a timer (plugin A
 
 ## Tab (`plugin-examples/tab`)
 
-Provides a configurable tab list, header/footer, shared cross-server tab list, scoreboard sidebar, boss bars, and text animations from `plugins/tab.toml` (plugin API 1.2).
+Provides a configurable tab list, header/footer, shared cross-server tab list, player name tags, scoreboard sidebar, boss bars, and text animations from `plugins/tab.toml` (plugin API 1.5).
 
 - Subscribes to `Connected`, `Timer`, `Command`, and `TabComplete`.
-- Configures header/footer (with per-server overrides), tab list formatting (with per-group and per-server overrides and weight sorting), `global_groups`, optional sidebar, optional boss bars, and `%animation:<name>%` placeholders.
+- Configures header/footer (with per-server overrides), tab list formatting (with per-group and per-server overrides and weight sorting), `global_groups`, `[nametags]` defaults via `nametag`, optional sidebar, optional boss bars, and `%animation:<name>%` placeholders.
 - Registers `/tab reload` (permission `tab.admin`) to reload `plugins/tab.toml` live.
 - See [Tab Plugin](./plugins-tab.md) for full configuration, placeholder, and permission details.
 
@@ -51,13 +52,31 @@ Blocks VPNs, proxies, datacenter/hosting IPs, and optionally restricted countrie
 
 ## Selector (`plugin-examples/selector`)
 
-Provides a `/servers` (`/menu`) GUI server selector, live player counts and status refresh, click sounds, and configurable welcome titles and action bars from `plugins/selector.toml` (plugin API 1.4).
+Provides a `/servers` (`/menu`) GUI server selector (with optional custom `head` textures), live player counts and status refresh, click sounds, and configurable welcome titles and action bars from `plugins/selector.toml` (plugin API 1.5).
 
 - Subscribes to `Connected`, `Disconnect`, `Command`, `TabComplete`, `Timer`, `GuiClick`, and `GuiClose`.
-- Opens a chest menu configured in `plugins/selector.toml` (defaults: `lobby` on slot 11 and `survival` on slot 15), highlights the player's current server with glow and `&aYou are here` lore, plays `ui.button.click` when switching or `entity.villager.no` when already there, and refreshes open menus every 2 seconds via `gui_set`.
+- Opens a chest menu configured in `plugins/selector.toml` (defaults: `lobby` on slot 11 and `survival` on slot 15; each entry also accepts an optional `head` base64 texture), highlights the player's current server with glow and `&aYou are here` lore, plays `ui.button.click` when switching or `entity.villager.no` when already there, and refreshes open menus every 2 seconds via `gui_set`.
 - Shows a configurable welcome title (`&b{server}` / `&7Welcome!`) and action bar when players connect.
 - Registers `/servers` and `/menu` with no permission required by default (`permission = ""`), plus `/servers reload` (`selector.admin`).
 - See [Selector Plugin](./plugins-selector.md) for configuration and command details.
+
+## Chat (`plugin-examples/chat`)
+
+Provides formatted global or per-server chat, case-insensitive word filtering, anti-spam, persistent mutes, and a staff chat channel from `plugins/chat.toml` (plugin API 1.5).
+
+- Subscribes to `Chat`, `Disconnect`, `Command`, and `TabComplete`.
+- Cancels incoming signed chat and broadcasts formatted lines (`%prefix%{player}%suffix%&7: &f{message}`) globally or to the sender's current server (`scope = "global" | "server"`).
+- Filters words case-insensitively with `*`, enforces anti-spam cooldowns and repeat-message blocking, persists mutes via `data_set` (`/mute`, `/unmute`, `/mutes`, permission `chat.mute`), and provides `/sc <message>` (`chat.staff`) and `/chat reload` (`chat.admin`).
+- See [Chat Plugin](./plugins-chat.md) for configuration, command, and permission details.
+
+## MOTD (`plugin-examples/motd`)
+
+Provides rotating or random 2-line MOTDs, customizable hover lines, per-virtual-host overrides, and an optional fake max player count from `plugins/motd.toml` (plugin API 1.5).
+
+- Subscribes to `ServerList`, `Command`, and `TabComplete`.
+- Answers `server_list` pings with sequential (`rotate`) or `random` 2-line MOTDs, custom `players` hover lines (`{online}`, `{max}`, `{host}`), optional `[hosts."..."]` overrides, and optional `fake_max_offset` (`max = online + N`).
+- Registers `/motd reload` (permission `motd.admin`).
+- See [MOTD Plugin](./plugins-motd.md) for configuration and command details.
 
 ## Building the Examples
 

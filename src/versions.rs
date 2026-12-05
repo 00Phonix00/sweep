@@ -90,11 +90,12 @@ pub struct Ids {
     pub play_cb_title_clear: i32,
     pub play_cb_header_footer: i32,
 
-    // Scoreboard (plugin sidebar) and play keep-alive (ping measurement).
+    // Scoreboard (plugin sidebar), teams, and play keep-alive (ping measurement).
     pub play_cb_update_objectives: i32,
     pub play_cb_display_objective: i32,
     pub play_cb_update_score: i32,
     pub play_cb_reset_score: Option<i32>,
+    pub play_cb_teams: i32,
     pub play_cb_keepalive: i32,
     pub play_sb_keepalive: i32,
 
@@ -357,6 +358,18 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 ],
             )
         }),
+        play_cb_teams: pick(
+            pr,
+            &[
+                (V1_20_2, 0x5C),
+                (V1_20_3, 0x5E),
+                (V1_20_5, 0x60),
+                (V1_21_2, 0x67),
+                (V1_21_5, 0x66),
+                (V1_21_9, 0x6B),
+                (V26_1, 0x6D),
+            ],
+        ),
         play_cb_keepalive: pick(
             pr,
             &[
@@ -511,6 +524,7 @@ mod tests {
         assert_eq!(v.play_cb_plugin, 0x19);
         assert_eq!(v.play_sb_plugin, 0x12);
         assert_eq!(v.play_sb_chat, 0x06);
+        assert_eq!(v.play_cb_teams, 0x60);
         let v = ids(764).unwrap(); // 1.20.2
         assert!(v.play_sb_unsigned_command.is_none());
         assert_eq!(v.play_cb_plugin, 0x18);
@@ -520,6 +534,7 @@ mod tests {
         assert_eq!(v.play_cb_display_objective, 0x53);
         assert_eq!(v.play_cb_update_score, 0x5D);
         assert_eq!(v.play_cb_reset_score, None);
+        assert_eq!(v.play_cb_teams, 0x5C);
         assert_eq!(v.play_cb_keepalive, 0x24);
         assert_eq!(v.play_sb_keepalive, 0x14);
         assert_eq!(v.play_cb_title_text, 0x61);
@@ -539,6 +554,7 @@ mod tests {
         assert_eq!(v.play_cb_display_objective, 0x55);
         assert_eq!(v.play_cb_update_score, 0x5F);
         assert_eq!(v.play_cb_reset_score, Some(0x42));
+        assert_eq!(v.play_cb_teams, 0x5E);
         assert_eq!(v.play_cb_keepalive, 0x24);
         assert_eq!(v.play_sb_keepalive, 0x15);
 
@@ -547,6 +563,7 @@ mod tests {
         assert_eq!(v.play_cb_display_objective, 0x5C);
         assert_eq!(v.play_cb_update_score, 0x68);
         assert_eq!(v.play_cb_reset_score, Some(0x49));
+        assert_eq!(v.play_cb_teams, 0x67);
         assert_eq!(v.play_cb_keepalive, 0x27);
         assert_eq!(v.play_sb_keepalive, 0x1A);
 
@@ -560,6 +577,7 @@ mod tests {
         assert_eq!(v.play_cb_display_objective, 0x60);
         assert_eq!(v.play_cb_update_score, 0x6C);
         assert_eq!(v.play_cb_reset_score, Some(0x4D));
+        assert_eq!(v.play_cb_teams, 0x6B);
         assert_eq!(v.play_cb_keepalive, 0x2B);
         assert_eq!(v.play_sb_keepalive, 0x1B);
         assert_eq!(v.play_cb_title_text, 0x70);
@@ -575,6 +593,7 @@ mod tests {
         assert_eq!(v.play_sb_container_close, 0x12);
 
         let v = ids(766).unwrap(); // 1.20.5-1.20.6
+        assert_eq!(v.play_cb_teams, 0x60);
         assert_eq!(v.play_cb_title_text, 0x65);
         assert_eq!(v.play_cb_title_subtitle, 0x63);
         assert_eq!(v.play_cb_title_times, 0x66);
@@ -588,6 +607,7 @@ mod tests {
         assert_eq!(v.play_sb_container_close, 0x0F);
 
         let v = ids(768).unwrap(); // 1.21.2-1.21.3
+        assert_eq!(v.play_cb_teams, 0x67);
         assert_eq!(v.play_cb_title_text, 0x6C);
         assert_eq!(v.play_cb_title_subtitle, 0x6A);
         assert_eq!(v.play_cb_title_times, 0x6D);
@@ -601,6 +621,7 @@ mod tests {
         assert_eq!(v.play_sb_container_close, 0x11);
 
         let v = ids(770).unwrap(); // 1.21.5
+        assert_eq!(v.play_cb_teams, 0x66);
         assert_eq!(v.play_cb_title_text, 0x6B);
         assert_eq!(v.play_cb_title_subtitle, 0x69);
         assert_eq!(v.play_cb_title_times, 0x6C);
@@ -614,6 +635,7 @@ mod tests {
         assert_eq!(v.play_sb_container_close, 0x11);
 
         let v = ids(771).unwrap(); // 1.21.6
+        assert_eq!(v.play_cb_teams, 0x66);
         assert_eq!(v.play_cb_title_text, 0x6B);
         assert_eq!(v.play_cb_title_subtitle, 0x69);
         assert_eq!(v.play_cb_title_times, 0x6C);
@@ -634,6 +656,7 @@ mod tests {
         assert_eq!(v.play_cb_display_objective, 0x62);
         assert_eq!(v.play_cb_update_score, 0x6E);
         assert_eq!(v.play_cb_reset_score, Some(0x4F));
+        assert_eq!(v.play_cb_teams, 0x6D);
         assert_eq!(v.play_cb_keepalive, 0x2C);
         assert_eq!(v.play_sb_keepalive, 0x1C);
         assert_eq!(v.play_cb_title_text, 0x72);

@@ -2338,24 +2338,56 @@ async fn plugins_1_2_hud_defaults_overrides_and_reset() {
     let hf_a = expect(&mut c_alice, 0x6D).await;
     assert!(contains(&hf_a.data, "Hi Alice (2)"));
     assert!(contains(&hf_a.data, "srv:a"));
+    // order: "%weight%" creates proxy teams for Alice and Bob
+    expect(&mut c_alice, 0x60).await;
+    expect(&mut c_alice, 0x60).await;
 
     let hf_b = expect(&mut c_bob, 0x6D).await;
     assert!(contains(&hf_b.data, "Hi Bob (2)"));
     assert!(contains(&hf_b.data, "srv:a"));
+    expect(&mut c_bob, 0x60).await;
+    expect(&mut c_bob, 0x60).await;
 
     // 2. A player who joins later gets the default (and %online% updates to 3 for everyone)
-    let (mut c_charlie, _) = join_as(addr, "Charlie", "localhost", None).await;
+    let mut c_charlie = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c_charlie.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Charlie").uuid(&uuid::Uuid::nil());
+    c_charlie.send(&w.packet(0x00)).await.unwrap();
+    expect(&mut c_charlie, 0x03).await;
+    c_charlie.set_compression(64);
+    expect(&mut c_charlie, 0x02).await;
+    c_charlie.send(&Packet::new(0x03, vec![])).await.unwrap();
+    c_charlie
+        .send(&Packet::new(0x00, vec![1, 2, 3]))
+        .await
+        .unwrap();
+    expect(&mut c_charlie, 0x01).await;
+    expect(&mut c_charlie, 0x07).await;
+    expect(&mut c_charlie, 0x03).await;
+    c_charlie.send(&Packet::new(0x03, vec![])).await.unwrap();
+    // Existing teams (Alice & Bob) are sent on join via set_all_looks
+    expect(&mut c_charlie, 0x60).await;
+    expect(&mut c_charlie, 0x60).await;
+    let welcome_c = expect(&mut c_charlie, 0x6C).await;
+    assert!(contains(&welcome_c.data, "welcome to a"));
+    expect(&mut c_charlie, 0x11).await;
 
     let hf_c = expect(&mut c_charlie, 0x6D).await;
     assert!(contains(&hf_c.data, "Hi Charlie (3)"));
     assert!(contains(&hf_c.data, "srv:a"));
+    expect(&mut c_charlie, 0x60).await; // Charlie's team
 
-    let hf_a2 = expect(&mut c_alice, 0x6D).await;
+    let hf_a2 = read_until(&mut c_alice, 0x6D).await;
     assert!(contains(&hf_a2.data, "Hi Alice (3)"));
-    let hf_b2 = expect(&mut c_bob, 0x6D).await;
+    expect(&mut c_alice, 0x60).await; // Charlie's team
+    let hf_b2 = read_until(&mut c_bob, 0x6D).await;
     assert!(contains(&hf_b2.data, "Hi Bob (3)"));
+    expect(&mut c_bob, 0x60).await; // Charlie's team
 
-    // 3. Per-player override wins (and keeps inherited footer), Bob is untouched
+    // 3. Per-player override wins (and keeps inherited footer), Bob gets no header/footer
     let res_ov = proxy.call(
         "tabtest",
         &serde_json::json!({
@@ -2372,11 +2404,13 @@ async fn plugins_1_2_hud_defaults_overrides_and_reset() {
     let hf_a3 = expect(&mut c_alice, 0x6D).await;
     assert!(contains(&hf_a3.data, "VIP Alice"));
     assert!(contains(&hf_a3.data, "srv:a"));
+    expect(&mut c_alice, 0x60).await; // Alice's team removed (order became None)
+    expect(&mut c_bob, 0x60).await; // Alice's team removed on Bob
     assert!(
         tokio::time::timeout(Duration::from_millis(80), c_bob.read())
             .await
             .is_err(),
-        "per-player override for Alice must not re-send to Bob"
+        "per-player header override for Alice must not re-send header/footer to Bob"
     );
 
     // 4. reset restores the "*" default for Alice
@@ -2393,6 +2427,7 @@ async fn plugins_1_2_hud_defaults_overrides_and_reset() {
     assert_eq!(res_rst, serde_json::json!({"ok": true, "updated": 1}));
     let hf_a4 = expect(&mut c_alice, 0x6D).await;
     assert!(contains(&hf_a4.data, "Hi Alice (3)"));
+    expect(&mut c_alice, 0x60).await; // Alice's team restored
 }
 
 #[tokio::test]
@@ -3286,6 +3321,12 @@ async fn backend_conn_proto(
         } else if p.id == ids.play_sb_container_close {
             let wid = crate::gui::read_window_id(&mut p.reader(), proto)?;
             ev.send(format!("{name}:sb_close:win={wid}"))?;
+        } else if p.id == ids.play_sb_chat {
+            let msg = p.reader().string(256)?;
+            ev.send(format!("{name}:chat:{msg}"))?;
+        } else if p.id == ids.play_sb_chat_ack {
+            let offset = p.reader().varint()?;
+            ev.send(format!("{name}:chat_ack:{offset}"))?;
         } else if Some(p.id) == ids.play_sb_unsigned_command {
             let cmd = p.reader().string(256)?;
             ev.send(format!("{name}:command:{cmd}"))?;
@@ -3300,6 +3341,45 @@ async fn backend_conn_proto(
             } else if cmd == "close_backend_gui" {
                 let pkt = crate::gui::encode_cb_container_close(&ids, proto, 5);
                 c.send(&pkt).await?;
+            } else if cmd == "send_backend_teams" {
+                let write_comp = |w: &mut Writer, text: &str| {
+                    let comp = crate::component::Text::new().push(text, "white");
+                    if proto < crate::versions::p::V1_20_3 {
+                        w.string(&comp.to_json(proto));
+                    } else {
+                        w.bytes(&comp.encode(proto));
+                    }
+                };
+                // Mode 0 (add) with ["Alice", "BackendOnly"]
+                let mut w = Writer::new();
+                w.string("be_team").bytes(&[0]);
+                write_comp(&mut w, "BE");
+                w.bytes(&[0x01]);
+                if proto < crate::versions::p::V1_21_5 {
+                    w.string("always").string("always");
+                } else {
+                    w.varint(0).varint(0);
+                }
+                w.varint(15);
+                write_comp(&mut w, "");
+                write_comp(&mut w, "");
+                w.varint(2).string("Alice").string("BackendOnly");
+                c.send(&w.packet(ids.play_cb_teams)).await?;
+
+                // Mode 3 (join) with ["Alice"] only -> should be dropped completely
+                let mut w = Writer::new();
+                w.string("be_team").bytes(&[3]).varint(1).string("Alice");
+                c.send(&w.packet(ids.play_cb_teams)).await?;
+
+                // Sentinel chat packet so the client knows both team packets were processed
+                let mut w = Writer::new();
+                w.bytes(
+                    &crate::component::Text::new()
+                        .push("teams_done", "white")
+                        .encode(proto),
+                )
+                .bytes(&[0]);
+                c.send(&w.packet(ids.play_cb_system_chat)).await?;
             }
         }
     }
@@ -4120,4 +4200,601 @@ async fn plugins_1_4_gui_764_replace_plugin_and_player_inv_click() {
             .await
             .is_err()
     );
+}
+
+async fn status_ping(addr: std::net::SocketAddr, proto: i32, host: &str) -> serde_json::Value {
+    let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(proto).string(host).u16(25565).varint(1);
+    c.send(&w.packet(0x00)).await.unwrap();
+    c.send(&Packet::new(0x00, vec![])).await.unwrap();
+    let status = expect(&mut c, 0x00).await;
+    let json: serde_json::Value =
+        serde_json::from_str(&status.reader().string(32767).unwrap()).unwrap();
+    c.send(&Packet::new(0x01, 77i64.to_be_bytes().to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(expect(&mut c, 0x01).await.data, 77i64.to_be_bytes());
+    json
+}
+
+fn wat_event_recorder_with_response(
+    name: &str,
+    events: &[&str],
+    response_json: Option<&str>,
+) -> Vec<u8> {
+    let ev_list: Vec<String> = events.iter().map(|e| format!("\"{e}\"")).collect();
+    let manifest = format!(
+        r#"{{"abi":1,"name":"{name}","version":"1.5.0","events":[{}]}}"#,
+        ev_list.join(",")
+    );
+    let ds_pfx = r#"{"op":"data_set","key":"last_event","value":""#;
+    let ds_sfx = r#""}"#;
+    let (resp_data, ret_expr) = match response_json {
+        Some(r) => (
+            format!(r#"(data (i32.const 2048) "{}")"#, wat_escape(r)),
+            format!("(call $pack (i32.const 2048) (i32.const {}))", r.len()),
+        ),
+        None => (String::new(), "(i64.const 0)".to_string()),
+    };
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 4)
+            (global $heap (mut i32) (i32.const 8192))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{ds_pfx_esc}")
+            (data (i32.const 1280) "{ds_sfx_esc}")
+            {resp_data}
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $out i32)
+                (local $i i32)
+                (local $ch i32)
+                (local.set $out (global.get $heap))
+                (global.set $heap (i32.add (local.get $out) (i32.add (local.get $len) (i32.const {ds_wrap_len}))))
+                (memory.copy (local.get $out) (i32.const 1024) (i32.const {ds_pfx_len}))
+                (local.set $i (i32.const 0))
+                (block $done
+                    (loop $loop
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+                        (local.set $ch (i32.load8_u (i32.add (local.get $ptr) (local.get $i))))
+                        (if (i32.eq (local.get $ch) (i32.const 34))
+                            (then (local.set $ch (i32.const 39)))
+                        )
+                        (i32.store8
+                            (i32.add (local.get $out) (i32.add (i32.const {ds_pfx_len}) (local.get $i)))
+                            (local.get $ch)
+                        )
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $loop)
+                    )
+                )
+                (memory.copy
+                    (i32.add (local.get $out) (i32.add (i32.const {ds_pfx_len}) (local.get $len)))
+                    (i32.const 1280)
+                    (i32.const {ds_sfx_len})
+                )
+                (drop (call $host_call
+                    (local.get $out)
+                    (i32.add (local.get $len) (i32.const {ds_wrap_len}))
+                ))
+                {ret_expr}
+            )
+        )
+        "#,
+        m_esc = wat_escape(&manifest),
+        m_len = manifest.len(),
+        ds_pfx_esc = wat_escape(ds_pfx),
+        ds_pfx_len = ds_pfx.len(),
+        ds_sfx_esc = wat_escape(ds_sfx),
+        ds_sfx_len = ds_sfx.len(),
+        ds_wrap_len = ds_pfx.len() + ds_sfx.len(),
+    );
+    wat::parse_str(&src).expect("valid event recorder wat")
+}
+
+#[tokio::test]
+async fn plugins_1_5_head_player_resolves_online_textures_in_gui() {
+    use crate::plugins::Host;
+
+    for proto in [764, 774] {
+        let ids = crate::versions::ids(proto).unwrap();
+        let (ev_tx, _ev) = mpsc::unbounded_channel();
+        let a = fake_backend_proto("a", proto, ev_tx).await;
+        let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+        let mut c_alice = join_proto(addr, "Alice", proto).await;
+        let _c_bob = join_proto(addr, "Bob", proto).await;
+
+        let bob_uuid = crate::auth::offline_uuid("Bob");
+        let bob_tex = "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly9ib2IifX19";
+        proxy.set_player_properties(
+            bob_uuid,
+            vec![crate::auth::Property {
+                name: "textures".into(),
+                value: bob_tex.into(),
+                signature: None,
+            }],
+        );
+
+        let res = proxy.call(
+            "heads",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Alice",
+                "id": "heads_menu",
+                "title": "&8Heads",
+                "rows": 1,
+                "items": [
+                    {"slot": 0, "head_player": "bob"},
+                    {"slot": 1, "head_player": "OfflineCarl"}
+                ]
+            }),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true}));
+
+        expect(&mut c_alice, ids.play_cb_open_screen).await;
+        let content = expect(&mut c_alice, ids.play_cb_container_content).await;
+        assert!(contains(&content.data, "Bob"));
+        assert!(contains(&content.data, bob_tex));
+        assert!(contains(&content.data, "OfflineCarl"));
+
+        // gui_set with head_player by UUID also resolves textures
+        let set_res = proxy.call(
+            "heads",
+            &serde_json::json!({
+                "op": "gui_set",
+                "player": "Alice",
+                "id": "heads_menu",
+                "items": [{"slot": 2, "head_player": bob_uuid.to_string()}]
+            }),
+        );
+        assert_eq!(set_res, serde_json::json!({"ok": true}));
+        let content2 = expect(&mut c_alice, ids.play_cb_container_content).await;
+        assert!(contains(&content2.data, bob_tex));
+    }
+}
+
+#[tokio::test]
+async fn plugins_1_5_server_list_event_and_favicon_validation() {
+    use crate::plugins::Host;
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", 774, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let too_many_players: Vec<String> = (1..=25).map(|i| format!("&aLine {i}")).collect();
+    let r1 = serde_json::json!({
+        "motd": "&bLine 1\n&7Line 2",
+        "online": 120,
+        "max": 500,
+        "players": too_many_players,
+        "version_name": "&cMaintenance",
+        "version_protocol": -1,
+        "favicon": "not-a-png-data-url"
+    })
+    .to_string();
+    let r2 = serde_json::json!({
+        "motd": "&4ShouldNotWin",
+        "online": 999
+    })
+    .to_string();
+
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "01_motd.wasm",
+            &wat_event_recorder_with_response("motd1", &["server_list"], Some(&r1)),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "02_motd2.wasm",
+            &wat_event_recorder_with_response("motd2", &["server_list"], Some(&r2)),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let json = status_ping(addr, 774, "PLAY.Example.COM.").await;
+    assert_eq!(json["version"]["name"], "§cMaintenance");
+    assert_eq!(json["version"]["protocol"], -1);
+    assert_eq!(json["players"]["online"], 120);
+    assert_eq!(json["players"]["max"], 500);
+    let sample = json["players"]["sample"].as_array().unwrap();
+    assert_eq!(sample.len(), 20);
+    assert_eq!(sample[0]["name"], "§aLine 1");
+    assert_eq!(sample[0]["id"], "00000000-0000-0000-0000-000000000000");
+    assert_eq!(sample[19]["name"], "§aLine 20");
+    assert!(json["description"].is_object());
+    let desc_str = json["description"].to_string();
+    assert!(desc_str.contains("Line 1") && desc_str.contains("Line 2"));
+    assert!(desc_str.contains("aqua"));
+    // Invalid favicon must be ignored
+    assert!(json.get("favicon").is_none());
+
+    let raw_ev = proxy.call(
+        "motd1",
+        &serde_json::json!({"op": "data_get", "key": "last_event"}),
+    );
+    let ev_val: serde_json::Value =
+        serde_json::from_str(&raw_ev.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(
+        ev_val,
+        serde_json::json!({
+            "event": "server_list",
+            "address": "127.0.0.1",
+            "protocol": 774,
+            "host": "play.example.com",
+        })
+    );
+
+    // Valid favicon is included; >64 KiB favicon is ignored
+    let (ev_tx2, _ev2) = mpsc::unbounded_channel();
+    let a2 = fake_backend_proto("a", 774, ev_tx2).await;
+    let (addr2, proxy2, _dir2) = start_proxy_with(ProxyOpts::default(), &[("a", a2)]).await;
+    let valid_fav = "data:image/png;base64,iVBORw0KGgo=";
+    let mut plugins2 = Plugins::none();
+    plugins2
+        .load_bytes(
+            "01_fav.wasm",
+            &wat_event_recorder_with_response(
+                "favok",
+                &["server_list"],
+                Some(&serde_json::json!({"favicon": valid_fav}).to_string()),
+            ),
+            proxy2.as_ref(),
+        )
+        .unwrap();
+    proxy2.set_plugins(plugins2);
+    let json2 = status_ping(addr2, 774, "localhost").await;
+    assert_eq!(json2["favicon"], valid_fav);
+
+    let (ev_tx3, _ev3) = mpsc::unbounded_channel();
+    let a3 = fake_backend_proto("a", 774, ev_tx3).await;
+    let (addr3, proxy3, _dir3) = start_proxy_with(ProxyOpts::default(), &[("a", a3)]).await;
+    let oversized_fav = format!("data:image/png;base64,{}", "A".repeat(65 * 1024));
+    let mut plugins3 = Plugins::none();
+    plugins3
+        .load_bytes(
+            "01_favbig.wasm",
+            &wat_event_recorder_with_response(
+                "favbig",
+                &["server_list"],
+                Some(&serde_json::json!({"favicon": oversized_fav}).to_string()),
+            ),
+            proxy3.as_ref(),
+        )
+        .unwrap();
+    proxy3.set_plugins(plugins3);
+    let json3 = status_ping(addr3, 774, "localhost").await;
+    assert!(json3.get("favicon").is_none());
+}
+
+#[tokio::test]
+async fn plugins_1_5_chat_cancel_ack_and_message_filters() {
+    use crate::plugins::Host;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+
+    // 1) Chat cancel with message -> not forwarded, backend receives chat_ack(offset), player receives cancel message.
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx.clone()).await;
+    let b = fake_backend_proto("b", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "01_false.wasm",
+            &wat_event_recorder_with_response("noncancel", &["chat"], Some(r#"{"cancel":false}"#)),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "02_mute.wasm",
+            &wat_event_recorder_with_response(
+                "muter",
+                &["chat", "switch"],
+                Some(r#"{"cancel":"&cYou are muted"}"#),
+            ),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let mut c_alice = join_proto(addr, "Alice", proto).await;
+    let mut w = Writer::new();
+    w.string("hello world")
+        .bytes(&1000i64.to_be_bytes())
+        .bytes(&2000i64.to_be_bytes())
+        .bool(false) // no signature
+        .varint(5) // offset
+        .bytes(&[0u8; 3]) // acknowledged bitset
+        .bytes(&[0u8]); // checksum (>= 770)
+    c_alice.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+
+    let msg = expect(&mut c_alice, ids.play_cb_system_chat).await;
+    assert!(contains(&msg.data, "You are muted"));
+    assert_eq!(next_event(&mut ev).await, "a:chat_ack:5");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), ev.recv())
+            .await
+            .is_err(),
+        "cancelled chat must not be forwarded to backend"
+    );
+
+    // 2) Silent cancel ({"cancel": true}) on chat and switch
+    let (ev_tx2, mut ev2) = mpsc::unbounded_channel();
+    let a2 = fake_backend_proto("a", proto, ev_tx2.clone()).await;
+    let b2 = fake_backend_proto("b", proto, ev_tx2).await;
+    let (addr2, proxy2, _dir2) =
+        start_proxy_with(ProxyOpts::default(), &[("a", a2), ("b", b2)]).await;
+    let mut plugins2 = Plugins::none();
+    plugins2
+        .load_bytes(
+            "01_silent.wasm",
+            &wat_event_recorder_with_response(
+                "silent",
+                &["chat", "switch"],
+                Some(r#"{"cancel":true}"#),
+            ),
+            proxy2.as_ref(),
+        )
+        .unwrap();
+    proxy2.set_plugins(plugins2);
+
+    let mut c1 = join_proto(addr2, "Alice", proto).await;
+    let mut w = Writer::new();
+    w.string("secret")
+        .bytes(&1000i64.to_be_bytes())
+        .bytes(&2000i64.to_be_bytes())
+        .bool(false)
+        .varint(9)
+        .bytes(&[0u8; 3])
+        .bytes(&[0u8]);
+    c1.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    assert_eq!(next_event(&mut ev2).await, "a:chat_ack:9");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), c1.read())
+            .await
+            .is_err(),
+        "silent cancel must not send a chat message to player"
+    );
+
+    // Switch with {"cancel": true} stays silent and does not switch
+    let mut w = Writer::new();
+    w.string("server b");
+    c1.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), c1.read())
+            .await
+            .is_err()
+    );
+
+    // 3) message op with server and permission filters and {"ok": true, "sent": N}
+    let (ev_tx3, _ev3) = mpsc::unbounded_channel();
+    let a3 = fake_backend_proto("a", proto, ev_tx3.clone()).await;
+    let b3 = fake_backend_proto("b", proto, ev_tx3).await;
+    let (addr3, proxy3, _dir3) =
+        start_proxy_with(ProxyOpts::default(), &[("a", a3), ("b", b3)]).await;
+    let mut c_a = join_proto(addr3, "Alice", proto).await;
+    let mut c_b = join_proto(addr3, "Bob", proto).await;
+
+    // Move Bob to server b
+    let mut w = Writer::new();
+    w.string("server b");
+    c_b.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    expect(&mut c_b, ids.play_cb_system_chat).await; // Connecting to b...
+    expect(&mut c_b, ids.play_cb_title_clear).await;
+    expect(&mut c_b, ids.play_cb_start_config).await;
+    c_b.send(&Packet::new(ids.play_sb_config_ack, vec![]))
+        .await
+        .unwrap();
+    expect(&mut c_b, ids.cfg_cb_plugin).await;
+    expect(&mut c_b, ids.cfg_cb_registry).await;
+    expect(&mut c_b, ids.cfg_cb_finish).await;
+    c_b.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+    expect(&mut c_b, ids.play_cb_system_chat).await; // welcome to b
+    expect(&mut c_b, ids.play_cb_commands).await;
+
+    let res_b = proxy3.call(
+        "chatplug",
+        &serde_json::json!({"op": "message", "player": "*", "text": "&bOnlyB", "server": "b"}),
+    );
+    assert_eq!(res_b, serde_json::json!({"ok": true, "sent": 1}));
+    let msg_b = expect(&mut c_b, ids.play_cb_system_chat).await;
+    assert!(contains(&msg_b.data, "OnlyB"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), c_a.read())
+            .await
+            .is_err()
+    );
+
+    console::execute(&proxy3, "perm user alice permission set chat.vip true").await;
+    let res_perm = proxy3.call(
+        "chatplug",
+        &serde_json::json!({"op": "message", "player": "*", "text": "&eVipOnly", "permission": "chat.vip"}),
+    );
+    assert_eq!(res_perm, serde_json::json!({"ok": true, "sent": 1}));
+    let msg_a = expect(&mut c_a, ids.play_cb_system_chat).await;
+    assert!(contains(&msg_a.data, "VipOnly"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), c_b.read())
+            .await
+            .is_err()
+    );
+
+    let res_all = proxy3.call(
+        "chatplug",
+        &serde_json::json!({"op": "message", "player": "*", "text": "&aEveryone"}),
+    );
+    assert_eq!(res_all, serde_json::json!({"ok": true, "sent": 2}));
+    assert!(contains(
+        &expect(&mut c_a, ids.play_cb_system_chat).await.data,
+        "Everyone"
+    ));
+    assert!(contains(
+        &expect(&mut c_b, ids.play_cb_system_chat).await.data,
+        "Everyone"
+    ));
+}
+
+#[tokio::test]
+async fn plugins_1_5_nametag_teams_join_anti_override_and_disconnect() {
+    use crate::plugins::Host;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let mut c_alice = join_proto(addr, "Alice", proto).await;
+
+    // 1) nametag op on Alice sends team add (mode 0) to Alice
+    let res = proxy.call(
+        "tagplug",
+        &serde_json::json!({
+            "op": "nametag",
+            "updates": [{
+                "player": "Alice",
+                "prefix": "&c[Admin] ",
+                "suffix": " &7*",
+                "color": "red",
+                "visible": true
+            }]
+        }),
+    );
+    assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+
+    let add_alice = expect(&mut c_alice, ids.play_cb_teams).await;
+    let alice_team_name = {
+        let mut r = add_alice.reader();
+        let tname = r.string(16).unwrap();
+        assert_eq!(r.bytes(1).unwrap()[0], 0); // mode 0 add
+        tname
+    };
+    assert!(alice_team_name.starts_with("~9999"));
+    assert!(contains(&add_alice.data, "[Admin] "));
+    assert!(contains(&add_alice.data, "Alice"));
+
+    // 2) Bob joins later -> immediately receives Alice's team on join via set_all_looks(Looks::all())
+    let stream_bob = TcpStream::connect(addr).await.unwrap();
+    let mut c_bob = Conn::new(stream_bob);
+    let mut w = Writer::new();
+    w.varint(proto).string("localhost").u16(25565).varint(2);
+    c_bob.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Bob").uuid(&uuid::Uuid::nil());
+    c_bob.send(&w.packet(0x00)).await.unwrap();
+    expect(&mut c_bob, 0x03).await;
+    c_bob.set_compression(64);
+    expect(&mut c_bob, 0x02).await;
+    c_bob.send(&Packet::new(0x03, vec![])).await.unwrap();
+    c_bob
+        .send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+        .await
+        .unwrap();
+    expect(&mut c_bob, ids.cfg_cb_plugin).await;
+    expect(&mut c_bob, ids.cfg_cb_registry).await;
+    expect(&mut c_bob, ids.cfg_cb_finish).await;
+    c_bob
+        .send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+
+    let bob_init_team = expect(&mut c_bob, ids.play_cb_teams).await;
+    {
+        let mut r = bob_init_team.reader();
+        assert_eq!(r.string(16).unwrap(), alice_team_name);
+        assert_eq!(r.bytes(1).unwrap()[0], 0);
+    }
+    expect(&mut c_bob, ids.play_cb_system_chat).await;
+    expect(&mut c_bob, ids.play_cb_commands).await;
+
+    // 3) Backend team add listing ["Alice", "BackendOnly"] has Alice stripped;
+    //    backend team join listing only ["Alice"] is dropped completely.
+    let mut w = Writer::new();
+    w.string("send_backend_teams");
+    c_alice
+        .send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+
+    let filtered_add = expect(&mut c_alice, ids.play_cb_teams).await;
+    assert!(contains(&filtered_add.data, "BackendOnly"));
+    assert!(!contains(&filtered_add.data, "Alice"));
+    // Next packet must be the sentinel system chat ("teams_done"), proving the join packet was dropped!
+    let sentinel = expect(&mut c_alice, ids.play_cb_system_chat).await;
+    assert!(contains(&sentinel.data, "teams_done"));
+
+    // 4) "*" default creates a team for Bob, and disconnecting Bob broadcasts team remove (mode 1) to Alice
+    let res_star = proxy.call(
+        "tagplug",
+        &serde_json::json!({
+            "op": "nametag",
+            "updates": [{"player": "*", "prefix": "&7[Member] "}]
+        }),
+    );
+    assert_eq!(res_star, serde_json::json!({"ok": true, "updated": 2}));
+    let bob_add_on_alice = expect(&mut c_alice, ids.play_cb_teams).await;
+    let bob_team_name = {
+        let mut r = bob_add_on_alice.reader();
+        let tname = r.string(16).unwrap();
+        assert_eq!(r.bytes(1).unwrap()[0], 0);
+        tname
+    };
+    assert!(contains(&bob_add_on_alice.data, "Bob"));
+    expect(&mut c_bob, ids.play_cb_teams).await; // Bob also gets Bob's team
+
+    // Bob leaves -> Alice gets mode 1 remove for Bob's team
+    drop(c_bob);
+    let bob_rem = read_until(&mut c_alice, ids.play_cb_teams).await;
+    let mut r = bob_rem.reader();
+    assert_eq!(r.string(16).unwrap(), bob_team_name);
+    assert_eq!(r.bytes(1).unwrap()[0], 1); // mode 1 remove
+
+    // 5) Reset Alice's nametag and clear "*" -> Alice's team is removed (mode 1)
+    proxy.call(
+        "tagplug",
+        &serde_json::json!({
+            "op": "nametag",
+            "updates": [
+                {"player": "*", "prefix": null},
+                {"player": "Alice", "reset": true}
+            ]
+        }),
+    );
+    let alice_rem = expect(&mut c_alice, ids.play_cb_teams).await;
+    let mut r = alice_rem.reader();
+    assert_eq!(r.string(16).unwrap(), alice_team_name);
+    assert_eq!(r.bytes(1).unwrap()[0], 1); // mode 1 remove
 }

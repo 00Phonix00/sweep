@@ -460,6 +460,145 @@ pub fn sidebar(updates: &[SidebarUpdate]) -> Result<usize, Error> {
     parse_updated(val)
 }
 
+/// Minecraft team colors accepted by [`NameTagUpdate::color`] (added in 1.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameTagColor {
+    Black,
+    DarkBlue,
+    DarkGreen,
+    DarkAqua,
+    DarkRed,
+    DarkPurple,
+    Gold,
+    Gray,
+    DarkGray,
+    Blue,
+    Green,
+    Aqua,
+    Red,
+    LightPurple,
+    Yellow,
+    White,
+}
+
+impl NameTagColor {
+    /// Returns the wire color name expected by Sweep.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            NameTagColor::Black => "black",
+            NameTagColor::DarkBlue => "dark_blue",
+            NameTagColor::DarkGreen => "dark_green",
+            NameTagColor::DarkAqua => "dark_aqua",
+            NameTagColor::DarkRed => "dark_red",
+            NameTagColor::DarkPurple => "dark_purple",
+            NameTagColor::Gold => "gold",
+            NameTagColor::Gray => "gray",
+            NameTagColor::DarkGray => "dark_gray",
+            NameTagColor::Blue => "blue",
+            NameTagColor::Green => "green",
+            NameTagColor::Aqua => "aqua",
+            NameTagColor::Red => "red",
+            NameTagColor::LightPurple => "light_purple",
+            NameTagColor::Yellow => "yellow",
+            NameTagColor::White => "white",
+        }
+    }
+}
+
+impl From<NameTagColor> for String {
+    fn from(color: NameTagColor) -> Self {
+        color.as_str().to_owned()
+    }
+}
+
+/// One entry of the `nametag` operation (added in 1.5).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct NameTagUpdate {
+    /// Player name, UUID or `"*"`.
+    pub player: String,
+    #[serde(skip_serializing_if = "Patch::is_keep")]
+    pub prefix: Patch<String>,
+    #[serde(skip_serializing_if = "Patch::is_keep")]
+    pub suffix: Patch<String>,
+    #[serde(skip_serializing_if = "Patch::is_keep")]
+    pub color: Patch<String>,
+    #[serde(skip_serializing_if = "Patch::is_keep")]
+    pub visible: Patch<bool>,
+    /// `true` drops this player's `nametag` overrides before applying other fields.
+    #[serde(skip_serializing_if = "is_false")]
+    pub reset: bool,
+}
+
+impl NameTagUpdate {
+    /// An update for `player` that changes nothing yet.
+    pub fn new(player: impl Into<String>) -> Self {
+        Self {
+            player: player.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn prefix(mut self, text: impl Into<String>) -> Self {
+        self.prefix = Patch::Set(text.into());
+        self
+    }
+
+    pub fn suffix(mut self, text: impl Into<String>) -> Self {
+        self.suffix = Patch::Set(text.into());
+        self
+    }
+
+    /// Sets the name color (accepts [`NameTagColor`] or `&str`).
+    pub fn color(mut self, color: impl Into<String>) -> Self {
+        self.color = Patch::Set(color.into());
+        self
+    }
+
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visible = Patch::Set(visible);
+        self
+    }
+
+    pub fn clear_prefix(mut self) -> Self {
+        self.prefix = Patch::Clear;
+        self
+    }
+
+    pub fn clear_suffix(mut self) -> Self {
+        self.suffix = Patch::Clear;
+        self
+    }
+
+    pub fn clear_color(mut self) -> Self {
+        self.color = Patch::Clear;
+        self
+    }
+
+    pub fn clear_visible(mut self) -> Self {
+        self.visible = Patch::Clear;
+        self
+    }
+
+    pub fn reset(mut self) -> Self {
+        self.reset = true;
+        self
+    }
+}
+
+fn nametag_request(updates: &[NameTagUpdate]) -> Result<Value, Error> {
+    Ok(serde_json::to_value(UpdatesRequest {
+        op: "nametag",
+        updates,
+    })?)
+}
+
+/// Sends `nametag` updates. Returns how many applied to an online player (added in 1.5).
+pub fn nametag(updates: &[NameTagUpdate]) -> Result<usize, Error> {
+    let val = host_call(&nametag_request(updates)?)?;
+    parse_updated(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +895,80 @@ mod tests {
             parse_updated(json!({ "ok": true })),
             Err(Error::UnexpectedResponse(_))
         ));
+    }
+
+    #[test]
+    fn nametag_request_and_colors_match_abi_shape() {
+        let req = nametag_request(&[
+            NameTagUpdate::new("*")
+                .prefix("%prefix%")
+                .suffix("%suffix%")
+                .clear_color()
+                .visible(true),
+            NameTagUpdate::new("Notch")
+                .prefix("&c[Admin] ")
+                .suffix(" &7✦")
+                .color(NameTagColor::Red)
+                .visible(false)
+                .reset(),
+            NameTagUpdate::new("Alex")
+                .clear_prefix()
+                .clear_suffix()
+                .clear_visible(),
+        ])
+        .expect("build nametag request");
+
+        assert_eq!(
+            req,
+            json!({
+                "op": "nametag",
+                "updates": [
+                    {
+                        "player": "*",
+                        "prefix": "%prefix%",
+                        "suffix": "%suffix%",
+                        "color": null,
+                        "visible": true
+                    },
+                    {
+                        "player": "Notch",
+                        "prefix": "&c[Admin] ",
+                        "suffix": " &7✦",
+                        "color": "red",
+                        "visible": false,
+                        "reset": true
+                    },
+                    {
+                        "player": "Alex",
+                        "prefix": null,
+                        "suffix": null,
+                        "visible": null
+                    }
+                ]
+            })
+        );
+
+        let all_colors = [
+            (NameTagColor::Black, "black"),
+            (NameTagColor::DarkBlue, "dark_blue"),
+            (NameTagColor::DarkGreen, "dark_green"),
+            (NameTagColor::DarkAqua, "dark_aqua"),
+            (NameTagColor::DarkRed, "dark_red"),
+            (NameTagColor::DarkPurple, "dark_purple"),
+            (NameTagColor::Gold, "gold"),
+            (NameTagColor::Gray, "gray"),
+            (NameTagColor::DarkGray, "dark_gray"),
+            (NameTagColor::Blue, "blue"),
+            (NameTagColor::Green, "green"),
+            (NameTagColor::Aqua, "aqua"),
+            (NameTagColor::Red, "red"),
+            (NameTagColor::LightPurple, "light_purple"),
+            (NameTagColor::Yellow, "yellow"),
+            (NameTagColor::White, "white"),
+        ];
+        for (color, wire) in all_colors {
+            assert_eq!(serde_json::to_value(color).unwrap(), json!(wire));
+            assert_eq!(String::from(color), wire);
+        }
     }
 }

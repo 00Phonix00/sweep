@@ -130,6 +130,33 @@ pub enum Event {
         id: String,
         reason: String,
     },
+    /// Server list ping status request (added in 1.5).
+    ServerList {
+        address: String,
+        protocol: i32,
+        host: String,
+    },
+}
+
+/// Cancellation result for `switch` and `chat` events (boolean or message string).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Cancel {
+    Bool(bool),
+    Message(String),
+}
+
+impl Cancel {
+    pub fn is_cancelled(&self) -> bool {
+        !matches!(self, Self::Bool(false))
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Message(s) => Some(s.as_str()),
+            Self::Bool(_) => None,
+        }
+    }
 }
 
 /// Merged plugin responses: each field holds the first value any plugin set.
@@ -138,12 +165,19 @@ pub enum Event {
 pub struct Response {
     pub deny: Option<String>,
     pub server: Option<String>,
-    pub cancel: Option<String>,
+    pub cancel: Option<Cancel>,
     pub fallback: Option<String>,
     pub disconnect: Option<String>,
     pub reply: Option<String>,
     pub suggestions: Option<Vec<String>>,
     pub hold: Option<u64>,
+    pub motd: Option<String>,
+    pub online: Option<i64>,
+    pub max: Option<i64>,
+    pub players: Option<Vec<String>>,
+    pub version_name: Option<String>,
+    pub version_protocol: Option<i32>,
+    pub favicon: Option<String>,
 }
 
 /// All loaded plugins.
@@ -468,6 +502,11 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
             command: None,
             channel: None,
         },
+        Event::ServerList { .. } => EventMeta {
+            name: "server_list",
+            command: None,
+            channel: None,
+        },
     }
 }
 
@@ -495,7 +534,9 @@ fn merge_response(acc: &mut Response, next: Response) {
     if acc.server.is_none() {
         acc.server = next.server;
     }
-    if acc.cancel.is_none() {
+    if acc.cancel.as_ref().is_none_or(|c| !c.is_cancelled())
+        && next.cancel.as_ref().is_some_and(Cancel::is_cancelled)
+    {
         acc.cancel = next.cancel;
     }
     if acc.fallback.is_none() {
@@ -512,6 +553,27 @@ fn merge_response(acc: &mut Response, next: Response) {
     }
     if acc.hold.is_none() {
         acc.hold = next.hold;
+    }
+    if acc.motd.is_none() {
+        acc.motd = next.motd;
+    }
+    if acc.online.is_none() {
+        acc.online = next.online;
+    }
+    if acc.max.is_none() {
+        acc.max = next.max;
+    }
+    if acc.players.is_none() {
+        acc.players = next.players;
+    }
+    if acc.version_name.is_none() {
+        acc.version_name = next.version_name;
+    }
+    if acc.version_protocol.is_none() {
+        acc.version_protocol = next.version_protocol;
+    }
+    if acc.favicon.is_none() {
+        acc.favicon = next.favicon;
     }
 }
 
@@ -743,7 +805,7 @@ mod tests {
         );
 
         assert_eq!(resp.deny.as_deref(), Some("first deny"));
-        assert_eq!(resp.cancel.as_deref(), Some("beta cancel"));
+        assert_eq!(resp.cancel, Some(Cancel::Message("beta cancel".into())));
 
         let recorded = host.recorded();
         assert_eq!(recorded.len(), 1);
@@ -895,6 +957,15 @@ mod tests {
             })
             .unwrap(),
             json!({"event": "gui_close", "player": player, "id": "main", "reason": "player"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::ServerList {
+                address: "1.2.3.4".into(),
+                protocol: 774,
+                host: "play.example.com".into(),
+            })
+            .unwrap(),
+            json!({"event": "server_list", "address": "1.2.3.4", "protocol": 774, "host": "play.example.com"})
         );
     }
 

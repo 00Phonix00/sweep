@@ -3,9 +3,10 @@
 
 use anyhow::Result;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::component::Text;
-use crate::items::{self, GuiItem};
+use crate::items::{self, GuiItem, Head};
 use crate::messages;
 use crate::protocol::{Packet, Reader, Writer};
 use crate::versions::{Ids, p};
@@ -109,6 +110,61 @@ fn parse_menu_id(obj: &serde_json::Map<String, Value>) -> Result<String, String>
     Ok(id.to_string())
 }
 
+fn parse_head_fields(obj: &serde_json::Map<String, Value>) -> Result<Option<Head>, String> {
+    let textures = match obj.get("head") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "invalid 'head'".to_string())?;
+            Some(s.to_string())
+        }
+    };
+    let head_player = match obj.get("head_player") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "invalid 'head_player'".to_string())?;
+            Some(s)
+        }
+    };
+
+    if textures.is_some() && head_player.is_some() {
+        return Err("'head' and 'head_player' cannot both be set".to_string());
+    }
+
+    if let Some(textures) = textures {
+        return Ok(Some(Head {
+            name: None,
+            uuid: None,
+            textures: Some(textures),
+        }));
+    }
+
+    if let Some(player) = head_player {
+        if let Ok(uuid) = Uuid::parse_str(player) {
+            return Ok(Some(Head {
+                name: None,
+                uuid: Some(uuid),
+                textures: None,
+            }));
+        }
+        if player.chars().count() > 16 {
+            return Err("'head_player' name must be at most 16 characters".to_string());
+        }
+        return Ok(Some(Head {
+            name: Some(player.to_string()),
+            uuid: None,
+            textures: None,
+        }));
+    }
+
+    Ok(None)
+}
+
 fn parse_item_entry(
     val: &Value,
     allow_null_item: bool,
@@ -122,16 +178,34 @@ fn parse_item_entry(
         .ok_or_else(|| "missing or invalid 'slot'".to_string())?;
     let slot = usize::try_from(slot_i64).map_err(|_| format!("invalid 'slot' {slot_i64}"))?;
 
-    let item_val = obj
-        .get("item")
-        .ok_or_else(|| "missing 'item'".to_string())?;
-    if allow_null_item && item_val.is_null() {
+    let head = parse_head_fields(obj)?;
+
+    let item_val = obj.get("item");
+    if allow_null_item && head.is_none() && matches!(item_val, Some(Value::Null)) {
         return Ok((slot, None));
     }
-    let item_name = item_val
-        .as_str()
-        .ok_or_else(|| "invalid 'item'".to_string())?
-        .to_string();
+    let item_name = match item_val {
+        None => {
+            if head.is_some() {
+                "player_head".to_string()
+            } else {
+                return Err("missing 'item'".to_string());
+            }
+        }
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                if head.is_some() && v.is_null() {
+                    "head requires player_head".to_string()
+                } else {
+                    "invalid 'item'".to_string()
+                }
+            })?;
+            if head.is_some() && s.strip_prefix("minecraft:").unwrap_or(s) != "player_head" {
+                return Err("head requires player_head".to_string());
+            }
+            s.to_string()
+        }
+    };
 
     let count = match obj.get("count") {
         None | Some(Value::Null) => 1u8,
@@ -180,8 +254,45 @@ fn parse_item_entry(
             name,
             lore,
             glow,
+            head,
         }),
     ))
+}
+
+/// Resolves `head_player` items whose skin textures have not been filled yet.
+///
+/// For each slot in `items` carrying a [`GuiItem`] with `head` set and `textures == None`,
+/// `lookup` is called with the target player's name (or hyphenated UUID string if only
+/// `uuid` is present). When `lookup` returns `Some((name, uuid, textures))`, the item's
+/// `Head` is updated with those resolved fields; when `lookup` returns `None` (e.g. the
+/// player is offline), the `Head` is left unchanged so 1.20.5+ clients can resolve it.
+pub fn resolve_heads(
+    items: &mut [(usize, Option<GuiItem>)],
+    lookup: impl Fn(&str) -> Option<(String, Uuid, Option<String>)>,
+) {
+    for (_, slot_item) in items {
+        let Some(item) = slot_item.as_mut() else {
+            continue;
+        };
+        let Some(head) = item.head.as_mut() else {
+            continue;
+        };
+        if head.textures.is_some() {
+            continue;
+        }
+        let resolved = if let Some(name) = head.name.as_deref() {
+            lookup(name)
+        } else if let Some(uuid) = head.uuid {
+            lookup(&uuid.to_string())
+        } else {
+            None
+        };
+        if let Some((name, uuid, textures)) = resolved {
+            head.name = Some(name);
+            head.uuid = Some(uuid);
+            head.textures = textures;
+        }
+    }
 }
 
 pub fn parse_gui_open(request: &Value) -> Result<ParsedGuiOpen, String> {
@@ -536,5 +647,166 @@ mod tests {
             assert_eq!(parsed.button, 0);
             assert_eq!(parsed.mode, 0);
         }
+    }
+
+    #[test]
+    fn parse_head_and_head_player_defaults_and_errors() {
+        // Default item to player_head for `head`
+        let p = parse_gui_open(&json!({
+            "player": "Steve",
+            "id": "m",
+            "title": "t",
+            "rows": 3,
+            "items": [{"slot": 0, "head": "e30="}]
+        }))
+        .unwrap();
+        let it = p.items[0].1.as_ref().unwrap();
+        assert_eq!(it.item, "player_head");
+        assert_eq!(
+            it.head,
+            Some(Head {
+                name: None,
+                uuid: None,
+                textures: Some("e30=".into()),
+            })
+        );
+
+        // Default item to player_head for `head_player` (name and UUID)
+        let uuid_str = "069a79f4-44e9-4726-a5be-fca90e38aaf5";
+        let uuid = Uuid::parse_str(uuid_str).unwrap();
+        let p = parse_gui_set(&json!({
+            "player": "Steve",
+            "id": "m",
+            "items": [
+                {"slot": 1, "head_player": "Notch"},
+                {"slot": 2, "item": "minecraft:player_head", "head_player": uuid_str}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(p.items[0].1.as_ref().unwrap().item, "player_head");
+        assert_eq!(
+            p.items[0].1.as_ref().unwrap().head,
+            Some(Head {
+                name: Some("Notch".into()),
+                uuid: None,
+                textures: None,
+            })
+        );
+        assert_eq!(p.items[1].1.as_ref().unwrap().item, "minecraft:player_head");
+        assert_eq!(
+            p.items[1].1.as_ref().unwrap().head,
+            Some(Head {
+                name: None,
+                uuid: Some(uuid),
+                textures: None,
+            })
+        );
+
+        // Error: both `head` and `head_player` set
+        assert!(
+            parse_gui_open(&json!({
+                "player": "Steve",
+                "id": "m",
+                "title": "t",
+                "rows": 3,
+                "items": [{"slot": 0, "head": "e30=", "head_player": "Notch"}]
+            }))
+            .is_err()
+        );
+
+        // Error: wrong explicit item
+        let wrong_item = parse_gui_open(&json!({
+            "player": "Steve",
+            "id": "m",
+            "title": "t",
+            "rows": 3,
+            "items": [{"slot": 0, "item": "stone", "head": "e30="}]
+        }))
+        .err()
+        .unwrap();
+        assert_eq!(wrong_item, "head requires player_head");
+
+        let wrong_item_player = parse_gui_set(&json!({
+            "player": "Steve",
+            "id": "m",
+            "items": [{"slot": 0, "item": "diamond", "head_player": "Notch"}]
+        }))
+        .err()
+        .unwrap();
+        assert_eq!(wrong_item_player, "head requires player_head");
+
+        // Error: name > 16 chars
+        assert!(
+            parse_gui_open(&json!({
+                "player": "Steve",
+                "id": "m",
+                "title": "t",
+                "rows": 3,
+                "items": [{"slot": 0, "head_player": "MoreThanSixteen17"}]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_heads_fills_online_players_and_preserves_others() {
+        let online_uuid = Uuid::parse_str("069a79f4-44e9-4726-a5be-fca90e38aaf5").unwrap();
+        let other_uuid = Uuid::parse_str("8667ba71-b85a-4004-af54-457a9734eed7").unwrap();
+        let mut parsed = parse_gui_set(&json!({
+            "player": "Steve",
+            "id": "m",
+            "items": [
+                {"slot": 0, "item": null},
+                {"slot": 1, "head_player": "notch"},
+                {"slot": 2, "head_player": other_uuid.to_string()},
+                {"slot": 3, "head_player": "OfflinePlayer"},
+                {"slot": 4, "head": "explicit_tex"}
+            ]
+        }))
+        .unwrap();
+
+        resolve_heads(&mut parsed.items, |q| {
+            if q.eq_ignore_ascii_case("notch") {
+                Some(("Notch".into(), online_uuid, Some("notch_tex".into())))
+            } else if q == other_uuid.to_string() {
+                Some(("Alex".into(), other_uuid, None))
+            } else {
+                None
+            }
+        });
+
+        assert_eq!(parsed.items[0], (0, None));
+        assert_eq!(
+            parsed.items[1].1.as_ref().unwrap().head,
+            Some(Head {
+                name: Some("Notch".into()),
+                uuid: Some(online_uuid),
+                textures: Some("notch_tex".into()),
+            })
+        );
+        assert_eq!(
+            parsed.items[2].1.as_ref().unwrap().head,
+            Some(Head {
+                name: Some("Alex".into()),
+                uuid: Some(other_uuid),
+                textures: None,
+            })
+        );
+        assert_eq!(
+            parsed.items[3].1.as_ref().unwrap().head,
+            Some(Head {
+                name: Some("OfflinePlayer".into()),
+                uuid: None,
+                textures: None,
+            })
+        );
+        assert_eq!(
+            parsed.items[4].1.as_ref().unwrap().head,
+            Some(Head {
+                name: None,
+                uuid: None,
+                textures: Some("explicit_tex".into()),
+            })
+        );
     }
 }

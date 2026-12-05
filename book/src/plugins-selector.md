@@ -1,10 +1,10 @@
 # Selector Plugin
 
-The `selector` example plugin (`plugin-examples/selector`) uses Sweep's plugin API 1.4 (`gui_open`, `gui_set`, `gui_close`, `title`, `actionbar`, `sound`, `gui_click`, and `gui_close`) to provide a `/servers` (`/menu`) server selector GUI and configurable welcome titles and action bars.
+The `selector` example plugin (`plugin-examples/selector`) uses Sweep's plugin API 1.5 (`gui_open`, `gui_set`, `gui_close`, `title`, `actionbar`, `sound`, `gui_click`, and `gui_close`) to provide a `/servers` (`/menu`) server selector GUI (including optional custom player head icons) and configurable welcome titles and action bars.
 
 ## Features
 
-- **Server selector GUI (`/servers`, alias `/menu`):** opens a chest menu built from `plugins/selector.toml` with live `{players}` counts and `{status}` labels populated from Sweep's `servers` operation.
+- **Server selector GUI (`/servers`, alias `/menu`):** opens a chest menu built from `plugins/selector.toml` with live `{players}` counts and `{status}` labels populated from Sweep's `servers` operation, plus optional base64 `head` textures per server entry.
 - **Current server highlight:** marks the entry for the server the player is currently connected to with enchantment glow and `&aYou are here` lore, and plays `entity.villager.no` if clicked.
 - **Click to switch:** clicking any other server plays `ui.button.click`, transfers the player using `send`, and closes the menu.
 - **Live refresh:** refreshes open menus every 2 seconds via `gui_set` while at least one menu is open, and tracks `gui_close` and `disconnect` events so the refresh timer stops automatically when no menus remain open.
@@ -76,9 +76,11 @@ actionbar_enabled = true
 actionbar = "&7Connected to &b{server} &8| &7Use &e/servers &7to switch"
 
 # Server entries shown in `/servers` (`[servers.<server_name>]`).
+# Optional `head = "<base64 textures>"` turns the entry into a custom `player_head` icon.
 [servers.lobby]
 slot = 11
 item = "minecraft:compass"
+# head = "<base64 textures value>"
 name = "&b&lLobby"
 lore = [
   "&7Main hub server",

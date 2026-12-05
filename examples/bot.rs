@@ -51,6 +51,8 @@ mod id {
     pub const PLAY_POSITION: i32 = 0x46;
     pub const PLAY_SB_TELEPORT_CONFIRM: i32 = 0x00;
     pub const PLAY_TITLE_TEXT: i32 = 0x70;
+    pub const PLAY_TEAMS: i32 = 0x6B;
+    pub const PLAY_SB_CHAT: i32 = 0x08;
     pub const PLAY_SUBTITLE: i32 = 0x6E;
     pub const PLAY_ACTION_BAR: i32 = 0x55;
     pub const PLAY_ENTITY_SOUND: i32 = 0x72;
@@ -213,6 +215,15 @@ async fn main() -> Result<()> {
                             }
                             log(format!("SUGGESTIONS start={start} len={len} count={n} first={names:?}"));
                         }
+                        id::PLAY_TEAMS => {
+                            let mut r = p.reader();
+                            let (team, mode) = (r.string(64)?, r.bytes(1)?[0]);
+                            if team.starts_with('~') {
+                                let rest = r.remaining();
+                                let names: Vec<String> = String::from_utf8_lossy(rest).split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '[' && c != ']').filter(|w| w.len() > 2).map(str::to_owned).collect();
+                                log(format!("TEAM {team} mode {mode} words {names:?}"));
+                            }
+                        }
                         id::PLAY_TITLE_TEXT => log(format!("TITLE: {}", nbt_text(&p.data))),
                         id::PLAY_SUBTITLE => log(format!("SUBTITLE: {}", nbt_text(&p.data))),
                         id::PLAY_ACTION_BAR => log(format!("ACTIONBAR: {}", nbt_text(&p.data))),
@@ -262,6 +273,14 @@ async fn main() -> Result<()> {
                     let mut w = Writer::new();
                     w.varint(127).varint(0).bytes(&(slot as i16).to_be_bytes()).bytes(&[button as u8]).varint(mode).varint(0).bytes(&[0]);
                     writer.write(&w.packet(id::PLAY_SB_CONTAINER_CLICK)).await?;
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                } else if let Some(text) = s.strip_prefix("say:") {
+                    log(format!("> say {text:?}"));
+                    let mut w = Writer::new();
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
+                    // Unsigned chat (offline-mode bot): no signature, nothing acknowledged.
+                    w.string(text).bytes(&now.to_be_bytes()).bytes(&0i64.to_be_bytes()).bool(false).varint(0).bytes(&[0, 0, 0, 0]);
+                    writer.write(&w.packet(id::PLAY_SB_CHAT)).await?;
                     next = tokio::time::Instant::now() + Duration::from_secs(1);
                 } else if s == "close" {
                     log("> close menu".into());

@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 sweep-pdk = { path = "../../pdk" }
+serde = { version = "1.0", features = ["derive"] }
 
 [profile.release]
 opt-level = "s"

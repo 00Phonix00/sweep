@@ -600,6 +600,15 @@ pub struct ParsedSidebarUpdate {
     pub lines: Patch<Vec<String>>,
 }
 
+pub struct ParsedNameTagUpdate {
+    pub player: TargetPlayer,
+    pub reset: bool,
+    pub prefix: Patch<String>,
+    pub suffix: Patch<String>,
+    pub color: Patch<u8>,
+    pub visible: Patch<bool>,
+}
+
 fn parse_target_player(obj: &serde_json::Map<String, Value>) -> Result<TargetPlayer, String> {
     let raw = obj
         .get("player")
@@ -760,6 +769,61 @@ pub fn parse_sidebar_update(val: &Value) -> Result<ParsedSidebarUpdate, String> 
     })
 }
 
+fn parse_nametag_color(name: &str) -> Option<u8> {
+    match name {
+        "black" => Some(0),
+        "dark_blue" => Some(1),
+        "dark_green" => Some(2),
+        "dark_aqua" => Some(3),
+        "dark_red" => Some(4),
+        "dark_purple" => Some(5),
+        "gold" => Some(6),
+        "gray" => Some(7),
+        "dark_gray" => Some(8),
+        "blue" => Some(9),
+        "green" => Some(10),
+        "aqua" => Some(11),
+        "red" => Some(12),
+        "light_purple" => Some(13),
+        "yellow" => Some(14),
+        "white" => Some(15),
+        _ => None,
+    }
+}
+
+pub fn parse_nametag_update(val: &Value) -> Result<ParsedNameTagUpdate, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "nametag update must be an object".to_string())?;
+    let player = parse_target_player(obj)?;
+    let reset = parse_reset(obj)?;
+    let prefix = parse_string_patch(obj, "prefix")?;
+    let suffix = parse_string_patch(obj, "suffix")?;
+    let color = match obj.get("color") {
+        None => Patch::Keep,
+        Some(Value::Null) => Patch::Clear,
+        Some(Value::String(s)) => {
+            let id = parse_nametag_color(s).ok_or_else(|| "invalid 'color'".to_string())?;
+            Patch::Set(id)
+        }
+        Some(_) => return Err("invalid 'color'".to_string()),
+    };
+    let visible = match obj.get("visible") {
+        None => Patch::Keep,
+        Some(Value::Null) => Patch::Clear,
+        Some(Value::Bool(b)) => Patch::Set(*b),
+        Some(_) => return Err("invalid 'visible'".to_string()),
+    };
+    Ok(ParsedNameTagUpdate {
+        player,
+        reset,
+        prefix,
+        suffix,
+        color,
+        visible,
+    })
+}
+
 #[derive(Clone, Default)]
 struct TabDefault {
     header: Option<String>,
@@ -838,16 +902,54 @@ impl SidebarOverride {
 }
 
 #[derive(Clone, Default)]
+struct NameTagDefault {
+    prefix: Option<String>,
+    suffix: Option<String>,
+    color: Option<u8>,
+    visible: Option<bool>,
+}
+
+impl NameTagDefault {
+    fn is_empty(&self) -> bool {
+        self.prefix.is_none()
+            && self.suffix.is_none()
+            && self.color.is_none()
+            && self.visible.is_none()
+    }
+}
+
+#[derive(Clone, Default)]
+struct NameTagOverride {
+    prefix: Option<Option<String>>,
+    suffix: Option<Option<String>>,
+    color: Option<Option<u8>>,
+    visible: Option<Option<bool>>,
+}
+
+impl NameTagOverride {
+    fn is_empty(&self) -> bool {
+        self.prefix.is_none()
+            && self.suffix.is_none()
+            && self.color.is_none()
+            && self.visible.is_none()
+    }
+}
+
+#[derive(Clone, Default)]
 struct PlayerOverrides {
     session_seq: u64,
     tab: TabOverride,
+    nametag: NameTagOverride,
     bars: HashMap<String, BossBarOverride>,
     sidebar: SidebarOverride,
 }
 
 impl PlayerOverrides {
     fn is_empty(&self) -> bool {
-        self.tab.is_empty() && self.bars.is_empty() && self.sidebar.is_empty()
+        self.tab.is_empty()
+            && self.nametag.is_empty()
+            && self.bars.is_empty()
+            && self.sidebar.is_empty()
     }
 }
 
@@ -859,6 +961,14 @@ struct RenderedBar {
     style: tab::BarStyle,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct RenderedNameTag {
+    prefix: Option<String>,
+    suffix: Option<String>,
+    color: Option<u8>,
+    visible: bool,
+}
+
 #[derive(Clone, Default)]
 struct RenderedHud {
     session_seq: u64,
@@ -866,6 +976,7 @@ struct RenderedHud {
     footer: Option<String>,
     display: Option<String>,
     order: Option<i32>,
+    tag: Option<RenderedNameTag>,
     bars: HashMap<String, RenderedBar>,
     sidebar: Option<(String, Vec<String>)>,
 }
@@ -900,6 +1011,7 @@ impl RenderedActions {
 pub struct HudState {
     pub settings: HudSettings,
     tab_default: TabDefault,
+    nametag_default: NameTagDefault,
     bars_default: HashMap<String, BossBarTemplate>,
     sidebar_default: SidebarDefault,
     overrides: HashMap<Uuid, PlayerOverrides>,
@@ -909,6 +1021,7 @@ pub struct HudState {
 impl HudState {
     pub fn is_idle(&self) -> bool {
         self.tab_default.is_empty()
+            && self.nametag_default.is_empty()
             && self.bars_default.is_empty()
             && self.sidebar_default.is_empty()
             && self.overrides.is_empty()
@@ -933,6 +1046,12 @@ impl HudState {
         if let Some(OrderTemplate::Template(s)) = &self.tab_default.order {
             collect_animation_refs(s, &mut used);
         }
+        if let Some(s) = &self.nametag_default.prefix {
+            collect_animation_refs(s, &mut used);
+        }
+        if let Some(s) = &self.nametag_default.suffix {
+            collect_animation_refs(s, &mut used);
+        }
         for bar in self.bars_default.values() {
             collect_animation_refs(&bar.text, &mut used);
         }
@@ -955,6 +1074,12 @@ impl HudState {
                 collect_animation_refs(s, &mut used);
             }
             if let Some(Some(OrderTemplate::Template(s))) = &ov.tab.order {
+                collect_animation_refs(s, &mut used);
+            }
+            if let Some(Some(s)) = &ov.nametag.prefix {
+                collect_animation_refs(s, &mut used);
+            }
+            if let Some(Some(s)) = &ov.nametag.suffix {
                 collect_animation_refs(s, &mut used);
             }
             for bar in ov.bars.values() {
@@ -1042,6 +1167,40 @@ impl HudState {
                     u.footer.apply_override(&mut ov.tab.footer);
                     u.display.apply_override(&mut ov.tab.display);
                     u.order.apply_override(&mut ov.tab.order);
+                    if ov.is_empty() {
+                        self.overrides.remove(uuid);
+                    }
+                }
+            }
+        }
+        updated
+    }
+
+    pub fn apply_nametag(&mut self, updates: &[(ParsedNameTagUpdate, ResolvedTarget)]) -> usize {
+        let mut updated = 0usize;
+        for (u, target) in updates {
+            match target {
+                ResolvedTarget::All(online) => {
+                    updated += *online;
+                    if u.reset {
+                        self.nametag_default = NameTagDefault::default();
+                    }
+                    u.prefix.apply_default(&mut self.nametag_default.prefix);
+                    u.suffix.apply_default(&mut self.nametag_default.suffix);
+                    u.color.apply_default(&mut self.nametag_default.color);
+                    u.visible.apply_default(&mut self.nametag_default.visible);
+                }
+                ResolvedTarget::One(None) => {}
+                ResolvedTarget::One(Some((uuid, seq))) => {
+                    updated += 1;
+                    let ov = self.player_overrides_mut(*uuid, *seq);
+                    if u.reset {
+                        ov.nametag = NameTagOverride::default();
+                    }
+                    u.prefix.apply_override(&mut ov.nametag.prefix);
+                    u.suffix.apply_override(&mut ov.nametag.suffix);
+                    u.color.apply_override(&mut ov.nametag.color);
+                    u.visible.apply_override(&mut ov.nametag.visible);
                     if ov.is_empty() {
                         self.overrides.remove(uuid);
                     }
@@ -1359,6 +1518,7 @@ impl HudState {
         for (idx, p) in players.iter().enumerate() {
             let actions = render_player_parts(
                 &self.tab_default,
+                &self.nametag_default,
                 &self.bars_default,
                 &self.sidebar_default,
                 &self.overrides,
@@ -1388,6 +1548,7 @@ impl HudState {
     ) -> RenderedActions {
         render_player_parts(
             &self.tab_default,
+            &self.nametag_default,
             &self.bars_default,
             &self.sidebar_default,
             &self.overrides,
@@ -1404,6 +1565,7 @@ impl HudState {
 #[allow(clippy::too_many_arguments)]
 fn render_player_parts(
     tab_default: &TabDefault,
+    nametag_default: &NameTagDefault,
     bars_default: &HashMap<String, BossBarTemplate>,
     sidebar_default: &SidebarDefault,
     overrides: &HashMap<Uuid, PlayerOverrides>,
@@ -1469,7 +1631,7 @@ fn render_player_parts(
         ));
     }
 
-    // 2. Tab display & order
+    // 2. Tab display, order & name tag
     let display_tpl = effective_field(
         &tab_default.display,
         ov.and_then(|o| o.tab.display.as_ref()),
@@ -1502,12 +1664,77 @@ fn render_player_parts(
         look_changed = true;
     }
 
+    let prefix_tpl = effective_field(
+        &nametag_default.prefix,
+        ov.and_then(|o| o.nametag.prefix.as_ref()),
+    );
+    let suffix_tpl = effective_field(
+        &nametag_default.suffix,
+        ov.and_then(|o| o.nametag.suffix.as_ref()),
+    );
+    let color_val = effective_field(
+        &nametag_default.color,
+        ov.and_then(|o| o.nametag.color.as_ref()),
+    )
+    .copied();
+    let visible_val = effective_field(
+        &nametag_default.visible,
+        ov.and_then(|o| o.nametag.visible.as_ref()),
+    )
+    .copied();
+
+    let next_tag = if prefix_tpl.is_some()
+        || suffix_tpl.is_some()
+        || color_val.is_some()
+        || visible_val.is_some()
+    {
+        let prefix = prefix_tpl.map(|tpl| {
+            scratch.clear();
+            expand_into(tpl, player, tick, scratch);
+            scratch.clone()
+        });
+        let suffix = suffix_tpl.map(|tpl| {
+            scratch.clear();
+            expand_into(tpl, player, tick, scratch);
+            scratch.clone()
+        });
+        Some(RenderedNameTag {
+            prefix,
+            suffix,
+            color: color_val,
+            visible: visible_val.unwrap_or(true),
+        })
+    } else {
+        None
+    };
+    if next_tag != rendered.tag {
+        look_changed = true;
+    }
+
     if look_changed {
         rendered.display = next_display;
         rendered.order = next_order;
+        rendered.tag = next_tag;
+        let has_look =
+            rendered.display.is_some() || rendered.order.is_some() || rendered.tag.is_some();
         actions.look = Some(tab::Look {
             display: rendered.display.as_deref().map(messages::legacy),
             order: rendered.order,
+            tag: rendered.tag.as_ref().map(|t| tab::NameTag {
+                prefix: t
+                    .prefix
+                    .as_deref()
+                    .map(messages::legacy)
+                    .unwrap_or_default(),
+                suffix: t
+                    .suffix
+                    .as_deref()
+                    .map(messages::legacy)
+                    .unwrap_or_default(),
+                color: t.color,
+                visible: t.visible,
+            }),
+            name: has_look.then(|| player.name.to_owned()),
         });
     }
 
@@ -1629,6 +1856,7 @@ fn render_player_parts(
         && rendered.footer.is_none()
         && rendered.display.is_none()
         && rendered.order.is_none()
+        && rendered.tag.is_none()
         && rendered.bars.is_empty()
         && rendered.sidebar.is_none()
     {
@@ -1968,5 +2196,114 @@ mod tests {
 
         let rendered = render_text("&aHi %player% (%online%)", &p1, &tick);
         assert_eq!(rendered, messages::legacy("&aHi Alice (2)"));
+    }
+
+    #[test]
+    fn nametag_parsing_layering_and_look_name() {
+        assert!(
+            parse_nametag_update(&serde_json::json!({"player": "Alice", "color": "nope"})).is_err()
+        );
+        assert!(
+            parse_nametag_update(&serde_json::json!({"player": "Alice", "visible": "yes"}))
+                .is_err()
+        );
+
+        let mut state = HudState::default();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+
+        let defs = vec![(
+            parse_nametag_update(&serde_json::json!({
+                "player": "*",
+                "prefix": "%prefix%",
+                "suffix": " &7[%server%]",
+                "color": "gray",
+                "visible": true
+            }))
+            .unwrap(),
+            ResolvedTarget::All(2),
+        )];
+        assert_eq!(state.apply_nametag(&defs), 2);
+        assert!(!state.is_idle());
+
+        let ovs = vec![(
+            parse_nametag_update(&serde_json::json!({
+                "player": "Alice",
+                "color": "red",
+                "visible": false
+            }))
+            .unwrap(),
+            ResolvedTarget::One(Some((u1, 1))),
+        )];
+        assert_eq!(state.apply_nametag(&ovs), 1);
+
+        let settings = HudSettings::default();
+        let tick = TickContext::new(2, 10, HashMap::new(), 0, &settings);
+        let mut buf = String::new();
+        let p1 = PlayerContext {
+            name: "Alice",
+            uuid: "u1",
+            server: "lobby",
+            ping: None,
+            prefix: "&c[Admin] ",
+            suffix: "",
+            group: "admin",
+            weight: 100,
+        };
+        let p2 = PlayerContext {
+            name: "Bob",
+            uuid: "u2",
+            server: "lobby",
+            ping: None,
+            prefix: "",
+            suffix: "",
+            group: "default",
+            weight: 0,
+        };
+
+        let a1 = state.render_player(u1, 1, &p1, &tick, &mut buf);
+        let l1 = a1.look.unwrap();
+        assert_eq!(l1.name.as_deref(), Some("Alice"));
+        let t1 = l1.tag.unwrap();
+        assert_eq!(t1.prefix, messages::legacy("&c[Admin] "));
+        assert_eq!(t1.suffix, messages::legacy(" &7[lobby]"));
+        assert_eq!(t1.color, Some(12)); // red
+        assert!(!t1.visible);
+
+        let a2 = state.render_player(u2, 2, &p2, &tick, &mut buf);
+        let l2 = a2.look.unwrap();
+        assert_eq!(l2.name.as_deref(), Some("Bob"));
+        let t2 = l2.tag.unwrap();
+        assert_eq!(t2.color, Some(7)); // gray
+        assert!(t2.visible);
+
+        // Clear all fields for Alice -> tag becomes None and Look.name is None
+        let clr = vec![(
+            parse_nametag_update(&serde_json::json!({
+                "player": "Alice",
+                "prefix": null,
+                "suffix": null,
+                "color": null,
+                "visible": null
+            }))
+            .unwrap(),
+            ResolvedTarget::One(Some((u1, 1))),
+        )];
+        state.apply_nametag(&clr);
+        let a1_clr = state.render_player(u1, 1, &p1, &tick, &mut buf);
+        let l1_clr = a1_clr.look.unwrap();
+        assert_eq!(l1_clr.tag, None);
+        assert_eq!(l1_clr.name, None);
+
+        // Order-only tab look still sets Look.name
+        let ord = vec![(
+            parse_tab_update(&serde_json::json!({"player": "Alice", "order": 50})).unwrap(),
+            ResolvedTarget::One(Some((u1, 1))),
+        )];
+        state.apply_tab(&ord);
+        let a1_ord = state.render_player(u1, 1, &p1, &tick, &mut buf);
+        let l1_ord = a1_ord.look.unwrap();
+        assert_eq!(l1_ord.order, Some(50));
+        assert_eq!(l1_ord.name.as_deref(), Some("Alice"));
     }
 }

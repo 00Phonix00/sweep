@@ -1,12 +1,13 @@
 # tab
 
-Sweep plugin (API 1.2) providing a configurable tab list, header/footer, shared cross-server tab list, scoreboard sidebar, boss bars, and stateless frame animations.
+Sweep plugin (API 1.5) providing a configurable tab list, header/footer, shared cross-server tab list, player name tags, scoreboard sidebar, boss bars, and stateless frame animations.
 
 ## Features
 
 - **Header and footer**: multi-line `&`-colored templates with per-server overrides (`[header_footer.servers.<name>]`).
 - **Tab list names and sorting**: custom player display format (`[tablist]`) with per-group (`[tablist.groups.<group>]`) and per-server (`[tablist.servers.<server>]`) overrides, sorted by permission `weight` (higher first on Minecraft 1.21.2+).
 - **Shared tab list**: cross-server tab list groups (`global_groups`) so players on grouped servers see each other with skins, measured ping, and formatted names.
+- **Name tags**: configurable above-head prefixes, suffixes, and team colors (`[nametags]`) sent as `"*"` defaults via `nametag` (note: takes over the player's client team, overriding backend teams).
 - **Sidebar**: optional scoreboard sidebar (`[sidebar]`, up to 15 lines) with `disabled_servers` exclusions.
 - **Boss bars**: optional list of boss bars (`[[bossbars]]`) with configurable text, color, style, progress, and optional `servers` filter.
 - **Animations**: stateless frame animations (`[animations.<name>]`) usable in any template via `%animation:<name>%`.
@@ -131,6 +132,15 @@ sort_by_weight = true
 # Optional per-server format overrides (`[tablist.servers.<server>]`).
 # [tablist.servers.lobby]
 # format = "&7[L] %prefix%%player%%suffix%"
+
+# Player name tags above heads (takes over the player's client team).
+[nametags]
+enabled = true
+prefix = "%prefix%"
+suffix = "%suffix%"
+# Optional team color: black, dark_blue, dark_green, dark_aqua, dark_red, dark_purple,
+# gold, gray, dark_gray, blue, green, aqua, red, light_purple, yellow, white ("" = none).
+color = ""
 
 # Optional scoreboard sidebar (up to 15 lines).
 # While enabled, backend sidebars are hidden unless the server is in `disabled_servers`.

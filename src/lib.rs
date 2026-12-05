@@ -24,6 +24,7 @@ pub mod proxy_protocol;
 pub mod seamless;
 pub mod session;
 pub mod tab;
+pub mod teams;
 #[cfg(test)]
 mod tests;
 pub mod versions;

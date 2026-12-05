@@ -9,6 +9,9 @@ use serde_json::Value;
 /// ABI version implemented by this PDK.
 pub const ABI_VERSION: u32 = 1;
 
+/// Plugin API version implemented by this PDK.
+pub const API_VERSION: &str = "1.5";
+
 /// Errors returned by `sweep-pdk` host calls and serialization helpers.
 #[derive(Debug)]
 pub enum Error {

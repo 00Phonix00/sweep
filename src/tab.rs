@@ -22,6 +22,8 @@ use uuid::Uuid;
 use crate::auth::Property;
 use crate::component::Text;
 use crate::protocol::{Packet, Reader, Writer};
+use crate::teams;
+pub use crate::teams::NameTag;
 use crate::versions::{Ids, p};
 use crate::world::skip_component;
 
@@ -39,13 +41,17 @@ const SIDEBAR_HOLDERS: [&str; MAX_SIDEBAR_LINES] = [
     "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12", "l13", "l14",
 ];
 
-/// What a plugin set for one player's tab list entry.
+/// What a plugin set for one player's tab list entry and name tag.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Look {
     /// Name shown in the tab list instead of the plain name.
     pub display: Option<Text>,
     /// List order (1.21.2+): higher is listed first.
     pub order: Option<i32>,
+    /// Above-head name tag (prefix, suffix, color, visibility).
+    pub tag: Option<NameTag>,
+    /// Player name (filled by the HUD renderer whenever a look is set; needed for team membership).
+    pub name: Option<String>,
 }
 
 /// Proxy-wide looks, keyed by player UUID.
@@ -55,11 +61,11 @@ pub struct Looks {
 }
 
 impl Looks {
-    /// Stores `look` for `uuid` (an all-`None` look removes the entry). Returns `true` if it
-    /// changed, so the caller knows to tell every session (`View::look_changed`).
+    /// Stores `look` for `uuid` (an all-`None` / no-effect look removes the entry). Returns
+    /// `true` if it changed, so the caller knows to tell every session (`View::look_changed`).
     pub fn set(&self, uuid: Uuid, look: Look) -> bool {
         let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-        if look.display.is_none() && look.order.is_none() {
+        if look.display.is_none() && look.order.is_none() && look.tag.is_none() {
             return map.remove(&uuid).is_some();
         }
         if map.get(&uuid) == Some(&look) {
@@ -75,6 +81,16 @@ impl Looks {
             .unwrap_or_else(|e| e.into_inner())
             .get(&uuid)
             .cloned()
+    }
+
+    /// Snapshot of all active looks (used to initialize proxy teams for a newly joined client).
+    pub fn all(&self) -> Vec<(Uuid, Look)> {
+        self.map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&uuid, look)| (uuid, look.clone()))
+            .collect()
     }
 
     /// Forget a player who left.
@@ -217,6 +233,7 @@ pub struct View {
     bars: HashMap<String, Bar>,
     sidebar: Option<SidebarState>,
     backend_sidebar_obj: Option<String>,
+    teams: HashMap<Uuid, teams::TeamEntry>,
 }
 
 impl View {
@@ -232,6 +249,7 @@ impl View {
             bars: HashMap::new(),
             sidebar: None,
             backend_sidebar_obj: None,
+            teams: HashMap::new(),
         }
     }
 
@@ -356,30 +374,87 @@ impl View {
         out
     }
 
-    /// The look of `uuid` changed proxy-wide. If this client has `uuid` in its tab list
-    /// (from the backend or from `set_global`), returns an update packet (DISPLAY_NAME
-    /// [+ LIST_ORDER on 1.21.2+]); `None` display resets to the plain name.
+    /// The look of `uuid` changed proxy-wide. Emits any proxy team packets (add, update,
+    /// rename, remove) and, if this client has `uuid` in its tab list, an update packet
+    /// (`DISPLAY_NAME` [+ `LIST_ORDER` on 1.21.2+]).
     pub fn look_changed(&mut self, uuid: Uuid, look: &Look) -> Vec<Packet> {
+        let mut out = Vec::new();
+        self.reconcile_team(uuid, look, &mut out);
+
         if !self.knows(uuid) {
-            return Vec::new();
+            return out;
         }
         let has_order = self.protocol >= p::V1_21_2;
-        if let Some(g) = self.global_tab.get_mut(&uuid) {
+        let need_tab_pkt = if let Some(g) = self.global_tab.get_mut(&uuid) {
             let disp_changed = g.entry.look.display != look.display;
             let ord_changed = has_order && g.entry.look.order != look.order;
-            if !disp_changed && !ord_changed {
-                Arc::make_mut(&mut g.entry).look.order = look.order;
-                return Vec::new();
+            if g.entry.look != *look {
+                Arc::make_mut(&mut g.entry).look = look.clone();
             }
-            Arc::make_mut(&mut g.entry).look = look.clone();
+            disp_changed || ord_changed
+        } else {
+            true
+        };
+        if need_tab_pkt {
+            let mask = ACT_DISPLAY_NAME | if has_order { ACT_LIST_ORDER } else { 0 };
+            out.push(player_info_look_packet(
+                self.protocol,
+                &self.ids,
+                mask,
+                &[(uuid, look)],
+            ));
         }
-        let mask = ACT_DISPLAY_NAME | if has_order { ACT_LIST_ORDER } else { 0 };
-        vec![player_info_look_packet(
-            self.protocol,
-            &self.ids,
-            mask,
-            &[(uuid, look)],
-        )]
+        out
+    }
+
+    /// Reconciles all proxy teams against a full snapshot of `(Uuid, Look)` (e.g. from
+    /// [`Looks::all`] for a newly joined client).
+    pub fn set_all_looks(&mut self, looks: &[(Uuid, Look)]) -> Vec<Packet> {
+        let mut out = Vec::new();
+        let mut wanted = HashSet::with_capacity(looks.len());
+        for (uuid, look) in looks {
+            wanted.insert(*uuid);
+            self.reconcile_team(*uuid, look, &mut out);
+        }
+        let stale: Vec<Uuid> = self
+            .teams
+            .keys()
+            .filter(|u| !wanted.contains(u))
+            .copied()
+            .collect();
+        for uuid in stale {
+            if let Some(old) = self.teams.remove(&uuid) {
+                out.push(teams::remove_packet(&self.ids, &old.team_name));
+            }
+        }
+        out
+    }
+
+    fn reconcile_team(&mut self, uuid: Uuid, look: &Look, out: &mut Vec<Packet>) {
+        let desired = desired_team(uuid, look);
+        match (self.teams.get(&uuid), desired) {
+            (None, None) => {}
+            (None, Some(next)) => {
+                out.push(teams::add_packet(self.protocol, &self.ids, &next));
+                self.teams.insert(uuid, next);
+            }
+            (Some(old), None) => {
+                out.push(teams::remove_packet(&self.ids, &old.team_name));
+                self.teams.remove(&uuid);
+            }
+            (Some(old), Some(next)) => {
+                if *old == next {
+                    return;
+                }
+                if old.team_name != next.team_name || old.member != next.member {
+                    out.push(teams::remove_packet(&self.ids, &old.team_name));
+                    out.push(teams::add_packet(self.protocol, &self.ids, &next));
+                } else {
+                    out.push(teams::update_packet(self.protocol, &self.ids, &next));
+                }
+                self.teams.insert(uuid, next);
+            }
+        }
     }
 
     /// Whether this client has `uuid` in its tab list.
@@ -619,6 +694,11 @@ impl View {
             self.observe_update_objectives(pk);
             return Filter::Pass;
         }
+        if pk.id == self.ids.play_cb_teams {
+            return teams::filter_backend(pk, self.protocol, &|member| {
+                self.teams.values().any(|t| t.member == member)
+            });
+        }
         Filter::Pass
     }
 
@@ -704,6 +784,10 @@ impl View {
                 SIDEBAR_SLOT,
                 SIDEBAR_OBJECTIVE,
             ));
+        }
+
+        for team in self.teams.values() {
+            out.push(teams::add_packet(self.protocol, &self.ids, team));
         }
 
         out
@@ -807,6 +891,18 @@ impl View {
             self.backend_sidebar_obj = None;
         }
     }
+}
+
+fn desired_team(uuid: Uuid, look: &Look) -> Option<teams::TeamEntry> {
+    if look.tag.is_none() && look.order.is_none() {
+        return None;
+    }
+    let member = look.name.as_ref().filter(|n| !n.is_empty())?.clone();
+    Some(teams::TeamEntry {
+        team_name: teams::team_name(uuid, look.order),
+        member,
+        tag: look.tag.clone().unwrap_or_default(),
+    })
 }
 
 fn clamp_progress(v: f32) -> f32 {
@@ -1254,6 +1350,7 @@ mod tests {
         let look = Look {
             display: Some(Text::new().push("Admin", "red")),
             order: Some(10),
+            ..Default::default()
         };
         assert!(looks.set(u, look.clone()));
         assert!(!looks.set(u, look.clone())); // unchanged
@@ -1267,7 +1364,8 @@ mod tests {
             u,
             Look {
                 display: None,
-                order: Some(1)
+                order: Some(1),
+                ..Default::default()
             }
         ));
         looks.remove(u);
@@ -1294,6 +1392,7 @@ mod tests {
                 Look {
                     display: Some(Text::new().push("Alice", "aqua")),
                     order: Some(42),
+                    ..Default::default()
                 },
             );
             let e2 = entry(20, "Bob", 50, Look::default());
@@ -1639,6 +1738,7 @@ mod tests {
         let look = Look {
             display: Some(Text::new().push("[VIP] Backend", "green")),
             order: Some(50),
+            ..Default::default()
         };
         match v.filter_backend(&add_backend, &|u| (u == backend_u).then(|| look.clone())) {
             Filter::Then(pkts) => {
@@ -1809,6 +1909,7 @@ mod tests {
             let look = Look {
                 display: Some(Text::new().push("G*", "gold")),
                 order: Some(7),
+                ..Default::default()
             };
             let pkts = v.look_changed(g, &look);
             assert_eq!(pkts.len(), 1);
@@ -1855,5 +1956,176 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    fn team_mode(pk: &Packet) -> (String, u8) {
+        let mut r = pk.reader();
+        let name = r.string(40).unwrap();
+        let mode = r.bytes(1).unwrap()[0];
+        (name, mode)
+    }
+
+    #[test]
+    fn looks_all_and_name_only_removes() {
+        let looks = Looks::default();
+        let u1 = Uuid::from_u128(1);
+        let u2 = Uuid::from_u128(2);
+
+        // Name alone (no display, order, or tag) does not store an entry, and removes any existing one.
+        assert!(!looks.set(
+            u1,
+            Look {
+                name: Some("Alice".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(looks.all().is_empty());
+
+        let tag_look = Look {
+            tag: Some(NameTag {
+                prefix: Text::new().push("[Mod] ", "green"),
+                ..Default::default()
+            }),
+            name: Some("Alice".into()),
+            ..Default::default()
+        };
+        assert!(looks.set(u1, tag_look.clone()));
+        assert!(looks.set(
+            u2,
+            Look {
+                order: Some(5),
+                name: Some("Bob".into()),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(looks.all().len(), 2);
+
+        // Clearing display/order/tag while keeping `name: Some(...)` still removes the look.
+        assert!(looks.set(
+            u1,
+            Look {
+                name: Some("Alice".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(looks.get(u1).is_none());
+        assert_eq!(looks.all().len(), 1);
+    }
+
+    #[test]
+    fn view_teams_add_update_rename_remove_and_set_all_looks() {
+        let pr = 774;
+        let ids = ids(pr).unwrap();
+        let mut v = View::new(pr, ids);
+
+        let u = Uuid::from_u128(0x11223344_5566_7788_99AA_BBCCDDEEFF00);
+        // Player not in tab list yet: still gets team packets!
+        let look1 = Look {
+            order: Some(10),
+            tag: Some(NameTag {
+                prefix: Text::new().push("[Admin] ", "red"),
+                color: Some(12),
+                ..Default::default()
+            }),
+            name: Some("Alice".into()),
+            ..Default::default()
+        };
+        let pkts = v.look_changed(u, &look1);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].id, ids.play_cb_teams);
+        let t1 = teams::team_name(u, Some(10));
+        assert_eq!(team_mode(&pkts[0]), (t1.clone(), 0));
+
+        // Same look -> no packets
+        assert!(v.look_changed(u, &look1).is_empty());
+
+        // Only prefix/visible changed (same order) -> mode 2 (update-only)
+        let mut look2 = look1.clone();
+        look2.tag.as_mut().unwrap().visible = false;
+        let pkts = v.look_changed(u, &look2);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(team_mode(&pkts[0]), (t1.clone(), 2));
+
+        // Order changed -> rename: mode 1 (remove old) + mode 0 (add new)
+        let mut look3 = look2.clone();
+        look3.order = Some(200);
+        let pkts = v.look_changed(u, &look3);
+        assert_eq!(pkts.len(), 2);
+        let t2 = teams::team_name(u, Some(200));
+        assert_ne!(t1, t2);
+        assert_eq!(team_mode(&pkts[0]), (t1, 1));
+        assert_eq!(team_mode(&pkts[1]), (t2.clone(), 0));
+
+        // Clear look -> mode 1 remove
+        let pkts = v.look_changed(u, &Look::default());
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(team_mode(&pkts[0]), (t2, 1));
+
+        // set_all_looks for a newly joined client + diffing
+        let u_other = Uuid::from_u128(0x99);
+        let look_other = Look {
+            order: Some(5),
+            name: Some("Bob".into()),
+            ..Default::default()
+        };
+        let mut v_new = View::new(pr, ids);
+        let pkts = v_new.set_all_looks(&[(u, look3.clone()), (u_other, look_other.clone())]);
+        assert_eq!(pkts.len(), 2);
+        assert!(
+            pkts.iter()
+                .all(|p| p.id == ids.play_cb_teams && team_mode(p).1 == 0)
+        );
+
+        // Calling set_all_looks again with identical snapshot emits nothing.
+        assert!(
+            v_new
+                .set_all_looks(&[(u, look3.clone()), (u_other, look_other)])
+                .is_empty()
+        );
+
+        // Removing u_other from snapshot removes its team.
+        let pkts = v_new.set_all_looks(&[(u, look3)]);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(team_mode(&pkts[0]), (teams::team_name(u_other, Some(5)), 1));
+    }
+
+    #[test]
+    fn view_teams_after_switch_and_filter_backend() {
+        let pr = 774;
+        let ids = ids(pr).unwrap();
+        let mut v = View::new(pr, ids);
+
+        let u = Uuid::from_u128(42);
+        let look = Look {
+            tag: Some(NameTag {
+                prefix: Text::new().push("[VIP] ", "gold"),
+                color: Some(6),
+                ..Default::default()
+            }),
+            name: Some("Alice".into()),
+            ..Default::default()
+        };
+        assert_eq!(v.set_all_looks(&[(u, look)]).len(), 1);
+
+        // Seamless switch (reset = false) keeps teams and sends nothing.
+        assert!(v.after_switch(false).is_empty());
+
+        // Reconfigure switch (reset = true) re-sends all known proxy teams.
+        let resent = v.after_switch(true);
+        assert_eq!(resent.len(), 1);
+        assert_eq!(resent[0].id, ids.play_cb_teams);
+        assert_eq!(team_mode(&resent[0]), (teams::team_name(u, None), 0));
+
+        // Anti-override via View::filter_backend strips Alice from backend join packet.
+        let mut w = Writer::new();
+        w.string("backend_team")
+            .bytes(&[3])
+            .varint(1)
+            .string("Alice");
+        let join_pkt = w.packet(ids.play_cb_teams);
+        assert!(matches!(
+            v.filter_backend(&join_pkt, &|_| None),
+            Filter::Drop
+        ));
     }
 }

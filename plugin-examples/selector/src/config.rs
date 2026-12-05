@@ -56,9 +56,11 @@ actionbar_enabled = true
 actionbar = "&7Connected to &b{server} &8| &7Use &e/servers &7to switch"
 
 # Server entries shown in `/servers` (`[servers.<server_name>]`).
+# Optional `head = "<base64 textures>"` turns the entry into a custom `player_head` icon.
 [servers.lobby]
 slot = 11
 item = "minecraft:compass"
+# head = "<base64 textures value>"
 name = "&b&lLobby"
 lore = [
   "&7Main hub server",
@@ -163,6 +165,7 @@ fn default_servers() -> BTreeMap<String, ServerEntry> {
                 "&7Status: {status}".to_owned(),
             ],
             glow: false,
+            head: None,
         },
     );
     map.insert(
@@ -179,6 +182,7 @@ fn default_servers() -> BTreeMap<String, ServerEntry> {
                 "&7Status: {status}".to_owned(),
             ],
             glow: false,
+            head: None,
         },
     );
     map
@@ -232,6 +236,7 @@ pub struct ServerEntry {
     pub name: String,
     pub lore: Vec<String>,
     pub glow: bool,
+    pub head: Option<String>,
 }
 
 impl Default for ServerEntry {
@@ -243,6 +248,7 @@ impl Default for ServerEntry {
             name: String::new(),
             lore: Vec::new(),
             glow: false,
+            head: None,
         }
     }
 }
@@ -365,6 +371,11 @@ mod tests {
                     "name": "&dCreative",
                     "lore": ["&7Online: {players}"],
                     "glow": true
+                },
+                "skyblock": {
+                    "slot": 14,
+                    "head": "eyJ0ZXh0dXJlcyI6e319",
+                    "name": "&bSkyblock"
                 }
             }
         }))
@@ -376,10 +387,13 @@ mod tests {
         assert_eq!(cfg.clamped_refresh_ms(), 50);
         assert!(!cfg.welcome.title_enabled);
         assert!(!cfg.welcome.actionbar_enabled);
-        assert_eq!(cfg.servers.len(), 1);
+        assert_eq!(cfg.servers.len(), 2);
         let creative = &cfg.servers["creative"];
         assert_eq!(creative.slot, 13);
         assert_eq!(creative.count, 1);
         assert!(creative.glow);
+        assert_eq!(creative.head, None);
+        let skyblock = &cfg.servers["skyblock"];
+        assert_eq!(skyblock.head.as_deref(), Some("eyJ0ZXh0dXJlcyI6e319"));
     }
 }

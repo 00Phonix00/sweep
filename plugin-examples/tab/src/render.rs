@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use sweep_pdk::{Animation, BossBarUpdate, HudSettings, Player, SidebarUpdate, TabUpdate};
+use sweep_pdk::{
+    Animation, BossBarUpdate, HudSettings, NameTagUpdate, Player, SidebarUpdate, TabUpdate,
+};
 
 use crate::config::{BossBarConfig, Config, MAX_SIDEBAR_LINES, MIN_REFRESH_MS};
 
@@ -11,6 +13,7 @@ use crate::config::{BossBarConfig, Config, MAX_SIDEBAR_LINES, MIN_REFRESH_MS};
 pub struct GlobalHud {
     pub settings: HudSettings,
     pub tab: TabUpdate,
+    pub nametag: NameTagUpdate,
     pub bossbars: Vec<BossBarUpdate>,
     pub sidebar: SidebarUpdate,
 }
@@ -109,9 +112,37 @@ pub fn build_global_hud(config: &Config, prev: Option<&Config>) -> GlobalHud {
         SidebarUpdate::remove("*")
     };
 
+    let nametag = if config.nametags.enabled {
+        let mut update = NameTagUpdate::new("*");
+        if config.nametags.prefix.is_empty() {
+            update = update.clear_prefix();
+        } else {
+            update = update.prefix(&config.nametags.prefix);
+        }
+        if config.nametags.suffix.is_empty() {
+            update = update.clear_suffix();
+        } else {
+            update = update.suffix(&config.nametags.suffix);
+        }
+        let color = config.nametags.color.trim();
+        if color.is_empty() {
+            update = update.clear_color();
+        } else {
+            update = update.color(color.to_ascii_lowercase());
+        }
+        update
+    } else {
+        NameTagUpdate::new("*")
+            .clear_prefix()
+            .clear_suffix()
+            .clear_color()
+            .clear_visible()
+    };
+
     GlobalHud {
         settings,
         tab,
+        nametag,
         bossbars,
         sidebar,
     }
@@ -412,6 +443,13 @@ mod tests {
             global.tab.order,
             Patch::Set(Order::Template("%weight%".to_owned()))
         );
+        assert_eq!(
+            global.nametag,
+            NameTagUpdate::new("*")
+                .prefix("%prefix%")
+                .suffix("%suffix%")
+                .clear_color()
+        );
 
         assert_eq!(global.bossbars.len(), 1);
         assert_eq!(
@@ -452,6 +490,7 @@ mod tests {
         let mut new_cfg = Config::default();
         new_cfg.header_footer.enabled = false;
         new_cfg.tablist.enabled = false;
+        new_cfg.nametags.enabled = false;
         new_cfg.sidebar.enabled = false;
         new_cfg.bossbars.push(BossBarConfig {
             enabled: true,
@@ -466,6 +505,14 @@ mod tests {
         assert_eq!(global.tab.footer, Patch::Clear);
         assert_eq!(global.tab.display, Patch::Clear);
         assert_eq!(global.tab.order, Patch::Clear);
+        assert_eq!(
+            global.nametag,
+            NameTagUpdate::new("*")
+                .clear_prefix()
+                .clear_suffix()
+                .clear_color()
+                .clear_visible()
+        );
         assert_eq!(global.sidebar, SidebarUpdate::remove("*"));
         assert_eq!(
             global.bossbars,
@@ -606,6 +653,21 @@ mod tests {
         assert_eq!(
             batch.bossbars,
             vec![BossBarUpdate::update("LobbyUser", "hub_bar").reset()]
+        );
+    }
+
+    #[test]
+    fn global_nametag_applies_color_when_configured() {
+        let mut cfg = Config::default();
+        cfg.nametags.color = "Red".to_owned();
+        cfg.nametags.suffix = String::new();
+        let global = build_global_hud(&cfg, None);
+        assert_eq!(
+            global.nametag,
+            NameTagUpdate::new("*")
+                .prefix("%prefix%")
+                .clear_suffix()
+                .color("red")
         );
     }
 }

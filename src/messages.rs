@@ -382,6 +382,12 @@ pub fn legacy(text: &str) -> Text {
     };
 
     while let Some(ch) = chars.next() {
+        // `&&` is a literal `&` (lets plugins show player text without its color codes).
+        if ch == '&' && chars.peek() == Some(&'&') {
+            chars.next();
+            buf.push('&');
+            continue;
+        }
         if ch == '&'
             && let Some(&next) = chars.peek()
         {
@@ -581,7 +587,7 @@ mod tests {
     #[test]
     fn legacy_parses_colors_formats_and_reset() {
         let json: serde_json::Value =
-            serde_json::from_str(&legacy("&a&lHi &kX&r&cBye & B&&7&m---&o!").to_json(p::V1_21))
+            serde_json::from_str(&legacy("&a&lHi &kX&r&cBye & B&&&7&m---&o!").to_json(p::V1_21))
                 .unwrap();
         let extra = json["extra"].as_array().unwrap();
         assert_eq!(extra.len(), 5);
@@ -631,5 +637,13 @@ mod tests {
 
         let old = raw_json(json, p::V1_20_2).encode(p::V1_20_2);
         assert_eq!(component_to_plain(&old, p::V1_20_2), "Hello");
+    }
+
+    #[test]
+    fn legacy_double_ampersand_is_literal() {
+        let plain = |t: &Text| crate::component::json_to_plain(&t.to_json(767));
+        assert_eq!(plain(&legacy("&&cnot red")), "&cnot red");
+        assert_eq!(plain(&legacy("a && b")), "a & b");
+        assert_eq!(plain(&legacy("&cred")), "red");
     }
 }

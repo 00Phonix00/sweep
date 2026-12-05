@@ -296,6 +296,12 @@ pub struct MenuItem {
     pub lore: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub glow: bool,
+    /// Base64 `textures` property value for a `player_head` item (added in 1.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Player name or UUID whose skin is used for a `player_head` item (added in 1.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_player: Option<String>,
 }
 
 impl MenuItem {
@@ -307,7 +313,31 @@ impl MenuItem {
             name: None,
             lore: Vec::new(),
             glow: false,
+            head: None,
+            head_player: None,
         }
+    }
+
+    /// Creates a `player_head` item stack using base64 `textures` property data (added in 1.5).
+    pub fn head(textures: impl Into<String>) -> Self {
+        Self::new("player_head").with_head(textures)
+    }
+
+    /// Creates a `player_head` item stack using the skin of `player` (name or UUID, added in 1.5).
+    pub fn head_player(player: impl Into<String>) -> Self {
+        Self::new("player_head").with_head_player(player)
+    }
+
+    /// Sets the base64 `textures` property value for a `player_head` (added in 1.5).
+    pub fn with_head(mut self, textures: impl Into<String>) -> Self {
+        self.head = Some(textures.into());
+        self
+    }
+
+    /// Sets the player name or UUID whose skin is shown on a `player_head` (added in 1.5).
+    pub fn with_head_player(mut self, player: impl Into<String>) -> Self {
+        self.head_player = Some(player.into());
+        self
     }
 
     /// Sets the stack size (`1..=99`).
@@ -698,6 +728,58 @@ mod tests {
                 "op": "gui_close",
                 "player": "Notch",
                 "id": "main"
+            })
+        );
+    }
+
+    #[test]
+    fn gui_menu_item_head_fields_match_abi_shape() {
+        let menu = Menu::new("heads", "&8Heads", 1)
+            .item(2, MenuItem::head("eyJ0ZXh0dXJlcyI6e319").name("&bCustom"))
+            .item(6, MenuItem::head_player("Notch").name("&eNotch"));
+
+        assert_eq!(
+            gui_open_request("Steve", &menu).expect("serialize gui_open with heads"),
+            json!({
+                "op": "gui_open",
+                "player": "Steve",
+                "id": "heads",
+                "title": "&8Heads",
+                "rows": 1,
+                "items": [
+                    {
+                        "slot": 2,
+                        "item": "player_head",
+                        "name": "&bCustom",
+                        "head": "eyJ0ZXh0dXJlcyI6e319"
+                    },
+                    {
+                        "slot": 6,
+                        "item": "player_head",
+                        "name": "&eNotch",
+                        "head_player": "Notch"
+                    }
+                ]
+            })
+        );
+
+        let updates = vec![(
+            2,
+            Some(MenuItem::new("player_head").with_head_player("Alex")),
+        )];
+        assert_eq!(
+            gui_set_request("Steve", "heads", &updates).expect("serialize gui_set head"),
+            json!({
+                "op": "gui_set",
+                "player": "Steve",
+                "id": "heads",
+                "items": [
+                    {
+                        "slot": 2,
+                        "item": "player_head",
+                        "head_player": "Alex"
+                    }
+                ]
             })
         );
     }

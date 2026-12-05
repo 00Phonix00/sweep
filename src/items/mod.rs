@@ -7,6 +7,14 @@ use crate::component::{Tag, Text, encode_nbt_compound};
 use crate::protocol::Writer;
 use crate::versions::p;
 
+/// Player head skin/profile metadata attached to a [`GuiItem`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    pub name: Option<String>,
+    pub uuid: Option<uuid::Uuid>,
+    pub textures: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuiItem {
     pub item: String,
@@ -14,6 +22,7 @@ pub struct GuiItem {
     pub name: Option<Text>,
     pub lore: Vec<Text>,
     pub glow: bool,
+    pub head: Option<Head>,
 }
 
 fn parse_table(raw: &'static str) -> HashMap<&'static str, i32> {
@@ -72,35 +81,128 @@ struct ComponentIds {
     lore: i32,
     glint_override: i32,
     hide_additional_tooltip: Option<i32>,
+    profile: i32,
 }
 
 fn component_ids(protocol: i32) -> ComponentIds {
     match protocol {
-        766 | 767 => ComponentIds {
+        766 => ComponentIds {
             item_name: 6,
             lore: 7,
             glint_override: 18,
             hide_additional_tooltip: Some(14),
+            profile: 46,
+        },
+        767 => ComponentIds {
+            item_name: 6,
+            lore: 7,
+            glint_override: 18,
+            hide_additional_tooltip: Some(14),
+            profile: 47,
         },
         768 | 769 => ComponentIds {
             item_name: 6,
             lore: 8,
             glint_override: 19,
             hide_additional_tooltip: Some(15),
+            profile: 57,
         },
         770..=773 => ComponentIds {
             item_name: 6,
             lore: 8,
             glint_override: 18,
             hide_additional_tooltip: None,
+            profile: 61,
         },
-        774 | 775 => ComponentIds {
+        774 => ComponentIds {
             item_name: 9,
             lore: 11,
             glint_override: 21,
             hide_additional_tooltip: None,
+            profile: 68,
+        },
+        775 | 776 => ComponentIds {
+            item_name: 9,
+            lore: 11,
+            glint_override: 21,
+            hide_additional_tooltip: None,
+            profile: 70,
         },
         _ => unreachable!(),
+    }
+}
+
+fn encode_skull_owner_nbt(head: &Head) -> Vec<u8> {
+    fn nbt_str(b: &mut Vec<u8>, s: &str) {
+        b.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    let mut b = Vec::new();
+    // Id: TAG_Int_Array (11), 4 big-endian ints of uuid or nil uuid.
+    let uuid = head.uuid.unwrap_or_else(uuid::Uuid::nil);
+    b.push(0x0B);
+    nbt_str(&mut b, "Id");
+    b.extend_from_slice(&4i32.to_be_bytes());
+    b.extend_from_slice(uuid.as_bytes());
+
+    let name = head.name.as_deref().unwrap_or("");
+    b.push(0x08);
+    nbt_str(&mut b, "Name");
+    nbt_str(&mut b, name);
+
+    if let Some(textures) = &head.textures {
+        b.push(0x0A); // TAG_Compound
+        nbt_str(&mut b, "Properties");
+        b.push(0x09); // TAG_List
+        nbt_str(&mut b, "textures");
+        b.push(0x0A); // element type: TAG_Compound
+        b.extend_from_slice(&1i32.to_be_bytes());
+        b.push(0x08); // TAG_String
+        nbt_str(&mut b, "Value");
+        nbt_str(&mut b, textures);
+        b.push(0x00); // end of texture compound
+        b.push(0x00); // end of Properties compound
+    }
+
+    b.push(0x00); // end of SkullOwner compound
+    b
+}
+
+fn encode_profile(w: &mut Writer, protocol: i32, head: &Head) {
+    if protocol >= p::V1_21_9 {
+        // Partial ResolvableProfile tag
+        w.varint(0);
+    }
+    match &head.name {
+        Some(name) => {
+            w.bool(true);
+            w.string(name);
+        }
+        None => {
+            w.bool(false);
+        }
+    }
+    match &head.uuid {
+        Some(uuid) => {
+            w.bool(true);
+            w.uuid(uuid);
+        }
+        None => {
+            w.bool(false);
+        }
+    }
+    if let Some(textures) = &head.textures {
+        w.varint(1);
+        w.string("textures");
+        w.string(textures);
+        w.bool(false); // signature absent
+    } else {
+        w.varint(0);
+    }
+    if protocol >= p::V1_21_9 {
+        // PlayerSkinPatch: four absent options (body, cape, elytra, model).
+        w.bytes(&[0x00; 4]);
     }
 }
 
@@ -112,6 +214,12 @@ pub fn encode_slot(protocol: i32, item: Option<&GuiItem>) -> Result<Vec<u8>, Str
     let Some(it) = item else {
         return Ok(vec![0x00]);
     };
+    if let Some(head) = &it.head
+        && let Some(name) = &head.name
+        && name.chars().count() > 16
+    {
+        return Err("head player name must be at most 16 characters".into());
+    }
     let id = item_id(protocol, &it.item).ok_or_else(|| format!("unknown item '{}'", it.item))?;
     if it.count == 0 {
         return Ok(vec![0x00]);
@@ -124,7 +232,7 @@ pub fn encode_slot(protocol: i32, item: Option<&GuiItem>) -> Result<Vec<u8>, Str
         w.bool(true);
         w.varint(id);
         w.bytes(&[it.count as i8 as u8]);
-        if !customized {
+        if !customized && it.head.is_none() {
             w.bytes(&[0x00]);
         } else {
             let mut root = Vec::new();
@@ -143,9 +251,14 @@ pub fn encode_slot(protocol: i32, item: Option<&GuiItem>) -> Result<Vec<u8>, Str
                 }
                 root.push(("display", Tag::Compound(display)));
             }
-            root.push(("HideFlags", Tag::Int(127)));
+            if customized {
+                root.push(("HideFlags", Tag::Int(127)));
+            }
             if it.glow {
                 root.push(("Enchantments", Tag::List(vec![Tag::Compound(vec![])])));
+            }
+            if let Some(head) = &it.head {
+                root.push(("SkullOwner", Tag::RawCompound(encode_skull_owner_nbt(head))));
             }
             w.bytes(&encode_nbt_compound(&Tag::Compound(root)));
         }
@@ -162,6 +275,9 @@ pub fn encode_slot(protocol: i32, item: Option<&GuiItem>) -> Result<Vec<u8>, Str
             added += 1;
         }
         if customized && ids.hide_additional_tooltip.is_some() {
+            added += 1;
+        }
+        if it.head.is_some() {
             added += 1;
         }
 
@@ -187,6 +303,10 @@ pub fn encode_slot(protocol: i32, item: Option<&GuiItem>) -> Result<Vec<u8>, Str
         }
         if customized && let Some(hide_id) = ids.hide_additional_tooltip {
             w.varint(hide_id);
+        }
+        if let Some(head) = &it.head {
+            w.varint(ids.profile);
+            encode_profile(&mut w, protocol, head);
         }
     }
 
@@ -223,6 +343,7 @@ mod tests {
             name: None,
             lore: vec![],
             glow: false,
+            head: None,
         }
     }
 
@@ -286,6 +407,7 @@ mod tests {
             name: Some(Text::new().push("Shop", color::ACCENT)),
             lore: vec![Text::new().push("Click", color::TEXT)],
             glow: true,
+            head: None,
         };
 
         // 774: item_name=9, lore=11, glint=21 (no hide_additional_tooltip)
@@ -330,6 +452,7 @@ mod tests {
             name: Some(Text::new().push("Menu", color::WHITE)),
             lore: vec![Text::new().push("Line 1", color::TEXT)],
             glow: false,
+            head: None,
         };
         let no_glow = encode_slot(764, Some(&base)).unwrap();
         // Header: 0x01 (present), 0x01 (stone), 0x01 (count), 0x0A (root compound).
@@ -355,5 +478,182 @@ mod tests {
         skip_component(&mut r, p::V1_20_3).unwrap();
         assert_eq!(r.remaining().len(), 0);
         assert!(has_bytes(&glow_bytes, b"Enchantments"));
+    }
+
+    #[test]
+    fn profile_component_byte_exact_766_770_774() {
+        let uuid = uuid::Uuid::from_bytes([
+            0x06, 0x9a, 0x79, 0xf4, 0x44, 0xe9, 0x47, 0x26, 0xa5, 0xbe, 0xfc, 0xa9, 0x0e, 0x38,
+            0xaa, 0xf5,
+        ]);
+
+        // With textures + name + uuid
+        let with_tex = GuiItem {
+            head: Some(Head {
+                name: Some("Notch".into()),
+                uuid: Some(uuid),
+                textures: Some("e30=".into()),
+            }),
+            ..plain("player_head", 1)
+        };
+
+        // 766: profile component id = 46 (0x2E)
+        let mut expected_766 = Writer::new();
+        expected_766
+            .varint(1)
+            .varint(item_id(766, "player_head").unwrap())
+            .varint(1)
+            .varint(0)
+            .varint(46)
+            .bool(true)
+            .string("Notch")
+            .bool(true)
+            .uuid(&uuid)
+            .varint(1)
+            .string("textures")
+            .string("e30=")
+            .bool(false);
+        assert_eq!(encode_slot(766, Some(&with_tex)).unwrap(), expected_766.0);
+
+        // 770: profile component id = 61 (0x3D)
+        let mut expected_770 = Writer::new();
+        expected_770
+            .varint(1)
+            .varint(item_id(770, "player_head").unwrap())
+            .varint(1)
+            .varint(0)
+            .varint(61)
+            .bool(true)
+            .string("Notch")
+            .bool(true)
+            .uuid(&uuid)
+            .varint(1)
+            .string("textures")
+            .string("e30=")
+            .bool(false);
+        assert_eq!(encode_slot(770, Some(&with_tex)).unwrap(), expected_770.0);
+
+        // 774: profile component id = 68 (0x44), partial tag (0) + 4 absent PlayerSkinPatch bytes
+        let mut expected_774 = Writer::new();
+        expected_774
+            .varint(1)
+            .varint(item_id(774, "player_head").unwrap())
+            .varint(1)
+            .varint(0)
+            .varint(68)
+            .varint(0)
+            .bool(true)
+            .string("Notch")
+            .bool(true)
+            .uuid(&uuid)
+            .varint(1)
+            .string("textures")
+            .string("e30=")
+            .bool(false)
+            .bytes(&[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(encode_slot(774, Some(&with_tex)).unwrap(), expected_774.0);
+
+        // Without textures (name only)
+        let without_tex = GuiItem {
+            head: Some(Head {
+                name: Some("Notch".into()),
+                uuid: None,
+                textures: None,
+            }),
+            ..plain("player_head", 1)
+        };
+
+        for (proto, comp_id) in [(766, 46), (770, 61)] {
+            let mut exp = Writer::new();
+            exp.varint(1)
+                .varint(item_id(proto, "player_head").unwrap())
+                .varint(1)
+                .varint(0)
+                .varint(comp_id)
+                .bool(true)
+                .string("Notch")
+                .bool(false)
+                .varint(0);
+            assert_eq!(encode_slot(proto, Some(&without_tex)).unwrap(), exp.0);
+        }
+
+        let mut exp_774_no_tex = Writer::new();
+        exp_774_no_tex
+            .varint(1)
+            .varint(item_id(774, "player_head").unwrap())
+            .varint(1)
+            .varint(0)
+            .varint(68)
+            .varint(0)
+            .bool(true)
+            .string("Notch")
+            .bool(false)
+            .varint(0)
+            .bytes(&[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            encode_slot(774, Some(&without_tex)).unwrap(),
+            exp_774_no_tex.0
+        );
+    }
+
+    #[test]
+    fn nbt_skull_owner_764_contains_name_id_and_properties() {
+        let has_bytes =
+            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+        let uuid = uuid::Uuid::from_bytes([
+            0x06, 0x9a, 0x79, 0xf4, 0x44, 0xe9, 0x47, 0x26, 0xa5, 0xbe, 0xfc, 0xa9, 0x0e, 0x38,
+            0xaa, 0xf5,
+        ]);
+
+        let with_tex = GuiItem {
+            head: Some(Head {
+                name: Some("Notch".into()),
+                uuid: Some(uuid),
+                textures: Some("e30=".into()),
+            }),
+            ..plain("player_head", 1)
+        };
+        let bytes = encode_slot(764, Some(&with_tex)).unwrap();
+        // Valid NBT compound after present(1) + varint(item_id) + count(1).
+        let mut r = Reader::new(&bytes);
+        assert!(r.bool().unwrap());
+        assert_eq!(r.varint().unwrap(), item_id(764, "player_head").unwrap());
+        assert_eq!(r.bytes(1).unwrap()[0], 1);
+        skip_component(&mut r, p::V1_20_3).unwrap();
+        assert_eq!(r.remaining().len(), 0);
+
+        assert!(has_bytes(&bytes, b"SkullOwner"));
+        assert!(has_bytes(&bytes, b"Id"));
+        assert!(has_bytes(&bytes, uuid.as_bytes()));
+        assert!(has_bytes(&bytes, b"Name"));
+        assert!(has_bytes(&bytes, b"Notch"));
+        assert!(has_bytes(&bytes, b"Properties"));
+        assert!(has_bytes(&bytes, b"textures"));
+        assert!(has_bytes(&bytes, b"Value"));
+        assert!(has_bytes(&bytes, b"e30="));
+
+        // Without textures: Properties must be omitted, Id defaults to nil UUID.
+        let no_tex = GuiItem {
+            head: Some(Head {
+                name: Some("Steve".into()),
+                uuid: None,
+                textures: None,
+            }),
+            ..plain("player_head", 1)
+        };
+        let bytes_no_tex = encode_slot(764, Some(&no_tex)).unwrap();
+        let mut r = Reader::new(&bytes_no_tex);
+        assert!(r.bool().unwrap());
+        let _ = r.varint().unwrap();
+        let _ = r.bytes(1).unwrap();
+        skip_component(&mut r, p::V1_20_3).unwrap();
+        assert_eq!(r.remaining().len(), 0);
+
+        assert!(has_bytes(&bytes_no_tex, b"SkullOwner"));
+        assert!(has_bytes(&bytes_no_tex, b"Id"));
+        assert!(has_bytes(&bytes_no_tex, &[0u8; 16]));
+        assert!(has_bytes(&bytes_no_tex, b"Name"));
+        assert!(has_bytes(&bytes_no_tex, b"Steve"));
+        assert!(!has_bytes(&bytes_no_tex, b"Properties"));
     }
 }

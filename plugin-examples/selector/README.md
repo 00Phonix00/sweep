@@ -1,10 +1,10 @@
 # selector
 
-Sweep plugin (API 1.4) providing a configurable `/servers` (`/menu`) GUI server selector, live player count and status refresh, click sound feedback, and configurable welcome titles and action bars on connect.
+Sweep plugin (API 1.5) providing a configurable `/servers` (`/menu`) GUI server selector (with optional custom `head` textures), live player count and status refresh, click sound feedback, and configurable welcome titles and action bars on connect.
 
 ## Features
 
-- **Server selector GUI (`/servers`, alias `/menu`):** opens a chest menu configured in `plugins/selector.toml` with live `{players}` counts and `{status}` labels from Sweep's `servers` op.
+- **Server selector GUI (`/servers`, alias `/menu`):** opens a chest menu configured in `plugins/selector.toml` with live `{players}` counts and `{status}` labels from Sweep's `servers` op, and optional custom `head` textures per server entry.
 - **Current server indicator:** highlights the server the player is already connected to with enchantment glow and `&aYou are here` lore, and plays `entity.villager.no` when clicked.
 - **Click to switch:** clicking another server plays `ui.button.click`, transfers the player with `send`, and closes the menu cleanly.
 - **Live refresh:** while at least one player has the selector open, refreshes all open menus every 2 seconds via `gui_set` (and cancels the timer automatically once all menus close or players disconnect).
@@ -75,9 +75,11 @@ actionbar_enabled = true
 actionbar = "&7Connected to &b{server} &8| &7Use &e/servers &7to switch"
 
 # Server entries shown in `/servers` (`[servers.<server_name>]`).
+# Optional `head = "<base64 textures>"` turns the entry into a custom `player_head` icon.
 [servers.lobby]
 slot = 11
 item = "minecraft:compass"
+# head = "<base64 textures value>"
 name = "&b&lLobby"
 lore = [
   "&7Main hub server",

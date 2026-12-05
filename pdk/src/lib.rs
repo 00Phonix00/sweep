@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.4) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.5) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -38,22 +38,25 @@ pub mod types;
 pub mod ui;
 
 pub use abi::{
-    ABI_VERSION, Error, LogLevel, host_call, log, pack_ptr, sweep_alloc, sweep_free, unpack_ptr,
+    ABI_VERSION, API_VERSION, Error, LogLevel, host_call, log, pack_ptr, sweep_alloc, sweep_free,
+    unpack_ptr,
 };
 pub use base64::{decode as base64_decode, encode as base64_encode};
 pub use host::{
-    HttpRequest, ProxyInfo, broadcast, cancel, config, console, data_delete, data_get, data_set,
-    has_permission, http, kick, log_debug, log_error, log_info, log_warn, login_decision, message,
-    player, players, plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
+    HttpRequest, MessageFilter, ProxyInfo, broadcast, cancel, config, console, data_delete,
+    data_get, data_set, has_permission, http, kick, log_debug, log_error, log_info, log_warn,
+    login_decision, message, message_permission, message_server, message_with, player, players,
+    plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
     schedule_every_ms, send, servers, time_ms,
 };
 pub use hud::{
-    Animation, BarColor, BarStyle, BossBarUpdate, HudSettings, Order, Patch, SidebarUpdate,
-    TabUpdate, bossbar, hud_settings, sidebar, tab, tab_global,
+    Animation, BarColor, BarStyle, BossBarUpdate, HudSettings, NameTagColor, NameTagUpdate, Order,
+    Patch, SidebarUpdate, TabUpdate, bossbar, hud_settings, nametag, sidebar, tab, tab_global,
 };
 pub use serde_json;
 pub use types::{
-    ClickType, Command, Event, EventKind, Manifest, MessageSide, Player, Response, ServerInfo,
+    Cancel, ClickType, Command, Event, EventKind, Manifest, MessageSide, Player, Response,
+    ServerInfo, ServerListResponse,
 };
 pub use ui::{
     Menu, MenuItem, Sound, SoundCategory, Title, actionbar, clear_title, gui_close, gui_open,
@@ -287,6 +290,12 @@ mod tests {
                 "player": player_json,
                 "id": "main",
                 "reason": "player"
+            }),
+            json!({
+                "event": "server_list",
+                "address": "1.2.3.4",
+                "protocol": 774,
+                "host": "play.example.com"
             }),
         ];
 
@@ -577,5 +586,82 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn api_v1_5_version_events_and_responses() {
+        assert_eq!(API_VERSION, "1.5");
+
+        let manifest = Manifest::new("motd", "0.1.0").event(EventKind::ServerList);
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap(),
+            json!({
+                "abi": 1,
+                "name": "motd",
+                "version": "0.1.0",
+                "events": ["server_list"],
+                "commands": []
+            })
+        );
+
+        let ev: Event = serde_json::from_value(json!({
+            "event": "server_list",
+            "address": "1.2.3.4",
+            "protocol": 774,
+            "host": "play.example.com"
+        }))
+        .expect("deserialize server_list");
+        assert_eq!(
+            ev,
+            Event::ServerList {
+                address: "1.2.3.4".to_owned(),
+                protocol: 774,
+                host: "play.example.com".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            serde_json::to_value(Response::cancel_chat()).unwrap(),
+            json!({ "cancel": true })
+        );
+        assert_eq!(
+            serde_json::to_value(Response::cancel_chat_with("&cYou are muted")).unwrap(),
+            json!({ "cancel": "&cYou are muted" })
+        );
+        assert_eq!(
+            serde_json::to_value(Response::cancel("&cNope")).unwrap(),
+            json!({ "cancel": "&cNope" })
+        );
+
+        let bool_cancel: Response = serde_json::from_value(json!({ "cancel": true })).unwrap();
+        assert_eq!(bool_cancel.cancel, Some(Cancel::Bool(true)));
+        let msg_cancel: Response = serde_json::from_value(json!({ "cancel": "&cMuted" })).unwrap();
+        assert_eq!(msg_cancel.cancel, Some(Cancel::Message("&cMuted".into())));
+
+        let sl = Response::server_list(ServerListResponse {
+            motd: Some("&bLine 1\n&7Line 2".to_owned()),
+            online: Some(120),
+            max: Some(500),
+            players: Some(vec!["&aHover line 1".to_owned(), "&7line 2".to_owned()]),
+            version_name: Some("&cMaintenance".to_owned()),
+            version_protocol: Some(-1),
+            favicon: Some("data:image/png;base64,AAAA".to_owned()),
+        });
+        assert_eq!(
+            serde_json::to_value(&sl).unwrap(),
+            json!({
+                "motd": "&bLine 1\n&7Line 2",
+                "online": 120,
+                "max": 500,
+                "players": ["&aHover line 1", "&7line 2"],
+                "version_name": "&cMaintenance",
+                "version_protocol": -1,
+                "favicon": "data:image/png;base64,AAAA"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Response>(json!({})).unwrap(),
+            Response::new()
+        );
     }
 }

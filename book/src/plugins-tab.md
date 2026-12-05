@@ -1,12 +1,13 @@
 # Tab Plugin
 
-The `tab` example plugin (`plugin-examples/tab`) uses Sweep's plugin API 1.2 to manage the tab list, header and footer, shared cross-server tab list, scoreboard sidebar, boss bars, and text animations from a single TOML configuration file.
+The `tab` example plugin (`plugin-examples/tab`) uses Sweep's plugin API 1.5 to manage the tab list, header and footer, shared cross-server tab list, player name tags, scoreboard sidebar, boss bars, and text animations from a single TOML configuration file.
 
 ## Features
 
 - **Header and footer:** multi-line `&`-colored templates with optional per-server overrides (`[header_footer.servers.<name>]`).
 - **Tab list names and sorting:** custom player display formatting (`[tablist]`) with per-group (`[tablist.groups.<group>]`) and per-server (`[tablist.servers.<server>]`) overrides, plus `weight`-based tab ordering on Minecraft 1.21.2+.
 - **Shared tab list:** cross-server server groups (`global_groups`) so players on different backends see each other in the tab list with skins, measured ping, and formatted names.
+- **Name tags:** configurable above-head `prefix`, `suffix`, and team `color` defaults (`[nametags]`) sent with the `nametag` op as `"*"` defaults. Note that proxy name tags take over the player's scoreboard team on the client, overriding backend teams for that player.
 - **Sidebar:** optional scoreboard sidebar (`[sidebar]`, up to 15 lines) with `disabled_servers` exclusions.
 - **Boss bars:** optional list of boss bars (`[[bossbars]]`) with configurable text, color, style, progress, and server filters.
 - **Animations:** stateless frame animations (`[animations.<name>]`) referenced with `%animation:<name>%`.
@@ -16,7 +17,7 @@ The `tab` example plugin (`plugin-examples/tab`) uses Sweep's plugin API 1.2 to 
 
 All placeholder expansion, wall-clock formatting, and frame animations happen natively inside **Sweep** (not in the WebAssembly plugin), making HUD updates cheap even with hundreds of players online:
 
-1. On the first player connection (and on `/tab reload`), the plugin sends `hud_settings`, `tab_global`, and `"*"` template defaults (`header`, `footer`, `display`, `order = "%weight%"`, non-filtered boss bars, and the sidebar).
+1. On the first player connection (and on `/tab reload`), the plugin sends `hud_settings`, `tab_global`, and `"*"` template defaults (`header`, `footer`, `display`, `order = "%weight%"`, `[nametags]`, non-filtered boss bars, and the sidebar).
 2. On every `connected` event (join or server switch), the plugin sends per-player overrides only where the configuration requires them (`[header_footer.servers.<server>]`, `[tablist.groups.<group>]`, `[tablist.servers.<server>]`, `sidebar.disabled_servers`, and `[[bossbars]]` with a `servers` filter), starting with `reset: true` so stale overrides from the previous server are dropped.
 3. On `/tab reload`, overrides for already-online players whose `(server, group)` is affected are re-applied in batches of at most 200 players per event (continuing every 100 ms on a timer) so every plugin call stays well under Sweep's per-call WebAssembly fuel limit.
 
@@ -133,6 +134,15 @@ sort_by_weight = true
 # Optional per-server format overrides (`[tablist.servers.<server>]`).
 # [tablist.servers.lobby]
 # format = "&7[L] %prefix%%player%%suffix%"
+
+# Player name tags above heads (takes over the player's client team).
+[nametags]
+enabled = true
+prefix = "%prefix%"
+suffix = "%suffix%"
+# Optional team color: black, dark_blue, dark_green, dark_aqua, dark_red, dark_purple,
+# gold, gray, dark_gray, blue, green, aqua, red, light_purple, yellow, white ("" = none).
+color = ""
 
 # Optional scoreboard sidebar (up to 15 lines).
 # While enabled, backend sidebars are hidden unless the server is in `disabled_servers`.

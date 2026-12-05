@@ -10,7 +10,28 @@ pub const MIN_REFRESH_MS: u64 = 50;
 const DEFAULT_TIME_FORMAT: &str = "%H:%M";
 const DEFAULT_DATE_FORMAT: &str = "%d/%m/%Y";
 const DEFAULT_TABLIST_FORMAT: &str = "%prefix%%player%%suffix%";
+const DEFAULT_NAMETAG_PREFIX: &str = "%prefix%";
+const DEFAULT_NAMETAG_SUFFIX: &str = "%suffix%";
 pub const MAX_SIDEBAR_LINES: usize = 15;
+
+pub const VALID_NAMETAG_COLORS: &[&str] = &[
+    "black",
+    "dark_blue",
+    "dark_green",
+    "dark_aqua",
+    "dark_red",
+    "dark_purple",
+    "gold",
+    "gray",
+    "dark_gray",
+    "blue",
+    "green",
+    "aqua",
+    "red",
+    "light_purple",
+    "yellow",
+    "white",
+];
 
 /// Default `plugins/tab.toml` written by Sweep on first run.
 pub const DEFAULT_CONFIG_TOML: &str = r##"# Sweep tab plugin configuration (plugins/tab.toml).
@@ -83,6 +104,15 @@ sort_by_weight = true
 # [tablist.servers.lobby]
 # format = "&7[L] %prefix%%player%%suffix%"
 
+# Player name tags above heads (takes over the player's client team).
+[nametags]
+enabled = true
+prefix = "%prefix%"
+suffix = "%suffix%"
+# Optional team color: black, dark_blue, dark_green, dark_aqua, dark_red, dark_purple,
+# gold, gray, dark_gray, blue, green, aqua, red, light_purple, yellow, white ("" = none).
+color = ""
+
 # Optional scoreboard sidebar (up to 15 lines).
 # While enabled, backend sidebars are hidden unless the server is in `disabled_servers`.
 [sidebar]
@@ -148,6 +178,14 @@ fn default_tablist_format() -> String {
     DEFAULT_TABLIST_FORMAT.to_owned()
 }
 
+fn default_nametag_prefix() -> String {
+    DEFAULT_NAMETAG_PREFIX.to_owned()
+}
+
+fn default_nametag_suffix() -> String {
+    DEFAULT_NAMETAG_SUFFIX.to_owned()
+}
+
 fn default_progress() -> f32 {
     1.0
 }
@@ -167,6 +205,7 @@ pub struct Config {
     pub date_format: String,
     pub header_footer: HeaderFooterConfig,
     pub tablist: TablistConfig,
+    pub nametags: NameTagsConfig,
     pub sidebar: SidebarConfig,
     pub bossbars: Vec<BossBarConfig>,
     pub animations: HashMap<String, AnimationConfig>,
@@ -182,6 +221,7 @@ impl Default for Config {
             date_format: DEFAULT_DATE_FORMAT.to_owned(),
             header_footer: HeaderFooterConfig::default(),
             tablist: TablistConfig::default(),
+            nametags: NameTagsConfig::default(),
             sidebar: SidebarConfig::default(),
             bossbars: Vec::new(),
             animations: HashMap::new(),
@@ -261,6 +301,30 @@ impl Default for TablistConfig {
 #[serde(default)]
 pub struct TablistOverride {
     pub format: Option<String>,
+}
+
+/// Player name tag defaults (`[nametags]`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NameTagsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_nametag_prefix")]
+    pub prefix: String,
+    #[serde(default = "default_nametag_suffix")]
+    pub suffix: String,
+    pub color: String,
+}
+
+impl Default for NameTagsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prefix: DEFAULT_NAMETAG_PREFIX.to_owned(),
+            suffix: DEFAULT_NAMETAG_SUFFIX.to_owned(),
+            color: String::new(),
+        }
+    }
 }
 
 /// Sidebar scoreboard configuration.
@@ -390,6 +454,10 @@ mod tests {
         assert!(cfg.tablist.enabled);
         assert_eq!(cfg.tablist.format, "%prefix%%player%%suffix%");
         assert!(cfg.tablist.sort_by_weight);
+        assert!(cfg.nametags.enabled);
+        assert_eq!(cfg.nametags.prefix, "%prefix%");
+        assert_eq!(cfg.nametags.suffix, "%suffix%");
+        assert_eq!(cfg.nametags.color, "");
         assert!(!cfg.sidebar.enabled);
         assert!(cfg.bossbars.is_empty());
     }

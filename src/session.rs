@@ -538,6 +538,13 @@ impl Proxy {
         self.statuses.lock().unwrap().get(server).cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_player_properties(&self, uuid: Uuid, properties: Vec<Property>) {
+        if let Some(entry) = self.players.lock().unwrap().get_mut(&uuid) {
+            entry.properties = Arc::new(properties);
+        }
+    }
+
     fn sample_players(&self) -> Vec<serde_json::Value> {
         self.players
             .lock()
@@ -1121,6 +1128,40 @@ impl Proxy {
         serde_json::json!({"ok": true, "updated": updated})
     }
 
+    fn op_nametag(&self, request: &Value) -> Value {
+        let Some(arr) = request.get("updates").and_then(Value::as_array) else {
+            return err_json("missing 'updates' array");
+        };
+        let mut parsed = Vec::with_capacity(arr.len());
+        for item in arr {
+            match hud::parse_nametag_update(item) {
+                Ok(u) => parsed.push(u),
+                Err(msg) => return err_json(&msg),
+            }
+        }
+
+        let resolved: Vec<(hud::ParsedNameTagUpdate, hud::ResolvedTarget)> = {
+            let players = self.players.lock().unwrap();
+            parsed
+                .into_iter()
+                .map(|u| {
+                    let target = self.resolve_target(&players, &u.player);
+                    (u, target)
+                })
+                .collect()
+        };
+
+        let (updated, interval_ms) = {
+            let mut hud = self.hud.lock().unwrap();
+            let updated = hud.apply_nametag(&resolved);
+            let interval_ms = hud.effective_refresh_ms();
+            (updated, interval_ms)
+        };
+        self.hud_interval_ms.store(interval_ms, Ordering::Release);
+        self.mark_hud_dirty();
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
     fn op_tab_global(&self, request: &Value) -> Value {
         let Some(raw_groups) = request.get("groups") else {
             return err_json("missing 'groups'");
@@ -1603,7 +1644,7 @@ impl Proxy {
     }
 
     fn op_gui_open(&self, plugin: &str, request: &Value) -> Value {
-        let parsed = match gui::parse_gui_open(request) {
+        let mut parsed = match gui::parse_gui_open(request) {
             Ok(p) => p,
             Err(msg) => return err_json(&msg),
         };
@@ -1617,6 +1658,11 @@ impl Proxy {
         };
         if !snap.in_play {
             return serde_json::json!({"ok": false});
+        }
+
+        {
+            let players = self.players.lock().unwrap();
+            resolve_player_heads(&players, &mut parsed.items);
         }
 
         let slots = match gui::build_menu_slots(snap.protocol, parsed.rows, parsed.items) {
@@ -1673,7 +1719,7 @@ impl Proxy {
     }
 
     fn op_gui_set(&self, plugin: &str, request: &Value) -> Value {
-        let parsed = match gui::parse_gui_set(request) {
+        let mut parsed = match gui::parse_gui_set(request) {
             Ok(p) => p,
             Err(msg) => return err_json(&msg),
         };
@@ -1690,6 +1736,7 @@ impl Proxy {
         if meta.plugin != plugin || meta.id != parsed.id {
             return serde_json::json!({"ok": false});
         }
+        resolve_player_heads(&players, &mut parsed.items);
         if let Err(msg) = gui::validate_slot_updates(entry.protocol, meta.rows, &parsed.items) {
             return err_json(&msg);
         }
@@ -1746,17 +1793,41 @@ fn current_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn find_player_with_uuid<'a>(
+    players: &'a HashMap<Uuid, PlayerEntry>,
+    target: &str,
+) -> Option<(Uuid, &'a PlayerEntry)> {
+    if let Ok(uuid) = Uuid::parse_str(target) {
+        players.get(&uuid).map(|p| (uuid, p))
+    } else {
+        players
+            .iter()
+            .find(|(_, p)| p.name.eq_ignore_ascii_case(target))
+            .map(|(&uuid, p)| (uuid, p))
+    }
+}
+
+fn resolve_player_heads(
+    players: &HashMap<Uuid, PlayerEntry>,
+    items: &mut [(usize, Option<GuiItem>)],
+) {
+    gui::resolve_heads(items, |target| {
+        find_player_with_uuid(players, target).map(|(uuid, p)| {
+            let textures = p
+                .properties
+                .iter()
+                .find(|prop| prop.name == "textures")
+                .map(|prop| prop.value.clone());
+            (p.name.clone(), uuid, textures)
+        })
+    });
+}
+
 fn find_player_entry<'a>(
     players: &'a HashMap<Uuid, PlayerEntry>,
     target: &str,
 ) -> Option<&'a PlayerEntry> {
-    if let Ok(uuid) = Uuid::parse_str(target) {
-        players.get(&uuid)
-    } else {
-        players
-            .values()
-            .find(|p| p.name.eq_ignore_ascii_case(target))
-    }
+    find_player_with_uuid(players, target).map(|(_, p)| p)
 }
 
 fn find_player_entry_mut<'a>(
@@ -1963,8 +2034,38 @@ impl Host for Proxy {
                 };
                 let msg = messages::legacy(text);
                 if player == "*" {
-                    self.broadcast(|| Control::Message(msg.clone()));
-                    return serde_json::json!({"ok": true});
+                    let server_filter = match parse_opt_str(request, "server") {
+                        Ok(s) => s,
+                        Err(msg) => return err_json(&msg),
+                    };
+                    let perm_filter = match parse_opt_str(request, "permission") {
+                        Ok(s) => s,
+                        Err(msg) => return err_json(&msg),
+                    };
+                    let candidates: Vec<(Uuid, String, mpsc::UnboundedSender<Control>)> = {
+                        let players = self.players.lock().unwrap();
+                        players
+                            .iter()
+                            .filter(|(_, p)| {
+                                server_filter
+                                    .is_none_or(|srv| !p.server.is_empty() && p.server == srv)
+                            })
+                            .map(|(&uuid, p)| (uuid, p.server.clone(), p.control.clone()))
+                            .collect()
+                    };
+                    let mut sent = 0usize;
+                    for (uuid, srv, tx) in candidates {
+                        if let Some(perm) = perm_filter {
+                            let srv_opt = (!srv.is_empty()).then_some(srv.as_str());
+                            if !self.perms.check(uuid, perm, srv_opt).or(false) {
+                                continue;
+                            }
+                        }
+                        if tx.send(Control::Message(msg.clone())).is_ok() {
+                            sent += 1;
+                        }
+                    }
+                    return serde_json::json!({"ok": true, "sent": sent});
                 }
                 let ok = self.control(player, Control::Message(msg));
                 serde_json::json!({"ok": ok})
@@ -2161,6 +2262,7 @@ impl Host for Proxy {
             }
             "tab" => self.op_tab(request),
             "tab_global" => self.op_tab_global(request),
+            "nametag" => self.op_nametag(request),
             "bossbar" => self.op_bossbar(plugin, request),
             "sidebar" => self.op_sidebar(request),
             "hud_settings" => self.op_hud_settings(request),
@@ -2381,13 +2483,25 @@ struct OnlineGuard<'a>(&'a Proxy, Uuid, u64);
 impl Drop for OnlineGuard<'_> {
     fn drop(&mut self) {
         self.0.players.lock().unwrap().remove(&self.1);
+        if self.0.looks.set(self.1, tab::Look::default()) {
+            let controls: Vec<mpsc::UnboundedSender<Control>> = self
+                .0
+                .players
+                .lock()
+                .unwrap()
+                .values()
+                .map(|p| p.control.clone())
+                .collect();
+            for tx in controls {
+                let _ = tx.send(Control::LookChanged(self.1, tab::Look::default()));
+            }
+        }
         let interval_ms = {
             let mut hud = self.0.hud.lock().unwrap();
             hud.remove_player(self.1, self.2);
             hud.effective_refresh_ms()
         };
         self.0.hud_interval_ms.store(interval_ms, Ordering::Release);
-        self.0.looks.remove(self.1);
         self.0.mark_global_dirty();
         self.0.mark_hud_dirty();
     }
@@ -2461,33 +2575,111 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
     let host = crate::config::normalize_host(&r.string(255)?);
     let _port = r.u16()?;
     match r.varint()? {
-        1 => status(&proxy, conn, protocol).await,
+        1 => status(&proxy, conn, protocol, addr, host).await,
         2 | 3 => login(&proxy, conn, protocol, addr, host, login_deadline).await,
         n => bail!("unknown next state {n}"),
     }
 }
 
-async fn status(proxy: &Proxy, mut conn: Conn, protocol: i32) -> Result<()> {
+fn legacy_codes_to_section(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&'
+            && let Some(&next) = chars.peek()
+            && matches!(
+                next.to_ascii_lowercase(),
+                '0'..='9' | 'a'..='f' | 'k'..='o' | 'r'
+            )
+        {
+            out.push('§');
+            out.push(next);
+            chars.next();
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+async fn status(
+    proxy: &Proxy,
+    mut conn: Conn,
+    protocol: i32,
+    addr: SocketAddr,
+    host: String,
+) -> Result<()> {
     let supported = versions::ids(protocol).is_some();
     for _ in 0..2 {
         let p = timeout(Duration::from_secs(10), conn.read()).await??;
         match p.id {
             0x00 => {
+                let resp = proxy.plugins().dispatch(
+                    &Event::ServerList {
+                        address: addr.ip().to_string(),
+                        protocol,
+                        host: host.clone(),
+                    },
+                    proxy,
+                );
                 let cfg = proxy.cfg();
+                let version_name = resp
+                    .version_name
+                    .as_deref()
+                    .map(legacy_codes_to_section)
+                    .unwrap_or_else(|| format!("Sweep {}", versions::VERSION_RANGE));
+                let version_protocol = resp.version_protocol.unwrap_or(if supported {
+                    protocol
+                } else {
+                    versions::MAX_PROTOCOL
+                });
+                let max_players = resp.max.unwrap_or_else(|| i64::from(cfg.max_players));
+                let online_players = resp.online.unwrap_or_else(|| proxy.online() as i64);
+                let sample = match resp.players {
+                    Some(lines) => lines
+                        .into_iter()
+                        .take(20)
+                        .map(|line| {
+                            serde_json::json!({
+                                "name": legacy_codes_to_section(&line),
+                                "id": "00000000-0000-0000-0000-000000000000",
+                            })
+                        })
+                        .collect(),
+                    None => proxy.sample_players(),
+                };
+                let description = match resp.motd {
+                    Some(motd) => {
+                        let rendered = messages::legacy(&motd).to_json(protocol);
+                        serde_json::from_str::<Value>(&rendered)
+                            .unwrap_or_else(|_| serde_json::json!({ "text": cfg.motd_text() }))
+                    }
+                    None => serde_json::json!({ "text": cfg.motd_text() }),
+                };
                 let mut json = serde_json::json!({
                     "version": {
-                        "name": format!("Sweep {}", versions::VERSION_RANGE),
-                        "protocol": if supported { protocol } else { versions::MAX_PROTOCOL },
+                        "name": version_name,
+                        "protocol": version_protocol,
                     },
                     "players": {
-                        "max": cfg.max_players,
-                        "online": proxy.online(),
-                        "sample": proxy.sample_players(),
+                        "max": max_players,
+                        "online": online_players,
+                        "sample": sample,
                     },
-                    "description": { "text": cfg.motd_text() },
+                    "description": description,
                 });
-                if let Some(f) = &cfg.favicon_data {
-                    json["favicon"] = f.clone().into();
+                let favicon = resp
+                    .favicon
+                    .filter(|f| {
+                        let ok = f.starts_with("data:image/png;base64,") && f.len() <= 64 * 1024;
+                        if !ok {
+                            tracing::debug!("ignoring invalid plugin server_list favicon");
+                        }
+                        ok
+                    })
+                    .or_else(|| cfg.favicon_data.clone());
+                if let Some(f) = favicon {
+                    json["favicon"] = f.into();
                 }
                 let mut w = Writer::new();
                 w.string(&json.to_string());
@@ -3612,6 +3804,9 @@ impl Session<'_> {
                         self.send_client(&pkt).await?;
                     }
                     self.flush_pending_hud().await?;
+                    for pkt in self.view.set_all_looks(&self.proxy.looks.all()) {
+                        self.send_client(&pkt).await?;
+                    }
                 }
             }
             State::Play => {
@@ -3677,14 +3872,29 @@ impl Session<'_> {
                 } else if p.id == ids.play_sb_suggestions_request && self.try_suggest(&p).await? {
                     return Ok(Flow::Continue);
                 } else if p.id == ids.play_sb_chat {
-                    if let Ok(message) = p.reader().string(256) {
-                        self.proxy.plugins().dispatch(
+                    let mut r = p.reader();
+                    if let Ok(message) = r.string(256) {
+                        let offset = parse_chat_offset(&mut r).unwrap_or(0);
+                        let resp = self.proxy.plugins().dispatch(
                             &Event::Chat {
                                 player: self.player_json(),
                                 message,
                             },
                             self.proxy,
                         );
+                        if let Some(cancel) = resp.cancel
+                            && cancel.is_cancelled()
+                        {
+                            if offset > 0 {
+                                let mut w = Writer::new();
+                                w.varint(offset);
+                                self.send_backend(&w.packet(ids.play_sb_chat_ack)).await?;
+                            }
+                            if let Some(msg) = cancel.message() {
+                                self.message(&messages::legacy(msg)).await?;
+                            }
+                            return Ok(Flow::Continue);
+                        }
                     }
                 } else if p.id == ids.play_sb_plugin {
                     let mut r = p.reader();
@@ -4323,8 +4533,13 @@ impl Session<'_> {
             },
             self.proxy,
         );
-        if let Some(reason) = resp.cancel {
-            return self.message(&messages::legacy(&reason)).await;
+        if let Some(cancel) = resp.cancel
+            && cancel.is_cancelled()
+        {
+            if let Some(reason) = cancel.message() {
+                self.message(&messages::legacy(reason)).await?;
+            }
+            return Ok(());
         }
         self.message(&messages::connecting(target)).await?;
         match self.open_backend(target).await {
@@ -4805,6 +5020,15 @@ fn split_suggest_args(rest: &str) -> (Vec<&str>, usize) {
         let prefix_len = args.last().map_or(0, |s| s.len());
         (args, prefix_len)
     }
+}
+
+fn parse_chat_offset(r: &mut Reader<'_>) -> Result<i32> {
+    r.i64()?; // timestamp
+    r.i64()?; // salt
+    if r.bool()? {
+        r.bytes(256)?; // signature
+    }
+    r.varint()
 }
 
 /// System chat payload: component followed by the "overlay" (action bar) flag.

@@ -13,5 +13,7 @@
   - [Tab Plugin](./plugins-tab.md)
   - [Anti-VPN Plugin](./plugins-antivpn.md)
   - [Selector Plugin](./plugins-selector.md)
+  - [Chat Plugin](./plugins-chat.md)
+  - [MOTD Plugin](./plugins-motd.md)
 - [Operations](./operations.md)
 - [FAQ and Limitations](./faq.md)

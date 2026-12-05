@@ -101,7 +101,17 @@ pub fn build_server_item(
         ));
     }
 
-    let mut item = MenuItem::new(entry.item.as_str())
+    let head = entry
+        .head
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let mut item = if let Some(textures) = head {
+        MenuItem::head(textures)
+    } else {
+        MenuItem::new(entry.item.as_str())
+    };
+    item = item
         .count(entry.count.clamp(1, 99))
         .lore(lore)
         .glow(if is_current {
@@ -302,5 +312,31 @@ mod tests {
 
         welcome.title_enabled = false;
         assert!(build_welcome_title(&welcome, "Notch", "lobby").is_none());
+    }
+
+    #[test]
+    fn server_entry_with_head_builds_player_head_item() {
+        let mut cfg = Config::default();
+        cfg.servers.insert(
+            "skyblock".to_owned(),
+            ServerEntry {
+                slot: 13,
+                item: "minecraft:compass".to_owned(),
+                count: 1,
+                name: "&bSkyblock".to_owned(),
+                lore: vec!["&7Players: {players}".to_owned()],
+                glow: false,
+                head: Some("  eyJ0ZXh0dXJlcyI6e319  ".to_owned()),
+            },
+        );
+        let menu = build_menu(&cfg, &sample_servers(), None);
+        let (_, skyblock) = menu
+            .items
+            .iter()
+            .find(|(slot, _)| *slot == 13)
+            .expect("skyblock slot");
+        assert_eq!(skyblock.item, "player_head");
+        assert_eq!(skyblock.head.as_deref(), Some("eyJ0ZXh0dXJlcyI6e319"));
+        assert_eq!(skyblock.head_player, None);
     }
 }

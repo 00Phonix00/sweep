@@ -8,8 +8,8 @@ the operations below, and each call has a time and memory limit.
 Any language that compiles to `wasm32-unknown-unknown` works. For Rust there is a small
 kit, `sweep-pdk` (in `pdk/`), that hides the details on this page.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.4**).
-All features marked **added in 1.1**, **1.2**, **1.3** or **1.4** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.5**).
+All features marked **added in 1.1**, **1.2**, **1.3**, **1.4** or **1.5** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -17,6 +17,8 @@ All features marked **added in 1.1**, **1.2**, **1.3** or **1.4** are optional; 
 - A **packed pointer** is an `i64` holding `(ptr << 32) | len`: a byte range in the
   plugin's memory. `0` means "nothing".
 - Text shown to players uses `&` color codes (`&a`, `&l`, `&r`, ...), like the `motd`.
+  `&&` is a literal `&` *(added in 1.5)*: escape player-written text with it (replace `&`
+  by `&&`) so players cannot inject colors.
 
 ## What a plugin exports
 
@@ -107,24 +109,29 @@ file names and the **first** one that sets a field wins.
 | --- | --- | --- |
 | `login` | `player` (with `server: null`) | `{"deny": "message"}` refuses the login with that message. `{"hold": ms}` *(added in 1.3)* pauses the login until the plugin calls `login_decision` (see below). |
 | `choose_server` | `player`, `server`: where Sweep would send them first | `{"server": "name"}` sends them there instead (must exist). |
-| `switch` | `player`, `from`, `to`: before a `/server` or `send` switch | `{"cancel": "message"}` stops it and tells the player why. |
+| `switch` | `player`, `from`, `to`: before a `/server` or `send` switch | `{"cancel": "message"}` stops it and tells the player why (`{"cancel": true}` *(added in 1.5)* cancels silently). |
 | `kicked` | `player`, `server`, `reason` (plain text), `fallback`: where Sweep would move them, or `null` | `{"fallback": "name"}` moves them there instead; `{"disconnect": "message"}` disconnects them. |
 | `connected` | `player`, `server`, `previous` (`null` on join) | none |
 | `disconnect` | `player` | none |
 | `command` | `player` (`null` from the console), `command`, `args` (array of strings) | `{"reply": "text"}` is shown to the player (or printed on the console). |
 | `tab_complete` | `player`, `command`, `args` (the last one is being typed, maybe `""`) | `{"suggestions": ["a", "b"]}` |
-| `chat` *(added in 1.1)* | `player`, `message` (plain text) | none (observe-only) |
+| `chat` *(added in 1.1; response added in 1.5)* | `player`, `message` (plain text) | `{"cancel": true}` or `{"cancel": "message"}` *(added in 1.5)* stops forwarding to the backend (a string is shown to the sender as a system message). See [Chat](#chat-added-in-15). |
 | `plugin_message` *(added in 1.1)* | `player`, `channel`, `data` (base64 string), `from` (`"server"` or `"client"`) | none |
 | `timer` *(added in 1.1)* | `id` | none |
 | `http_response` *(added in 1.3)* | `id`, `status` (number, `0` on error), `body` (string), `error` (string or `null`) | none |
 | `gui_click` *(added in 1.4)* | `player`, `id`, `slot`, `click` (`"left"`, `"right"`, `"shift_left"`, `"shift_right"`, `"middle"`, `"number_key"`, `"offhand_swap"`, `"double"`, `"drop"`, `"drop_all"`), `key` (`0`–`8`, present only for `"number_key"`) | none |
 | `gui_close` *(added in 1.4)* | `player`, `id`, `reason` (`"player"`, `"replaced"`, or `"switch"`) | none |
+| `server_list` *(added in 1.5)* | `address`, `protocol`, `host` (lowercased virtual host without port) | `{"motd": "...", "online": N, "max": N, "players": [...], "version_name": "...", "version_protocol": -1, "favicon": "data:image/png;base64,..."}` (all fields optional). See [Server list](#server-list-added-in-15). |
 
 Notes on events:
 
-- `chat` is **observe-only**: cancelling or modifying signed chat on the proxy breaks the
-  client's signed chat chain (introduced in Minecraft 1.19) and causes kicks. Plugins that
-  need to block or rewrite chat must run on the backend server.
+- `chat` *(response added in 1.5)*: signed chat messages (Minecraft 1.19+) **cannot be modified**,
+  only **cancelled** with `{"cancel": true}` or `{"cancel": "message"}`. When cancelled, Sweep
+  does not forward the chat packet and sends the backend a chat acknowledgement so last-seen-message
+  tracking stays in sync. See [Chat](#chat-added-in-15).
+- `server_list` *(added in 1.5)* fires when a client requests the status list (ping). No player is
+  connected yet, so `player`-targeted operations cannot be used; host-level ops (`proxy`,
+  `servers`, `config`, `data_*`, `time`) work normally.
 - `plugin_message` is sent only to enabled plugins that both list `"plugin_message"` in
   `events` and declare the matching channel in `channels`. The proxy does not forward
   messages on declared channels unless a plugin explicitly sends them with the
@@ -148,7 +155,7 @@ Every request has an `"op"` field.
 | `{"op": "players"}` | array of players |
 | `{"op": "player", "name": "Notch"}` (name or UUID) | a player or `null` |
 | `{"op": "servers"}` | `[{"name": "lobby", "address": "127.0.0.1:30066", "online": true, "players": 3}]` (`online` is `null` before the first ping; `players` counts players on it through Sweep) |
-| `{"op": "message", "player": "Notch", "text": "&aHi"}` (`"player": "*"` for everyone) | `{"ok": true}` (false if not online) |
+| `{"op": "message", "player": "Notch", "text": "&aHi"}` (`"player": "*"` for everyone; optional `"server"` and `"permission"` filters with `"*"` *(added in 1.5)*) | `{"ok": true}` for a single player (`false` if not online), or `{"ok": true, "sent": N}` for `"*"` *(added in 1.5)*. See [Chat](#chat-added-in-15). |
 | `{"op": "send", "player": "Notch", "server": "survival"}` | `{"ok": true}` |
 | `{"op": "kick", "player": "Notch", "reason": "&cBye"}` | `{"ok": true}` |
 | `{"op": "has_permission", "player": "Notch", "permission": "x.y"}` | `true` / `false`. Works during `login` too (the player's permissions are loaded before that event). Unset permissions are `false`. |
@@ -174,6 +181,7 @@ Every request has an `"op"` field.
 | `{"op": "gui_open", "player": "Notch", "id": "main", "title": "&8Menu", "rows": 3, "items": [...]}` *(added in 1.4)* | `{"ok": true}` (`false` if offline; `{"error": "..."}` on invalid input, unknown item, `"*"`, or unsupported client version). See below. |
 | `{"op": "gui_set", "player": "Notch", "id": "main", "items": [...]}` *(added in 1.4)* | `{"ok": true}` (`false` if the player has no open menu with `id` owned by this plugin). See below. |
 | `{"op": "gui_close", "player": "Notch", "id": "main"}` *(added in 1.4)* | `{"ok": true}` (`false` if the player has no open menu with `id` owned by this plugin). See below. |
+| `{"op": "nametag", "updates": [...]}` *(added in 1.5)* | `{"ok": true, "updated": N}` (N = updates whose player is online). See [Name tags](#name-tags-added-in-15). |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -386,9 +394,17 @@ Sounds sent at that moment are dropped. `"*"` only reaches players already in pl
 - `rows`: `1`–`6` (a 9-column chest container with slots `0` through `rows * 9 - 1`).
 - Item fields: `slot` (`0..rows * 9 - 1`), `item` (with or without `"minecraft:"`; unknown
   item names return `{"error": "unknown item '...'"}`), optional `count` (`1`–`99`, default
-  `1`), optional `name`, optional `lore` (array of strings), and optional `glow` (boolean,
-  adds an enchantment glint). Both `name` and `lore` are rendered **non-italic** by
-  default.
+  `1`), optional `name`, optional `lore` (array of strings), optional `glow` (boolean,
+  adds an enchantment glint), optional `head` *(added in 1.5)* (base64 `textures` property
+  value, as found in a Mojang profile), and optional `head_player` *(added in 1.5)* (player
+  name or UUID). Both `name` and `lore` are rendered **non-italic** by default.
+  - When `head` or `head_player` is set, `item` defaults to `"player_head"` (setting a
+    different `item` returns `{"error": "head requires player_head"}`; setting both `head`
+    and `head_player` also returns an error).
+  - For `head_player`, if that player is currently online on Sweep, Sweep uses the `textures`
+    property from their login profile; when the player is offline, `head_player` falls back
+    to a name-only head (1.20.5+ clients resolve the skin themselves, while clients older
+    than 1.20.5 show a default skin).
 - `gui_set` updates only the listed slots of an open menu in place without reopening the
   window; `{"slot": N, "item": null}` clears a slot.
 - `gui_close` closes the open menu owned by this plugin (no `gui_close` event is emitted).
@@ -412,6 +428,111 @@ Sounds sent at that moment are dropped. `"*"` only reaches players already in pl
     another `gui_open` replaced it), or `"switch"` (server switch or configuration phase).
     It is not emitted on disconnect (`disconnect` covers it) or on plugin-initiated
     `gui_close`.
+
+## Server list *(added in 1.5)*
+
+Plugins subscribed to `server_list` are called when a client sends a server list status
+request (ping):
+
+```json
+{"event": "server_list", "address": "1.2.3.4", "protocol": 774, "host": "play.example.com"}
+```
+
+- `address`: the client's IP address.
+- `protocol`: the client's Minecraft protocol version (for example `774`).
+- `host`: the virtual host string the client sent in the handshake, lowercased and without
+  the port.
+
+A plugin may return any subset of the following optional fields (when multiple plugins
+respond, the **first** plugin that sets each field wins):
+
+```json
+{
+  "motd": "&bLine 1\n&7Line 2",
+  "online": 120,
+  "max": 500,
+  "players": ["&aHover line 1", "&7line 2"],
+  "version_name": "&cMaintenance",
+  "version_protocol": -1,
+  "favicon": "data:image/png;base64,..."
+}
+```
+
+- `motd`: supports `&` color codes and `\n` for the second line; converted to JSON text
+  for the client's protocol.
+- `online`, `max`: override the reported online and maximum player counts.
+- `players`: replaces the player hover sample (at most 20 lines; `&` codes are converted
+  to `§` codes on plain sample strings).
+- `version_name`, `version_protocol`: override the version string and protocol number.
+  Setting `"version_protocol": -1` makes the client display `version_name` in red as
+  incompatible. Omitting `version_protocol` keeps Sweep's default protocol handling.
+- `favicon`: must start with `"data:image/png;base64,"` and be at most 64 KiB; invalid
+  values are ignored.
+- Because no player is connected during a status ping, `player`-targeted operations cannot
+  be called from `server_list`.
+
+## Chat *(added in 1.5)*
+
+Signed chat messages (Minecraft 1.19+) **cannot be modified** in transit, because changing
+the text would invalidate the client's cryptographic signature. Instead, a plugin may
+**cancel** a `chat` event:
+
+- Return `{"cancel": true}` to drop the chat message silently.
+- Return `{"cancel": "&cYou are muted"}` to drop the message and send that text (`&` codes)
+  to the sender as a system message.
+
+When a `chat` event is cancelled, Sweep does not forward the chat packet to the backend
+server; instead, if the cancelled packet carried a non-zero `offset`, Sweep sends a chat
+acknowledgement (`chat_ack`) to the backend so last-seen-message validation stays in sync
+and the player is not kicked on subsequent messages.
+
+### Building a chat format and `message` filters
+
+To replace vanilla/backend chat with custom formatting, subscribe to `chat`, return
+`{"cancel": true}`, and broadcast the formatted line yourself with the `message` operation:
+
+```json
+{"op": "message", "player": "*", "text": "&c[Admin] &fNotch&7: &fhello", "server": "lobby", "permission": "chat.staff"}
+```
+
+- When `"player"` is `"*"`, `message` accepts two optional filters:
+  - `"server"`: deliver only to players currently connected to that backend server.
+  - `"permission"`: deliver only to online players holding that permission node.
+- For `"player": "*"`, `message` returns `{"ok": true, "sent": N}` where `N` is the number
+  of players who received the message (`"ok"` is preserved for backwards compatibility).
+- Note that `message` does **not** expand `%...%` HUD placeholders—read `player.name`,
+  `player.prefix`, `player.suffix`, `player.server`, etc. from the `chat` event's `player`
+  object and format the string inside your plugin before calling `message`.
+
+## Name tags *(added in 1.5)*
+
+The `nametag` operation controls the prefix, suffix, name color, and visibility of players'
+in-world name tags (above their heads, and name color in the tab list when `tab` `display`
+is unset):
+
+```json
+{"op": "nametag", "updates": [
+  {"player": "*", "prefix": "%prefix%", "suffix": "%suffix%"},
+  {"player": "Notch", "prefix": "&c[Admin] ", "suffix": " &7✦", "color": "red", "visible": true, "reset": true}
+]}
+```
+
+- It follows the exact same `"*"` defaults, per-player overrides, absent = unchanged,
+  `null` = clear, and `"reset": true` rules as `tab` (see
+  [Tab list and HUD](#tab-list-and-hud-added-in-12)), and returns
+  `{"ok": true, "updated": N}`.
+- `prefix` and `suffix` are templates rendered per subject player with Sweep's HUD
+  placeholders (such as `%prefix%` and `%suffix%`).
+- `color` sets the team color (`black`, `dark_blue`, `dark_green`, `dark_aqua`, `dark_red`,
+  `dark_purple`, `gold`, `gray`, `dark_gray`, `blue`, `green`, `aqua`, `red`,
+  `light_purple`, `yellow`, `white`), coloring the player's name above their head and in
+  the tab list when no `tab` `display` is set.
+- `visible`: `false` hides the player's name tag (`true` by default).
+- **Client team takeover:** name tags are implemented with proxy-managed scoreboard teams
+  sent to every client in play (every player with a name tag or a `tab` `order` gets a
+  proxy team). Sweep strips those players from backend team `add` / `join` packets so
+  backend teams that include the player are **overridden**—meaning any backend team
+  collision or visibility rules no longer apply to them.
 
 ## Limits
 

@@ -8,7 +8,9 @@ use std::sync::Mutex;
 
 use sweep_pdk::{Command, Event, EventKind, Manifest, Player, Plugin, Response};
 
-use crate::config::{Config, DEFAULT_CONFIG_TOML, MAX_SIDEBAR_LINES, MIN_REFRESH_MS};
+use crate::config::{
+    Config, DEFAULT_CONFIG_TOML, MAX_SIDEBAR_LINES, MIN_REFRESH_MS, VALID_NAMETAG_COLORS,
+};
 use crate::render::{
     BatchedUpdates, build_connected_hud, build_global_hud, build_reload_batch,
     needs_reload_override,
@@ -115,6 +117,17 @@ fn warn_config_anomalies(cfg: &Config) {
             sweep_pdk::warn!("ignoring bossbars[{idx}] with empty id");
         }
     }
+    let color = cfg.nametags.color.trim();
+    if !color.is_empty()
+        && !VALID_NAMETAG_COLORS
+            .iter()
+            .any(|valid| valid.eq_ignore_ascii_case(color))
+    {
+        sweep_pdk::warn!(
+            "nametags.color='{color}' is not a valid Minecraft team color (expected one of: {})",
+            VALID_NAMETAG_COLORS.join(", ")
+        );
+    }
 }
 
 fn apply_global(cfg: &Config, prev: Option<&Config>) {
@@ -135,6 +148,9 @@ fn apply_global(cfg: &Config, prev: Option<&Config>) {
 
     if let Err(err) = sweep_pdk::tab(&[global.tab]) {
         sweep_pdk::warn!("failed to apply default tab update: {err}");
+    }
+    if let Err(err) = sweep_pdk::nametag(&[global.nametag]) {
+        sweep_pdk::warn!("failed to apply default nametag update: {err}");
     }
     if !global.bossbars.is_empty()
         && let Err(err) = sweep_pdk::bossbar(&global.bossbars)

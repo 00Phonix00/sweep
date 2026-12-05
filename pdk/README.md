@@ -1,6 +1,6 @@
 # sweep-pdk
 
-Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.4, see `../docs/plugins.md`).
+Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.5, see `../docs/plugins.md`).
 
 ## Setup
 
@@ -130,6 +130,13 @@ fn on_player_connected(player: &str, server: &str) {
 - **Titles and action bar:** show titles/subtitles with tick timings via `sweep_pdk::title(player, Title::new().title("&aHi").subtitle("&7sub").times(10, 70, 20))`, clear with `sweep_pdk::clear_title(player)`, or send hotbar text with `sweep_pdk::actionbar(player, "&eHello")` (supports `"*"`, `&` codes, and HUD placeholders).
 - **Sounds:** play sounds at a player with `sweep_pdk::sound(player, Sound::new("ui.button.click").category(SoundCategory::Ui).volume(1.0).pitch(1.0))` and stop them with `sweep_pdk::stop_sound(player, None, None)` (also supports `"*"`).
 - **GUI menus:** build chest menus with `Menu::new("main", "&8Menu", 3).item(13, MenuItem::new("diamond").name("&bShop").lore(["&7x"]).glow(true).count(2))`, open with `sweep_pdk::gui_open(player, &menu)`, update slots in place with `sweep_pdk::gui_set(player, "main", &[(13, None)])`, and close with `sweep_pdk::gui_close(player, "main")`. Subscribe to `EventKind::GuiClick` and `EventKind::GuiClose`.
+
+## API 1.5 features
+
+- **Player heads in menus:** use `MenuItem::head(textures)` for custom base64 textures or `MenuItem::head_player(name_or_uuid)` for a player's skin (falls back to a name-only head when offline).
+- **Server list:** subscribe to `EventKind::ServerList`, match `Event::ServerList { address, protocol, host }`, and answer with `Response::server_list(ServerListResponse::new().motd(...).online(...).max(...).players([...]).version_name(...).version_protocol(-1).favicon(...))`.
+- **Chat control and filtered messages:** cancel `Event::Chat` with `Response::cancel_chat()` or `Response::cancel_chat_with("&cMuted")`, and broadcast filtered messages with `sweep_pdk::message_server(server, text)`, `sweep_pdk::message_permission(perm, text)`, or `sweep_pdk::message_with(text, &MessageFilter::new()...)`.
+- **Name tags:** set `"*"` defaults or per-player overrides with `sweep_pdk::nametag(&[NameTagUpdate::new("*").prefix("%prefix%").suffix("%suffix%").color(NameTagColor::Red)])`.
 
 ## Building and Installing
 

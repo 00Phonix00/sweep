@@ -67,6 +67,7 @@ pub enum EventKind {
     HttpResponse,
     GuiClick,
     GuiClose,
+    ServerList,
 }
 
 impl EventKind {
@@ -87,6 +88,7 @@ impl EventKind {
             EventKind::HttpResponse => "http_response",
             EventKind::GuiClick => "gui_click",
             EventKind::GuiClose => "gui_close",
+            EventKind::ServerList => "server_list",
         }
     }
 }
@@ -287,7 +289,7 @@ pub enum Event {
         command: String,
         args: Vec<String>,
     },
-    /// Observe-only player chat message (added in 1.1).
+    /// Player chat message (added in 1.1; cancellable since 1.5).
     Chat {
         player: Player,
         message: String,
@@ -328,6 +330,93 @@ pub enum Event {
         id: String,
         reason: String,
     },
+    /// Client requested the server list status (added in 1.5).
+    ServerList {
+        address: String,
+        protocol: i32,
+        host: String,
+    },
+}
+
+/// Cancellation value for [`Response::cancel`] (`switch` and `chat` events).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Cancel {
+    Bool(bool),
+    Message(String),
+}
+
+/// Optional status fields returned for a `server_list` event (added in 1.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerListResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub players: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_protocol: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favicon: Option<String>,
+}
+
+impl ServerListResponse {
+    /// Creates an empty [`ServerListResponse`] (all fields unset).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the MOTD (`&` color codes and `\n` for the second line).
+    pub fn motd(mut self, motd: impl Into<String>) -> Self {
+        self.motd = Some(motd.into());
+        self
+    }
+
+    /// Overrides the reported online player count.
+    pub fn online(mut self, online: usize) -> Self {
+        self.online = Some(online);
+        self
+    }
+
+    /// Overrides the reported maximum player count.
+    pub fn max(mut self, max: usize) -> Self {
+        self.max = Some(max);
+        self
+    }
+
+    /// Replaces the player hover sample lines (up to 20 lines, `&` color codes).
+    pub fn players<I, S>(mut self, lines: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.players = Some(lines.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Overrides the version string shown by the client (for example `"&cMaintenance"`).
+    pub fn version_name(mut self, name: impl Into<String>) -> Self {
+        self.version_name = Some(name.into());
+        self
+    }
+
+    /// Overrides the protocol number (`-1` marks the version incompatible / red).
+    pub fn version_protocol(mut self, protocol: i32) -> Self {
+        self.version_protocol = Some(protocol);
+        self
+    }
+
+    /// Sets the server icon (`"data:image/png;base64,..."`, up to 64 KiB).
+    pub fn favicon(mut self, favicon: impl Into<String>) -> Self {
+        self.favicon = Some(favicon.into());
+        self
+    }
 }
 
 /// Optional response returned from `sweep_event`.
@@ -341,7 +430,7 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancel: Option<String>,
+    pub cancel: Option<Cancel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,6 +439,8 @@ pub struct Response {
     pub reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestions: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub server_list: ServerListResponse,
 }
 
 impl Response {
@@ -373,9 +464,19 @@ impl Response {
         Self::new().with_server(name)
     }
 
-    /// Cancels a `switch` event and sends `message` to the player.
+    /// Cancels a `switch` (or `chat`) event and sends `message` to the player.
     pub fn cancel(message: impl Into<String>) -> Self {
         Self::new().with_cancel(message)
+    }
+
+    /// Cancels a `chat` event silently (`{"cancel": true}`, added in 1.5).
+    pub fn cancel_chat() -> Self {
+        Self::new().with_cancel_chat()
+    }
+
+    /// Cancels a `chat` event and sends `message` to the sender (`{"cancel": "..."}`, added in 1.5).
+    pub fn cancel_chat_with(message: impl Into<String>) -> Self {
+        Self::new().with_cancel_chat_with(message)
     }
 
     /// Overrides the fallback server for a `kicked` event.
@@ -402,6 +503,11 @@ impl Response {
         Self::new().with_suggestions(items)
     }
 
+    /// Answers a `server_list` event with custom status fields (added in 1.5).
+    pub fn server_list(response: ServerListResponse) -> Self {
+        Self::new().with_server_list(response)
+    }
+
     /// Sets the `deny` field on this response.
     pub fn with_deny(mut self, message: impl Into<String>) -> Self {
         self.deny = Some(message.into());
@@ -420,9 +526,21 @@ impl Response {
         self
     }
 
-    /// Sets the `cancel` field on this response.
+    /// Sets the `cancel` field on this response to a message.
     pub fn with_cancel(mut self, message: impl Into<String>) -> Self {
-        self.cancel = Some(message.into());
+        self.cancel = Some(Cancel::Message(message.into()));
+        self
+    }
+
+    /// Sets `cancel: true` on this response (added in 1.5).
+    pub fn with_cancel_chat(mut self) -> Self {
+        self.cancel = Some(Cancel::Bool(true));
+        self
+    }
+
+    /// Sets `cancel` to `message` on this response (added in 1.5).
+    pub fn with_cancel_chat_with(mut self, message: impl Into<String>) -> Self {
+        self.cancel = Some(Cancel::Message(message.into()));
         self
     }
 
@@ -451,6 +569,12 @@ impl Response {
         S: Into<String>,
     {
         self.suggestions = Some(items.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Sets the `server_list` status fields on this response (added in 1.5).
+    pub fn with_server_list(mut self, response: ServerListResponse) -> Self {
+        self.server_list = response;
         self
     }
 }

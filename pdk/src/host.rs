@@ -483,6 +483,92 @@ pub fn login_decision(player: &str, deny: Option<&str>) -> Result<bool, Error> {
     parse_ok(val)
 }
 
+// ---------------------------------------------------------------- added in 1.5
+
+/// Target filters for [`message_with`] (`"player": "*"`, added in 1.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MessageFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+}
+
+impl MessageFilter {
+    /// Creates an empty filter (targets every online player).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restricts delivery to players currently on `server`.
+    pub fn server(mut self, server: impl Into<String>) -> Self {
+        self.server = Some(server.into());
+        self
+    }
+
+    /// Restricts delivery to players holding `permission`.
+    pub fn permission(mut self, permission: impl Into<String>) -> Self {
+        self.permission = Some(permission.into());
+        self
+    }
+}
+
+#[derive(Serialize)]
+struct FilteredMessageRequest<'a> {
+    op: &'static str,
+    player: &'static str,
+    text: &'a str,
+    #[serde(flatten)]
+    filter: &'a MessageFilter,
+}
+
+fn message_with_request(text: &str, filter: &MessageFilter) -> Result<Value, Error> {
+    Ok(serde_json::to_value(FilteredMessageRequest {
+        op: "message",
+        player: "*",
+        text,
+        filter,
+    })?)
+}
+
+fn parse_sent(val: Value) -> Result<usize, Error> {
+    check_host_error(&val)?;
+    if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(Error::UnexpectedResponse(
+            "object with `ok: true` and `sent` count",
+        ));
+    }
+    let sent = val
+        .get("sent")
+        .and_then(Value::as_u64)
+        .ok_or(Error::UnexpectedResponse(
+            "object with integer `sent` field",
+        ))?;
+    usize::try_from(sent).map_err(|_| Error::UnexpectedResponse("`sent` count fits in usize"))
+}
+
+/// Broadcasts `text` (`&` color codes) to all players matching `filter` (added in 1.5).
+///
+/// Returns the number of players who received the message (`sent`).
+pub fn message_with(text: &str, filter: &MessageFilter) -> Result<usize, Error> {
+    let payload = message_with_request(text, filter)?;
+    parse_sent(host_call(&payload)?)
+}
+
+/// Broadcasts `text` (`&` color codes) to every player currently on `server` (added in 1.5).
+///
+/// Returns the number of players who received the message (`sent`).
+pub fn message_server(server: &str, text: &str) -> Result<usize, Error> {
+    message_with(text, &MessageFilter::new().server(server))
+}
+
+/// Broadcasts `text` (`&` color codes) to every online player holding `permission` (added in 1.5).
+///
+/// Returns the number of players who received the message (`sent`).
+pub fn message_permission(permission: &str, text: &str) -> Result<usize, Error> {
+    message_with(text, &MessageFilter::new().permission(permission))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,5 +770,62 @@ mod tests {
 
         assert!(parse_ok(json!({ "ok": true })).unwrap());
         assert!(!parse_ok(json!({ "ok": false })).unwrap());
+    }
+
+    #[test]
+    fn v1_5_filtered_message_requests_and_responses() {
+        assert_eq!(
+            message_with_request("&aHi", &MessageFilter::new()).unwrap(),
+            json!({
+                "op": "message",
+                "player": "*",
+                "text": "&aHi"
+            })
+        );
+        assert_eq!(
+            message_with_request("&aHi", &MessageFilter::new().server("lobby")).unwrap(),
+            json!({
+                "op": "message",
+                "player": "*",
+                "text": "&aHi",
+                "server": "lobby"
+            })
+        );
+        assert_eq!(
+            message_with_request("&bStaff", &MessageFilter::new().permission("chat.staff"))
+                .unwrap(),
+            json!({
+                "op": "message",
+                "player": "*",
+                "text": "&bStaff",
+                "permission": "chat.staff"
+            })
+        );
+        assert_eq!(
+            message_with_request(
+                "&eAlert",
+                &MessageFilter::new()
+                    .server("lobby")
+                    .permission("chat.staff")
+            )
+            .unwrap(),
+            json!({
+                "op": "message",
+                "player": "*",
+                "text": "&eAlert",
+                "server": "lobby",
+                "permission": "chat.staff"
+            })
+        );
+
+        assert_eq!(parse_sent(json!({ "ok": true, "sent": 4 })).unwrap(), 4);
+        assert!(matches!(
+            parse_sent(json!({ "error": "bad filter" })),
+            Err(Error::Host(msg)) if msg == "bad filter"
+        ));
+        assert!(matches!(
+            parse_sent(json!({ "ok": true })),
+            Err(Error::UnexpectedResponse(_))
+        ));
     }
 }

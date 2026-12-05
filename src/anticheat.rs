@@ -46,10 +46,16 @@ pub struct AntiCheatConfig {
     pub fly: bool,
     /// Detect spoofed `on_ground = true` while falling.
     pub nofall: bool,
-    /// Detect horizontal movement exceeding `max_horizontal_speed` blocks/tick outside grace.
+    /// Detect horizontal movement exceeding `max_horizontal_speed` blocks/tick or sustained high speed outside grace.
     pub speed: bool,
-    /// Generous horizontal speed limit in blocks per movement packet.
+    /// Single-tick horizontal speed limit in blocks per movement packet.
     pub max_horizontal_speed: f64,
+    /// Detect sudden client-side teleports (ClickTP) without a server teleport.
+    pub click_tp: bool,
+    /// Maximum 3D distance (blocks) allowed in a single movement packet outside grace.
+    pub max_teleport_distance: f64,
+    /// Detect Blink (withholding movement packets then bursting position updates).
+    pub blink: bool,
     /// Detect sustained movement packet rates exceeding `max_packets_per_sec`.
     pub timer: bool,
     /// Maximum allowed movement packets within a 1-second sliding window.
@@ -71,7 +77,10 @@ impl Default for AntiCheatConfig {
             fly: true,
             nofall: true,
             speed: true,
-            max_horizontal_speed: 1.25,
+            max_horizontal_speed: 0.95,
+            click_tp: true,
+            max_teleport_distance: 4.0,
+            blink: true,
             timer: true,
             max_packets_per_sec: 26,
         }
@@ -91,6 +100,9 @@ impl AntiCheatConfig {
         }
         if !self.max_horizontal_speed.is_finite() || self.max_horizontal_speed <= 0.0 {
             bail!("anticheat.max_horizontal_speed must be a positive finite number");
+        }
+        if !self.max_teleport_distance.is_finite() || self.max_teleport_distance <= 0.0 {
+            bail!("anticheat.max_teleport_distance must be a positive finite number");
         }
         if self.max_packets_per_sec == 0 {
             bail!("anticheat.max_packets_per_sec must be at least 1");
@@ -290,6 +302,11 @@ pub struct AntiCheatState {
     air_ticks: u32,
     hover_ticks: u32,
     nofall_ticks: u32,
+    speed_ticks: u32,
+    last_move_at: Option<Instant>,
+    blink_burst_start: Option<Instant>,
+    blink_burst_packets: u32,
+    blink_burst_dist: f64,
     flying_allowed: bool,
     gamemode: u8,
     grace_until: Option<Instant>,
@@ -315,6 +332,11 @@ impl AntiCheatState {
             air_ticks: 0,
             hover_ticks: 0,
             nofall_ticks: 0,
+            speed_ticks: 0,
+            last_move_at: None,
+            blink_burst_start: None,
+            blink_burst_packets: 0,
+            blink_burst_dist: 0.0,
             flying_allowed: false,
             gamemode: 0,
             grace_until: Some(now + JOIN_GRACE),
@@ -341,6 +363,11 @@ impl AntiCheatState {
         self.air_ticks = 0;
         self.hover_ticks = 0;
         self.nofall_ticks = 0;
+        self.speed_ticks = 0;
+        self.last_move_at = None;
+        self.blink_burst_start = None;
+        self.blink_burst_packets = 0;
+        self.blink_burst_dist = 0.0;
         self.pending_teleports = 0;
         self.move_timestamps.clear();
         self.timer_cooldown_until = None;
@@ -507,6 +534,8 @@ impl AntiCheatState {
         let prev_on_ground = self.on_ground;
         let Some((x, y, z)) = mv.pos else {
             self.on_ground = mv.on_ground;
+            self.last_move_at = Some(now);
+            self.speed_ticks = self.speed_ticks.saturating_sub(1);
             if in_grace || self.is_exempt_flight() || mv.on_ground {
                 self.air_ticks = 0;
                 self.hover_ticks = 0;
@@ -539,6 +568,7 @@ impl AntiCheatState {
         let Some((px, py, pz)) = self.last_pos else {
             self.last_pos = Some((x, y, z));
             self.on_ground = mv.on_ground;
+            self.last_move_at = Some(now);
             return None;
         };
 
@@ -549,6 +579,11 @@ impl AntiCheatState {
             self.air_ticks = 0;
             self.hover_ticks = 0;
             self.nofall_ticks = 0;
+            self.speed_ticks = 0;
+            self.last_move_at = Some(now);
+            self.blink_burst_start = None;
+            self.blink_burst_packets = 0;
+            self.blink_burst_dist = 0.0;
             return None;
         }
 
@@ -556,6 +591,57 @@ impl AntiCheatState {
         let dy = y - py;
         let dz = z - pz;
         let horiz = (dx * dx + dz * dz).sqrt();
+        let dist_3d = (dx * dx + dy * dy + dz * dz).sqrt();
+
+        // 2b. ClickTP check: sudden large 3D teleport without a server teleport.
+        if cfg.click_tp && dist_3d > cfg.max_teleport_distance {
+            self.last_move_at = Some(now);
+            return Some(self.flag(
+                cfg,
+                "clicktp",
+                format!(
+                    "dist={dist_3d:.2} max={:.2} (dx={dx:.2}, dy={dy:.2}, dz={dz:.2})",
+                    cfg.max_teleport_distance
+                ),
+                5,
+            ));
+        }
+
+        // 2c. Blink check: silence gap (>= 600ms) followed by a rapid movement burst covering > 3 blocks.
+        if cfg.blink {
+            if let Some(prev_at) = self.last_move_at {
+                let gap = now.saturating_duration_since(prev_at);
+                if gap >= Duration::from_millis(600) {
+                    self.blink_burst_start = Some(now);
+                    self.blink_burst_packets = 1;
+                    self.blink_burst_dist = horiz;
+                } else if let Some(burst_start) = self.blink_burst_start {
+                    if now.saturating_duration_since(burst_start) <= Duration::from_millis(250) {
+                        self.blink_burst_packets = self.blink_burst_packets.saturating_add(1);
+                        self.blink_burst_dist += horiz;
+                        if self.blink_burst_packets >= 6 && self.blink_burst_dist > 3.0 {
+                            let pkts = self.blink_burst_packets;
+                            let dist = self.blink_burst_dist;
+                            self.blink_burst_start = None;
+                            self.blink_burst_packets = 0;
+                            self.blink_burst_dist = 0.0;
+                            self.last_move_at = Some(now);
+                            return Some(self.flag(
+                                cfg,
+                                "blink",
+                                format!("burst={pkts} packets dist={dist:.2}b in <=250ms"),
+                                4,
+                            ));
+                        }
+                    } else {
+                        self.blink_burst_start = None;
+                        self.blink_burst_packets = 0;
+                        self.blink_burst_dist = 0.0;
+                    }
+                }
+            }
+            self.last_move_at = Some(now);
+        }
 
         // 3. NoFall check: spoofed on_ground = true while falling.
         if cfg.nofall {
@@ -596,14 +682,29 @@ impl AntiCheatState {
             }
         }
 
-        // 4. Speed check: blatant horizontal speed / blink.
-        if cfg.speed && horiz > cfg.max_horizontal_speed {
-            return Some(self.flag(
-                cfg,
-                "speed",
-                format!("horiz={horiz:.2} max={:.2}", cfg.max_horizontal_speed),
-                2,
-            ));
+        // 4. Speed check: single-tick spike or sustained high horizontal speed (bhop/strafe).
+        if cfg.speed {
+            if horiz > cfg.max_horizontal_speed {
+                return Some(self.flag(
+                    cfg,
+                    "speed",
+                    format!("horiz={horiz:.2} max={:.2}", cfg.max_horizontal_speed),
+                    2,
+                ));
+            }
+            if horiz > 0.62 {
+                self.speed_ticks = self.speed_ticks.saturating_add(1);
+                if self.speed_ticks >= 8 {
+                    return Some(self.flag(
+                        cfg,
+                        "speed",
+                        format!("sustained horiz={horiz:.2} ticks={}", self.speed_ticks),
+                        2,
+                    ));
+                }
+            } else {
+                self.speed_ticks = self.speed_ticks.saturating_sub(1);
+            }
         }
 
         // 5. Fly check: sustained airborne hovering, climbing, anti-kick bobbing, or ground-spoofed vertical climb.
@@ -1166,5 +1267,100 @@ mod tests {
             )
             .expect("ground-spoofed climb should flag fly");
         assert_eq!(v.check, "fly");
+    }
+
+    #[test]
+    fn flags_sustained_speed_clicktp_and_blink() {
+        let cfg = enabled_cfg();
+        let base = Instant::now();
+        let after_grace = base + Duration::from_secs(5);
+
+        // 1. Sustained speed hack (0.70 blocks/tick, below single-tick 0.95 spike)
+        let mut ac = AntiCheatState::new(base);
+        let mut x = 0.0;
+        let mut flagged = false;
+        for i in 0..12u64 {
+            let t = after_grace + Duration::from_millis(50 * i);
+            x += 0.70;
+            if let Some(v) = ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((x, 64.0, 0.0)),
+                    rot: None,
+                    on_ground: true,
+                },
+                t,
+            ) {
+                assert_eq!(v.check, "speed");
+                flagged = true;
+                break;
+            }
+        }
+        assert!(flagged, "sustained 0.70 b/tick speed should flag speed");
+
+        // 2. ClickTP (10 blocks in 1 tick without server teleport)
+        let mut ac = AntiCheatState::new(base);
+        assert!(
+            ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: None,
+                    on_ground: true,
+                },
+                after_grace,
+            )
+            .is_none()
+        );
+        let v = ac
+            .check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((10.0, 64.0, 0.0)),
+                    rot: None,
+                    on_ground: true,
+                },
+                after_grace + Duration::from_millis(50),
+            )
+            .expect("10-block single-tick jump should flag clicktp");
+        assert_eq!(v.check, "clicktp");
+
+        // 3. Blink (1s silence gap followed by rapid burst covering > 3 blocks)
+        let mut ac = AntiCheatState::new(base);
+        assert!(
+            ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: None,
+                    on_ground: true,
+                },
+                after_grace,
+            )
+            .is_none()
+        );
+        let after_gap = after_grace + Duration::from_secs(1);
+        let mut bx = 0.0;
+        let mut blink_flagged = false;
+        for i in 0..12u64 {
+            bx += 0.35;
+            if let Some(v) = ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((bx, 64.0, 0.0)),
+                    rot: None,
+                    on_ground: true,
+                },
+                after_gap + Duration::from_millis(5 * i),
+            ) {
+                assert_eq!(v.check, "blink");
+                blink_flagged = true;
+                break;
+            }
+        }
+        assert!(
+            blink_flagged,
+            "1s gap + rapid distance burst should flag blink"
+        );
     }
 }

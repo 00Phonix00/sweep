@@ -2,10 +2,10 @@
 
 mod helpers;
 
-mod login;
-mod switching;
 mod admin_perms;
 mod limbo_ping;
+mod login;
 mod plugins_core;
 mod plugins_hud_ui;
 mod plugins_lifecycle;
+mod switching;

@@ -1506,14 +1506,20 @@ async fn plugins_1_8_disable_lifecycle_events() {
 
     proxy.load_plugin_file("life.wasm").await.unwrap();
     assert_eq!(
-        proxy.call("life", &serde_json::json!({"op": "data_get", "key": "last_event"})),
+        proxy.call(
+            "life",
+            &serde_json::json!({"op": "data_get", "key": "last_event"})
+        ),
         serde_json::Value::Null
     );
 
     // Reload delivers disable(reason="reload") to the old instance before swap.
     proxy.reload_plugin_by_name("life").await.unwrap();
     let reload_ev = proxy
-        .call("life", &serde_json::json!({"op": "data_get", "key": "last_event"}))
+        .call(
+            "life",
+            &serde_json::json!({"op": "data_get", "key": "last_event"}),
+        )
         .as_str()
         .unwrap()
         .to_string();
@@ -1523,7 +1529,10 @@ async fn plugins_1_8_disable_lifecycle_events() {
     // Unload delivers disable(reason="unload") before removal.
     proxy.unload_plugin("life").await.unwrap();
     let unload_ev = proxy
-        .call("life", &serde_json::json!({"op": "data_get", "key": "last_event"}))
+        .call(
+            "life",
+            &serde_json::json!({"op": "data_get", "key": "last_event"}),
+        )
         .as_str()
         .unwrap()
         .to_string();
@@ -1537,7 +1546,10 @@ async fn plugins_1_8_disable_lifecycle_events() {
     );
     proxy.dispatch_shutdown_disable();
     let shutdown_ev = proxy
-        .call("life", &serde_json::json!({"op": "data_get", "key": "last_event"}))
+        .call(
+            "life",
+            &serde_json::json!({"op": "data_get", "key": "last_event"}),
+        )
         .as_str()
         .unwrap()
         .to_string();
@@ -1553,7 +1565,10 @@ async fn plugins_1_8_disable_lifecycle_events() {
     );
     proxy.dispatch_shutdown_disable();
     assert_eq!(
-        proxy.call("life", &serde_json::json!({"op": "data_get", "key": "last_event"})),
+        proxy.call(
+            "life",
+            &serde_json::json!({"op": "data_get", "key": "last_event"})
+        ),
         serde_json::Value::Null
     );
 }
@@ -1867,7 +1882,11 @@ async fn plugins_1_8_player_command_cancellable() {
     );
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("cmdguard.wasm", &wat::parse_str(&src).unwrap(), proxy.as_ref())
+        .load_bytes(
+            "cmdguard.wasm",
+            &wat::parse_str(&src).unwrap(),
+            proxy.as_ref(),
+        )
         .unwrap();
     proxy.set_plugins(plugins);
 
@@ -1879,7 +1898,10 @@ async fn plugins_1_8_player_command_cancellable() {
     command(&mut c, "server").await;
     let _list_msg = expect(&mut c, ids.play_cb_system_chat).await;
     assert_eq!(
-        proxy.call("cmdguard", &serde_json::json!({"op": "data_get", "key": "last_cmd"})),
+        proxy.call(
+            "cmdguard",
+            &serde_json::json!({"op": "data_get", "key": "last_cmd"})
+        ),
         serde_json::Value::Null
     );
 
@@ -1888,7 +1910,10 @@ async fn plugins_1_8_player_command_cancellable() {
     let cancel_msg = expect(&mut c, ids.play_cb_system_chat).await;
     assert!(contains(&cancel_msg.data, "Command blocked!"));
     assert_eq!(
-        proxy.call("cmdguard", &serde_json::json!({"op": "data_get", "key": "last_cmd"})),
+        proxy.call(
+            "cmdguard",
+            &serde_json::json!({"op": "data_get", "key": "last_cmd"})
+        ),
         serde_json::json!("seen")
     );
 
@@ -2142,4 +2167,3 @@ async fn plugins_1_8_permissions_mutation_host_ops() {
         serde_json::json!(false)
     );
 }
-

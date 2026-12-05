@@ -536,9 +536,7 @@ impl Plugins {
     pub fn find_by_name_or_file(&self, query: &str) -> Option<PluginInfo> {
         self.plugins
             .iter()
-            .find(|p| {
-                p.name.eq_ignore_ascii_case(query) || p.file_name.eq_ignore_ascii_case(query)
-            })
+            .find(|p| p.name.eq_ignore_ascii_case(query) || p.file_name.eq_ignore_ascii_case(query))
             .map(|p| p.info())
     }
 
@@ -2679,7 +2677,8 @@ mod tests {
         let sub = echo_event_wat(
             r#"{"abi":1,"name":"sub","version":"1.0","events":["disable","server_status","player_command"]}"#,
         );
-        let unsub = echo_event_wat(r#"{"abi":1,"name":"unsub","version":"1.0","events":["login"]}"#);
+        let unsub =
+            echo_event_wat(r#"{"abi":1,"name":"unsub","version":"1.0","events":["login"]}"#);
         plugins.load_bytes("a.wasm", &sub, &host).unwrap();
         plugins.load_bytes("b.wasm", &unsub, &host).unwrap();
 
@@ -2773,10 +2772,7 @@ mod tests {
             r#"{"abi":1,"name":"p_yes","version":"1.0","permissions":true}"#,
             None,
         );
-        let without_perm = simple_plugin_wat(
-            r#"{"abi":1,"name":"p_no","version":"1.0"}"#,
-            None,
-        );
+        let without_perm = simple_plugin_wat(r#"{"abi":1,"name":"p_no","version":"1.0"}"#, None);
         plugins.load_bytes("a.wasm", &with_perm, &host).unwrap();
         plugins.load_bytes("b.wasm", &without_perm, &host).unwrap();
 

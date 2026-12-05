@@ -326,7 +326,10 @@ async fn proxy_protocol_trusted_selectively_parses_headers() {
     )
     .await;
     assert_eq!(srv2, "a");
-    assert_eq!(next_event(&mut ev2).await, "a:forwarded:Tester@203.0.113.42");
+    assert_eq!(
+        next_event(&mut ev2).await,
+        "a:forwarded:Tester@203.0.113.42"
+    );
     assert_eq!(next_event(&mut ev2).await, "a:client_info:[1, 2, 3]");
     drop(c2);
     assert_eq!(next_event(&mut ev2).await, "a:closed");
@@ -1077,4 +1080,3 @@ async fn floodgate_java_player_gets_bedrock_null() {
     let obj = login_ev["player"].as_object().unwrap();
     assert_eq!(obj.get("bedrock"), Some(&serde_json::Value::Null));
 }
-

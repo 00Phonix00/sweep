@@ -2133,7 +2133,13 @@ mod tests {
         // Group permission check is rejected.
         let bad_group = perm_command(
             &perms,
-            &["group", "staff", "permission", "check", "sweep.command.kick"],
+            &[
+                "group",
+                "staff",
+                "permission",
+                "check",
+                "sweep.command.kick",
+            ],
         )
         .await;
         assert!(bad_group[0].starts_with("Error: "));
@@ -2178,6 +2184,9 @@ mod tests {
         // `perm sync` immediately reloads from SQL storage.
         let out = perm_command(&perms, &["sync"]).await;
         assert_eq!(out, vec!["Synced permissions from storage."]);
-        assert_eq!(perms.check(uuid, "sweep.command.kick", None), Tristate::True);
+        assert_eq!(
+            perms.check(uuid, "sweep.command.kick", None),
+            Tristate::True
+        );
     }
 }

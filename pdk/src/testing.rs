@@ -44,10 +44,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::Plugin;
 use crate::abi::{Error, LogLevel};
 use crate::host::ProxyInfo;
 use crate::types::{Event, Manifest, Player, Response, ServerInfo};
-use crate::Plugin;
 
 type CustomHandler = Box<dyn FnMut(&Value) -> Option<Value>>;
 
@@ -177,11 +177,7 @@ impl MockHost {
     }
 
     /// Seeds a serializable value in the plugin's persistent data store.
-    pub fn with_data_serialized<T: Serialize>(
-        self,
-        key: impl Into<String>,
-        value: &T,
-    ) -> Self {
+    pub fn with_data_serialized<T: Serialize>(self, key: impl Into<String>, value: &T) -> Self {
         let json_val = serde_json::to_value(value).expect("serialize mock data value");
         self.with_data(key, json_val)
     }
@@ -210,10 +206,8 @@ impl MockHost {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.console_outputs.insert(
-            command.into(),
-            lines.into_iter().map(Into::into).collect(),
-        );
+        self.console_outputs
+            .insert(command.into(), lines.into_iter().map(Into::into).collect());
         self
     }
 
@@ -358,7 +352,9 @@ impl MockHost {
 
     fn player_has_permission(&self, name_or_uuid: &str, permission: &str) -> bool {
         let key_lower = name_or_uuid.to_ascii_lowercase();
-        if self.permissions.contains(&(key_lower.clone(), permission.to_owned()))
+        if self
+            .permissions
+            .contains(&(key_lower.clone(), permission.to_owned()))
             || self.permissions.contains(&(key_lower, "*".to_owned()))
         {
             return true;
@@ -367,9 +363,13 @@ impl MockHost {
             let p = &self.players[idx];
             let by_name = p.name.to_ascii_lowercase();
             let by_uuid = p.uuid.to_ascii_lowercase();
-            return self.permissions.contains(&(by_name.clone(), permission.to_owned()))
+            return self
+                .permissions
+                .contains(&(by_name.clone(), permission.to_owned()))
                 || self.permissions.contains(&(by_name, "*".to_owned()))
-                || self.permissions.contains(&(by_uuid.clone(), permission.to_owned()))
+                || self
+                    .permissions
+                    .contains(&(by_uuid.clone(), permission.to_owned()))
                 || self.permissions.contains(&(by_uuid, "*".to_owned()));
         }
         false
@@ -394,9 +394,7 @@ impl MockHost {
             "player" => {
                 let target = request.get("name").and_then(Value::as_str).unwrap_or("");
                 match self.find_player_index(target) {
-                    Some(idx) => {
-                        serde_json::to_value(&self.players[idx]).unwrap_or(Value::Null)
-                    }
+                    Some(idx) => serde_json::to_value(&self.players[idx]).unwrap_or(Value::Null),
                     None => Value::Null,
                 }
             }
@@ -409,10 +407,7 @@ impl MockHost {
                     let sent = self
                         .players
                         .iter()
-                        .filter(|p| {
-                            server_filter
-                                .is_none_or(|s| p.server.as_deref() == Some(s))
-                        })
+                        .filter(|p| server_filter.is_none_or(|s| p.server.as_deref() == Some(s)))
                         .filter(|p| {
                             perm_filter.is_none_or(|perm| self.player_has_permission(&p.name, perm))
                         })
@@ -438,7 +433,10 @@ impl MockHost {
             }
             "has_permission" => {
                 let target = request.get("player").and_then(Value::as_str).unwrap_or("");
-                let perm = request.get("permission").and_then(Value::as_str).unwrap_or("");
+                let perm = request
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 Value::Bool(self.player_has_permission(target, perm))
             }
             "data_get" => {
@@ -475,7 +473,10 @@ impl MockHost {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let value = request.get("value").and_then(Value::as_bool).unwrap_or(true);
+                let value = request
+                    .get("value")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 if value {
                     self.permissions.insert((target, perm));
                 } else {
@@ -526,15 +527,12 @@ impl MockHost {
                 json!({ "ok": true, "removed": removed })
             }
             "schedule" | "cancel" | "login_decision" | "hud_settings" | "tab_global"
-            | "gui_open" | "gui_set" | "gui_close" | "npc_create" | "npc_update"
-            | "npc_remove" => json!({ "ok": true }),
+            | "gui_open" | "gui_set" | "gui_close" | "npc_create" | "npc_update" | "npc_remove" => {
+                json!({ "ok": true })
+            }
             "console" => {
                 let cmd = request.get("command").and_then(Value::as_str).unwrap_or("");
-                let lines = self
-                    .console_outputs
-                    .get(cmd)
-                    .cloned()
-                    .unwrap_or_default();
+                let lines = self.console_outputs.get(cmd).cloned().unwrap_or_default();
                 json!({ "lines": lines })
             }
             "proxy" => match &self.proxy_info {
@@ -711,10 +709,7 @@ mod tests {
             host.messages(),
             vec![("Notch".to_owned(), "&aWelcome, Notch! Visit #1".to_owned())]
         );
-        assert_eq!(
-            host.logs(),
-            &[(LogLevel::Info, "greeted Notch".to_owned())]
-        );
+        assert_eq!(host.logs(), &[(LogLevel::Info, "greeted Notch".to_owned())]);
 
         // 2. /hub sends player to lobby and updates mock player's server.
         host.clear_recorded();
@@ -798,7 +793,9 @@ mod tests {
             assert_eq!(
                 message_with(
                     "combo",
-                    &MessageFilter::new().server("survival").permission("staff.chat")
+                    &MessageFilter::new()
+                        .server("survival")
+                        .permission("staff.chat")
                 )
                 .unwrap(),
                 1

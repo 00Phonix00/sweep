@@ -558,10 +558,8 @@ mod tests {
     #[test]
     fn wildcard_forced_hosts_matching() {
         let mut cfg: Config = toml::from_str(&template()).unwrap();
-        cfg.servers
-            .insert("vip".into(), "127.0.0.1:30068".into());
-        cfg.servers
-            .insert("eu".into(), "127.0.0.1:30069".into());
+        cfg.servers.insert("vip".into(), "127.0.0.1:30068".into());
+        cfg.servers.insert("eu".into(), "127.0.0.1:30069".into());
         cfg.forced_hosts
             .insert("*.Example.COM.".into(), vec!["survival".into()]);
         cfg.forced_hosts
@@ -577,10 +575,7 @@ mod tests {
         // Single-level and multi-level subdomains match wildcard.
         assert_eq!(cfg.servers_for("play.example.com"), ["survival", "lobby"]);
         assert_eq!(cfg.servers_for("PLAY.EXAMPLE.COM"), ["survival", "lobby"]);
-        assert_eq!(
-            cfg.servers_for("a.b.example.com"),
-            ["survival", "lobby"]
-        );
+        assert_eq!(cfg.servers_for("a.b.example.com"), ["survival", "lobby"]);
 
         // More specific wildcard wins over broader wildcard.
         assert_eq!(cfg.servers_for("s1.eu.example.com"), ["eu", "lobby"]);

@@ -61,7 +61,10 @@ pub(super) fn contains(hay: &[u8], needle: &str) -> bool {
 }
 
 /// A fake Paper backend with velocity forwarding. Reports what it sees on `events`.
-pub(super) async fn fake_backend(name: &'static str, events: mpsc::UnboundedSender<String>) -> String {
+pub(super) async fn fake_backend(
+    name: &'static str,
+    events: mpsc::UnboundedSender<String>,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(async move {
@@ -628,7 +631,11 @@ pub(super) async fn wait_for_data(proxy: &Proxy, plugin: &str, key: &str) -> ser
     panic!("timed out waiting for plugin `{plugin}` data key `{key}`");
 }
 
-pub(super) fn wat_login_hold_plugin(name: &str, hold_ms: u64, decision_req: Option<&str>) -> Vec<u8> {
+pub(super) fn wat_login_hold_plugin(
+    name: &str,
+    hold_ms: u64,
+    decision_req: Option<&str>,
+) -> Vec<u8> {
     let manifest =
         format!(r#"{{"abi":1,"name":"{name}","version":"1.3.0","events":["login","timer"]}}"#);
     let hold_resp = format!(r#"{{"hold":{hold_ms}}}"#);
@@ -961,7 +968,11 @@ pub(super) async fn join_proto(proxy: std::net::SocketAddr, name: &str, proto: i
     c
 }
 
-pub(super) async fn status_ping(addr: std::net::SocketAddr, proto: i32, host: &str) -> serde_json::Value {
+pub(super) async fn status_ping(
+    addr: std::net::SocketAddr,
+    proto: i32,
+    host: &str,
+) -> serde_json::Value {
     let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
     let mut w = Writer::new();
     w.varint(proto).string(host).u16(25565).varint(1);
@@ -1193,4 +1204,3 @@ pub(super) fn wat_static_plugin(
     );
     wat::parse_str(&src).expect("valid wat")
 }
-

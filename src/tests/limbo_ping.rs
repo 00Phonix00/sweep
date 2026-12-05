@@ -1339,7 +1339,10 @@ async fn limbo_auto_reconnect_stagger_and_manual_limbo_respected() {
 
     // ManualPlayer must remain in limbo and not be reconnected.
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(ev.try_recv().is_err(), "manual limbo player was reconnected");
+    assert!(
+        ev.try_recv().is_err(),
+        "manual limbo player was reconnected"
+    );
     let p_manual = proxy.call(
         "test",
         &serde_json::json!({"op": "player", "name": "ManualPlayer"}),
@@ -1391,4 +1394,3 @@ async fn limbo_auto_reconnect_disabled_by_config() {
     );
     assert_eq!(p["server"], "limbo");
 }
-

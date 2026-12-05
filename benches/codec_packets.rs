@@ -41,9 +41,7 @@ impl BenchConfig {
     }
 
     fn matches(&self, name: &str) -> bool {
-        self.filter
-            .as_deref()
-            .is_none_or(|f| name.contains(f))
+        self.filter.as_deref().is_none_or(|f| name.contains(f))
     }
 
     fn scale(&self, iters: usize) -> usize {
@@ -69,7 +67,10 @@ fn print_result(name: &str, iters: usize, elapsed: Duration, bytes_per_op: Optio
     let ns_per_op = (secs * 1e9) / iters as f64;
     let ops_per_sec = iters as f64 / secs;
     let mib_s = match bytes_per_op {
-        Some(b) => format!("{:.1}", (b as f64 * iters as f64) / (1024.0 * 1024.0) / secs),
+        Some(b) => format!(
+            "{:.1}",
+            (b as f64 * iters as f64) / (1024.0 * 1024.0) / secs
+        ),
         None => "-".to_string(),
     };
     println!(
@@ -167,11 +168,7 @@ async fn loopback_pair(compression_threshold: i32) -> (Conn, Conn) {
     (a, b)
 }
 
-async fn bench_relay_mode(
-    payload_size: usize,
-    iters: usize,
-    passthrough: bool,
-) -> Duration {
+async fn bench_relay_mode(payload_size: usize, iters: usize, passthrough: bool) -> Duration {
     let pp = play_packets(774).expect("protocol 774 table");
     let chunk_id = pp.cb_map_chunk.expect("cb_map_chunk");
     let pkt = Packet::new(chunk_id, pseudo_chunk_payload(payload_size, 12, -34));
@@ -296,7 +293,9 @@ fn bench_codec_relay(cfg: &BenchConfig, rt: &Runtime) {
 }
 
 fn bench_packets_and_entity_rewrite(cfg: &BenchConfig, rt: &Runtime) {
-    print_header("cb_map_chunk Header Peek & Entity-ID Rewriting (src/packets.rs, src/seamless.rs)");
+    print_header(
+        "cb_map_chunk Header Peek & Entity-ID Rewriting (src/packets.rs, src/seamless.rs)",
+    );
 
     rt.block_on(bench_chunk_peek_vs_decode(cfg));
 

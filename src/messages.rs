@@ -407,8 +407,8 @@ pub fn command_lines(lines: &[String]) -> Text {
 /// Converts `&0`-`&f` colors, `&#RRGGBB` hex RGB colors, `&l`/`&o`/`&n`/`&m`/`&k`
 /// formatting codes, and `&r` reset into [`Text`] spans.
 pub fn legacy(text: &str) -> Text {
-    use std::borrow::Cow;
     use crate::component::style;
+    use std::borrow::Cow;
 
     let mut out = Text::new();
     let mut color: Cow<'static, str> = Cow::Borrowed(WHITE);
@@ -495,7 +495,8 @@ pub fn strip_legacy(text: &str) -> String {
             if next == '#' {
                 let mut lookahead = chars.clone();
                 lookahead.next(); // skip '#'
-                let valid = (0..6).all(|_| matches!(lookahead.next(), Some(h) if h.is_ascii_hexdigit()));
+                let valid =
+                    (0..6).all(|_| matches!(lookahead.next(), Some(h) if h.is_ascii_hexdigit()));
                 if valid {
                     chars = lookahead;
                     continue;

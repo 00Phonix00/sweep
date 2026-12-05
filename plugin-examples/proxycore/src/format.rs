@@ -560,7 +560,11 @@ pub fn split_links(text: &str) -> Vec<LinkSegment<'_>> {
     segments
 }
 
-fn extract_link_span(text: &str, token_start: usize, token_end: usize) -> Option<(usize, usize, String)> {
+fn extract_link_span(
+    text: &str,
+    token_start: usize,
+    token_end: usize,
+) -> Option<(usize, usize, String)> {
     let mut start = token_start;
     let mut end = token_end;
 
@@ -671,7 +675,10 @@ fn is_valid_domain(host: &str) -> bool {
         if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
             return false;
         }
-        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
             return false;
         }
     }

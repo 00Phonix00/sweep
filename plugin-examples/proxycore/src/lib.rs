@@ -87,8 +87,7 @@ fn clean_aliases(aliases: &[String]) -> Vec<String> {
 }
 
 fn matches_command(input: &str, primary: &str, aliases: &[String]) -> bool {
-    input.eq_ignore_ascii_case(primary)
-        || aliases.iter().any(|a| input.eq_ignore_ascii_case(a))
+    input.eq_ignore_ascii_case(primary) || aliases.iter().any(|a| input.eq_ignore_ascii_case(a))
 }
 
 pub struct ProxyCorePlugin;

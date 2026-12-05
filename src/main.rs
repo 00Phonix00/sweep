@@ -110,7 +110,10 @@ fn parse_args(args: &[OsString], env_log_format: Option<&str>) -> Result<CliActi
             }
         }
         if config.is_some() {
-            bail!("unexpected extra argument '{}' (try --help)", raw.to_string_lossy());
+            bail!(
+                "unexpected extra argument '{}' (try --help)",
+                raw.to_string_lossy()
+            );
         }
         config = Some(PathBuf::from(raw));
         i += 1;
@@ -181,7 +184,9 @@ fn parse_ctl_args(args: &[OsString]) -> Result<CliAction> {
         bail!("cannot specify both --socket and --config");
     }
     if cmd_parts.is_empty() {
-        bail!("missing command for ctl (usage: sweep ctl [--socket <path> | --config <path>] <command...>)");
+        bail!(
+            "missing command for ctl (usage: sweep ctl [--socket <path> | --config <path>] <command...>)"
+        );
     }
     Ok(CliAction::Ctl {
         socket,
@@ -324,10 +329,7 @@ async fn main() -> Result<()> {
                     let cfg_path = config.unwrap_or_else(|| PathBuf::from("sweep.toml"));
                     let cfg = config::Config::load(&cfg_path)?;
                     let raw = cfg.control_socket.as_deref().with_context(|| {
-                        format!(
-                            "control_socket is not configured in {}",
-                            cfg_path.display()
-                        )
+                        format!("control_socket is not configured in {}", cfg_path.display())
                     })?;
                     control::resolve_socket_path(&config_parent_dir(&cfg_path), raw)
                 }
@@ -657,10 +659,7 @@ mod tests {
     fn parse_help_and_version_flags() {
         assert_eq!(parse_args(&os(&["-h"]), None).unwrap(), CliAction::Help);
         assert_eq!(parse_args(&os(&["--help"]), None).unwrap(), CliAction::Help);
-        assert_eq!(
-            parse_args(&os(&["-V"]), None).unwrap(),
-            CliAction::Version
-        );
+        assert_eq!(parse_args(&os(&["-V"]), None).unwrap(), CliAction::Version);
         assert_eq!(
             parse_args(&os(&["--version"]), None).unwrap(),
             CliAction::Version
@@ -746,7 +745,14 @@ mod tests {
         );
         assert_eq!(
             parse_args(
-                &os(&["ctl", "--socket", "/tmp/sweep.sock", "send", "alice", "lobby"]),
+                &os(&[
+                    "ctl",
+                    "--socket",
+                    "/tmp/sweep.sock",
+                    "send",
+                    "alice",
+                    "lobby"
+                ]),
                 None
             )
             .unwrap(),
@@ -757,11 +763,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(
-                &os(&["ctl", "-c", "/etc/sweep.toml", "reload"]),
-                None
-            )
-            .unwrap(),
+            parse_args(&os(&["ctl", "-c", "/etc/sweep.toml", "reload"]), None).unwrap(),
             CliAction::Ctl {
                 socket: None,
                 config: Some(PathBuf::from("/etc/sweep.toml")),

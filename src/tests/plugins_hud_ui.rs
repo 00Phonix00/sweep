@@ -2238,4 +2238,3 @@ async fn plugins_1_6_npcs_775_attack_776_unsupported_and_world_respawn() {
         expect(&mut c, ids.play_cb_commands).await;
     }
 }
-

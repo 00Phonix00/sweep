@@ -266,10 +266,7 @@ impl PacketReader {
                 );
                 let (id, id_len) = peek_compressed_packet_id(&mut self.decompress, after_dl)?;
                 let uncompressed_len = data_len as usize;
-                ensure!(
-                    uncompressed_len >= id_len,
-                    "uncompressed length mismatch"
-                );
+                ensure!(uncompressed_len >= id_len, "uncompressed length mismatch");
                 Ok(RawPacket {
                     frame,
                     header_len,
@@ -560,8 +557,8 @@ mod tests {
         let keys: [[u8; 16]; 3] = [
             [0u8; 16],
             [
-                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76,
-                0x54, 0x32, 0x10,
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+                0x32, 0x10,
             ],
             [0xff; 16],
         ];
@@ -702,12 +699,12 @@ mod tests {
         ];
 
         let packets = vec![
-            Packet::new(0x00, vec![]),                  // zero-length payload (e.g. bundle delimiter)
-            Packet::new(0x12, b"small".to_vec()),       // below 256
-            Packet::new(0x27, vec![0xAB; 300]),         // between 256 and 512
-            Packet::new(0x35, vec![0xCD; 2048]),        // above 512
-            Packet::new(0x7F, vec![1, 2, 3, 4]),        // 1-byte VarInt max
-            Packet::new(0x80, vec![5, 6, 7, 8]),        // 2-byte VarInt packet ID
+            Packet::new(0x00, vec![]), // zero-length payload (e.g. bundle delimiter)
+            Packet::new(0x12, b"small".to_vec()), // below 256
+            Packet::new(0x27, vec![0xAB; 300]), // between 256 and 512
+            Packet::new(0x35, vec![0xCD; 2048]), // above 512
+            Packet::new(0x7F, vec![1, 2, 3, 4]), // 1-byte VarInt max
+            Packet::new(0x80, vec![5, 6, 7, 8]), // 2-byte VarInt packet ID
         ];
 
         for &(src_thresh, dst_thresh) in &combos {

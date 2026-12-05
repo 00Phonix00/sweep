@@ -747,9 +747,9 @@ async fn play_read_timeout_closes_silent_session() {
 
 #[tokio::test]
 async fn play_passthrough_preserves_compressed_frames_and_inspects_handled_packets() {
-    use std::io::Write as _;
-    use flate2::{Compression, write::ZlibEncoder};
     use crate::protocol::write_varint;
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write as _;
 
     fn encode_level9_frame(pkt_id: i32, payload: &[u8]) -> Vec<u8> {
         let mut body = Vec::with_capacity(payload.len() + 5);
@@ -808,7 +808,9 @@ async fn play_passthrough_preserves_compressed_frames_and_inspects_handled_packe
         assert_eq!(c.read().await.unwrap().id, 0x03); // Login Ack
 
         // Config -> Play
-        c.send(&Packet::new(ids.cfg_cb_finish, vec![])).await.unwrap();
+        c.send(&Packet::new(ids.cfg_cb_finish, vec![]))
+            .await
+            .unwrap();
         loop {
             let p = c.read().await.unwrap();
             if p.id == ids.cfg_sb_finish_ack {
@@ -956,4 +958,3 @@ async fn play_passthrough_preserves_compressed_frames_and_inspects_handled_packe
     let reply = expect(&mut c, ids.play_cb_system_chat).await;
     assert!(contains(&reply.data, "a"));
 }
-

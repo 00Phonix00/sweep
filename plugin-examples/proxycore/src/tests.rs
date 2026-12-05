@@ -51,8 +51,16 @@ fn collect_open_urls(val: &Value, out: &mut Vec<(String, String, Option<String>,
     if let Some(click) = val.get("click")
         && click.get("action").and_then(Value::as_str) == Some("open_url")
     {
-        let text = val.get("text").and_then(Value::as_str).unwrap_or("").to_owned();
-        let url = click.get("value").and_then(Value::as_str).unwrap_or("").to_owned();
+        let text = val
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let url = click
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let color = val.get("color").and_then(Value::as_str).map(str::to_owned);
         let underlined = val.get("underlined").and_then(Value::as_bool);
         out.push((text, url, color, underlined));
@@ -383,7 +391,10 @@ fn lobby_sends_silently_and_handles_all_silent_edge_cases() {
         args: vec![],
     });
     assert!(resp.is_none());
-    assert_eq!(host.sent_servers(), vec![(alice.uuid.clone(), "lobby".into())]);
+    assert_eq!(
+        host.sent_servers(),
+        vec![(alice.uuid.clone(), "lobby".into())]
+    );
     assert!(host.messages().is_empty());
     assert!(component_calls(&host).is_empty());
 

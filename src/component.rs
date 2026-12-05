@@ -280,21 +280,17 @@ fn part_tag(part: &Part, protocol: i32) -> Tag {
             if let Some(click) = &s.click {
                 let key = if modern { "click_event" } else { "clickEvent" };
                 let (action, field, val) = match click {
-                    ClickAction::RunCommand(v) => (
-                        "run_command",
-                        if modern { "command" } else { "value" },
-                        v,
-                    ),
+                    ClickAction::RunCommand(v) => {
+                        ("run_command", if modern { "command" } else { "value" }, v)
+                    }
                     ClickAction::SuggestCommand(v) => (
                         "suggest_command",
                         if modern { "command" } else { "value" },
                         v,
                     ),
-                    ClickAction::OpenUrl(v) => (
-                        "open_url",
-                        if modern { "url" } else { "value" },
-                        v,
-                    ),
+                    ClickAction::OpenUrl(v) => {
+                        ("open_url", if modern { "url" } else { "value" }, v)
+                    }
                     ClickAction::CopyToClipboard(v) => ("copy_to_clipboard", "value", v),
                 };
                 c.push((
@@ -730,7 +726,10 @@ mod tests {
             m_span["hover_event"]["value"]["extra"][0]["text"],
             "Click to open"
         );
-        assert_eq!(m_span["extra"][0]["click_event"]["action"], "suggest_command");
+        assert_eq!(
+            m_span["extra"][0]["click_event"]["action"],
+            "suggest_command"
+        );
         assert_eq!(m_span["extra"][0]["click_event"]["command"], "/help ");
         assert_eq!(
             m_span["extra"][1]["click_event"]["action"],
@@ -751,14 +750,18 @@ mod tests {
     fn from_component_json_validates_errors() {
         assert!(Text::from_component_json(&serde_json::json!({"color": "notacolor"})).is_err());
         assert!(Text::from_component_json(&serde_json::json!({"color": "#12345"})).is_err());
-        assert!(Text::from_component_json(&serde_json::json!({
-            "click": {"action": "bad", "value": "x"}
-        }))
-        .is_err());
-        assert!(Text::from_component_json(&serde_json::json!({
-            "click": {"action": "run_command"}
-        }))
-        .is_err());
+        assert!(
+            Text::from_component_json(&serde_json::json!({
+                "click": {"action": "bad", "value": "x"}
+            }))
+            .is_err()
+        );
+        assert!(
+            Text::from_component_json(&serde_json::json!({
+                "click": {"action": "run_command"}
+            }))
+            .is_err()
+        );
         assert!(Text::from_component_json(&serde_json::json!(42)).is_err());
     }
 }

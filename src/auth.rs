@@ -172,15 +172,30 @@ mod tests {
             "https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Notch&serverId=abc123"
         );
         assert_eq!(
-            format_has_joined_url(base, "Notch", "abc123", Some("203.0.113.5".parse().unwrap())),
+            format_has_joined_url(
+                base,
+                "Notch",
+                "abc123",
+                Some("203.0.113.5".parse().unwrap())
+            ),
             "https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Notch&serverId=abc123&ip=203.0.113.5"
         );
         assert_eq!(
-            format_has_joined_url(base, "Notch", "abc123", Some("::ffff:203.0.113.5".parse().unwrap())),
+            format_has_joined_url(
+                base,
+                "Notch",
+                "abc123",
+                Some("::ffff:203.0.113.5".parse().unwrap())
+            ),
             "https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Notch&serverId=abc123&ip=203.0.113.5"
         );
         assert_eq!(
-            format_has_joined_url(base, "Notch", "abc123", Some("2001:db8::1".parse().unwrap())),
+            format_has_joined_url(
+                base,
+                "Notch",
+                "abc123",
+                Some("2001:db8::1".parse().unwrap())
+            ),
             "https://sessionserver.mojang.com/session/minecraft/hasJoined?username=Notch&serverId=abc123&ip=2001%3Adb8%3A%3A1"
         );
     }
@@ -201,7 +216,8 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or_default().to_string();
                 request_lines.push(first_line);
-                let body = r#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch","properties":[]}"#;
+                let body =
+                    r#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch","properties":[]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -232,7 +248,10 @@ mod tests {
         assert_eq!(p2.name, "Notch");
 
         let lines = server.await.unwrap();
-        assert_eq!(lines[0], "GET /hasJoined?username=Notch&serverId=h1 HTTP/1.1");
+        assert_eq!(
+            lines[0],
+            "GET /hasJoined?username=Notch&serverId=h1 HTTP/1.1"
+        );
         assert_eq!(
             lines[1],
             "GET /hasJoined?username=Notch&serverId=h2&ip=198.51.100.9 HTTP/1.1"

@@ -1576,4 +1576,3 @@ async fn plugin_config_in_init_uses_file_stem_not_wasm_extension() {
         "plugins/myplug.wasm.toml must NOT be created"
     );
 }
-

@@ -700,7 +700,11 @@ async fn ingame_perm_check_and_perm_sync() {
     .await;
 
     // In-game `/perm user admin permission check sweep.command.perm`.
-    command(&mut admin, "perm user admin permission check sweep.command.perm").await;
+    command(
+        &mut admin,
+        "perm user admin permission check sweep.command.perm",
+    )
+    .await;
     let reply = expect(&mut admin, 0x6C).await;
     assert!(contains(
         &reply.data,
@@ -726,7 +730,11 @@ async fn ingame_perm_check_and_perm_sync() {
         .unwrap();
 
     // Before `/perm sync`, check still sees unset.
-    command(&mut admin, "perm user admin permission check sweep.command.kick").await;
+    command(
+        &mut admin,
+        "perm user admin permission check sweep.command.kick",
+    )
+    .await;
     let before = expect(&mut admin, 0x6C).await;
     assert!(contains(
         &before.data,
@@ -739,7 +747,11 @@ async fn ingame_perm_check_and_perm_sync() {
     assert!(contains(&synced.data, "Synced permissions from storage."));
 
     // After `/perm sync`, check sees true!
-    command(&mut admin, "perm user admin permission check sweep.command.kick").await;
+    command(
+        &mut admin,
+        "perm user admin permission check sweep.command.kick",
+    )
+    .await;
     let after = expect(&mut admin, 0x6C).await;
     assert!(contains(
         &after.data,
@@ -755,9 +767,8 @@ async fn plugins_cannot_register_kick_or_reload() {
     for reserved in ["kick", "reload"] {
         let plugin_dir = dir.path().join(reserved);
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        let manifest = format!(
-            r#"{{"abi":1,"name":"bad_{reserved}","commands":[{{"name":"{reserved}"}}]}}"#
-        );
+        let manifest =
+            format!(r#"{{"abi":1,"name":"bad_{reserved}","commands":[{{"name":"{reserved}"}}]}}"#);
         let escaped = wat_escape(&manifest);
         let wat = format!(
             r#"(module
@@ -785,4 +796,3 @@ async fn plugins_cannot_register_kick_or_reload() {
 // API 1.8 tests: Disable, ServerStatus, Atomic Cached KV + data_keys,
 // Rich Text + Hex, PlayerCommand, Command Aliases, Scoped Permission Mutation
 // ---------------------------------------------------------------------------
-

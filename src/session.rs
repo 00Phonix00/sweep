@@ -993,10 +993,7 @@ impl Proxy {
     /// Reconnects fallback-limbo players waiting on any server in `recovered` (or their
     /// `forced_hosts` / `try` list), staggered by `limbo.reconnect_delay_ms`.
     pub fn spawn_limbo_reconnect(&self, recovered: Vec<String>) {
-        if recovered.is_empty()
-            || !self.limbo_active()
-            || self.restarting.load(Ordering::Acquire)
-        {
+        if recovered.is_empty() || !self.limbo_active() || self.restarting.load(Ordering::Acquire) {
             return;
         }
         let cfg = self.cfg();
@@ -1470,8 +1467,8 @@ impl Proxy {
         let seq = self.data_tmp_seq.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{plugin}.data.json.tmp.{}.{seq}", std::process::id());
         let tmp_path = path.with_file_name(tmp_name);
-        if let Err(e) = std::fs::write(&tmp_path, &out)
-            .and_then(|()| std::fs::rename(&tmp_path, &path))
+        if let Err(e) =
+            std::fs::write(&tmp_path, &out).and_then(|()| std::fs::rename(&tmp_path, &path))
         {
             let _ = std::fs::remove_file(&tmp_path);
             match prev {
@@ -3006,9 +3003,9 @@ impl Proxy {
         };
         let perms = Arc::clone(&self.perms);
         let key = permission.to_string();
-        match block_on_runtime(async move {
-            perms.unset_user_node(uuid, &key, server.as_deref()).await
-        }) {
+        match block_on_runtime(
+            async move { perms.unset_user_node(uuid, &key, server.as_deref()).await },
+        ) {
             Ok(Ok(removed)) => {
                 if removed {
                     self.mark_hud_dirty();
@@ -3101,9 +3098,9 @@ impl Proxy {
         };
         let perms = Arc::clone(&self.perms);
         let key = format!("group.{group_lower}");
-        match block_on_runtime(async move {
-            perms.unset_user_node(uuid, &key, server.as_deref()).await
-        }) {
+        match block_on_runtime(
+            async move { perms.unset_user_node(uuid, &key, server.as_deref()).await },
+        ) {
             Ok(Ok(removed)) => {
                 if removed {
                     self.mark_hud_dirty();
@@ -4442,7 +4439,10 @@ impl JoiningGuard<'_> {
         if self.3 {
             self.3 = false;
             let mut joining = self.0.joining.lock().unwrap();
-            if joining.get(&self.1).is_some_and(|j| j.session_seq == self.2) {
+            if joining
+                .get(&self.1)
+                .is_some_and(|j| j.session_seq == self.2)
+            {
                 joining.remove(&self.1);
             }
         }
@@ -4453,7 +4453,10 @@ impl Drop for JoiningGuard<'_> {
     fn drop(&mut self) {
         if self.3 {
             let mut joining = self.0.joining.lock().unwrap();
-            if joining.get(&self.1).is_some_and(|j| j.session_seq == self.2) {
+            if joining
+                .get(&self.1)
+                .is_some_and(|j| j.session_seq == self.2)
+            {
                 joining.remove(&self.1);
             }
         }
@@ -4492,7 +4495,10 @@ impl Drop for OnlineGuard<'_> {
     fn drop(&mut self) {
         let removed_current = {
             let mut players = self.0.players.lock().unwrap();
-            if players.get(&self.1).is_some_and(|p| p.session_seq == self.2) {
+            if players
+                .get(&self.1)
+                .is_some_and(|p| p.session_seq == self.2)
+            {
                 players.remove(&self.1);
                 true
             } else {
@@ -4857,10 +4863,12 @@ async fn status(
                     | crate::config::PingPassthrough::All => {
                         let candidates = proxy.expand_targets(&cfg.servers_for(&host));
                         let statuses = proxy.statuses.lock().unwrap();
-                        candidates.into_iter().find_map(|name| match statuses.get(&name) {
-                            Some(s @ ping::Status::Online { .. }) => Some(s.clone()),
-                            _ => None,
-                        })
+                        candidates
+                            .into_iter()
+                            .find_map(|name| match statuses.get(&name) {
+                                Some(s @ ping::Status::Online { .. }) => Some(s.clone()),
+                                _ => None,
+                            })
                     }
                 };
                 let pass_all = cfg.ping_passthrough == crate::config::PingPassthrough::All;
@@ -8807,7 +8815,10 @@ mod limbo_reconnect_tests {
                 ("survival".into(), "127.0.0.1:25568".into()),
                 ("creative".into(), "127.0.0.1:25569".into()),
             ]),
-            forced_hosts: BTreeMap::from([("survival.example.com".into(), vec!["survival".into()])]),
+            forced_hosts: BTreeMap::from([(
+                "survival.example.com".into(),
+                vec!["survival".into()],
+            )]),
             proxy_protocol: false,
             proxy_protocol_trusted: Vec::new(),
             proxy_protocol_trusted_cidrs: Vec::new(),

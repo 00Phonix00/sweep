@@ -76,7 +76,7 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: pdk-ts/package-lock.json
-      - name: Install, build example, and test
+      - name: Install, build examples, and test
         working-directory: pdk-ts
         run: |
           npm ci
@@ -90,6 +90,8 @@ jobs:
         include:
           - os: ubuntu-22.04
             artifact: sweep-linux-x86_64
+          - os: ubuntu-22.04-arm
+            artifact: sweep-linux-aarch64
           - os: macos-latest
             artifact: sweep-macos-aarch64
           - os: windows-latest

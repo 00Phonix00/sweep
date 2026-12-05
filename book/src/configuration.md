@@ -2,7 +2,7 @@
 
 Sweep reads its configuration from `sweep.toml` (or the file path passed on the command line). If the file does not exist at startup, Sweep writes the default commented template with a fresh random `forwarding_secret`.
 
-All settings except `bind` can be reloaded at runtime with the `reload` console command. Unknown fields in `sweep.toml` are rejected when loading.
+All settings except `bind` can be reloaded at runtime with the `reload` console command, `/reload` in game (`sweep.command.reload`), or by sending `SIGHUP` on Unix. Unknown fields in `sweep.toml` are rejected when loading. Validate a config file without starting Sweep using `sweep --check [path]`.
 
 ## Default Template
 
@@ -14,10 +14,16 @@ bind = "0.0.0.0:25565"
 
 # Server list message. "&" color codes are supported.
 motd = "&3A Sweep proxy"
+# Maximum number of concurrent players (0 or negative disables enforcement).
+# Players with `sweep.bypass.max_players` can join even when full.
 max_players = 500
 
 # Authenticate players with Mojang. Keep this on unless you know what you are doing.
 online_mode = true
+# Ask Mojang's session server to reject players whose IP does not match their login IP.
+prevent_proxy_connections = false
+# When true, a duplicate login kicks the existing online session instead of rejecting the new one.
+kick_existing_player = false
 
 # Packets at least this many bytes are compressed. -1 disables compression.
 compression_threshold = 256
@@ -36,9 +42,12 @@ forwarding_secret = "..."
 seamless_switch = true
 
 # Read the real player IP from a PROXY protocol header (v1 or v2), as sent by
-# TCPShield, HAProxy, nginx or cloud load balancers. Only enable this when every
-# connection comes through such a proxy: otherwise anyone could fake their IP.
+# TCPShield, HAProxy, nginx or cloud load balancers. When `proxy_protocol_trusted`
+# is empty, every connection must send a PROXY header; when non-empty, only
+# connections from matching IPs/CIDRs are parsed for PROXY headers while others
+# (e.g. local Geyser) connect as plain TCP.
 proxy_protocol = false
+proxy_protocol_trusted = []
 
 # Answer the BungeeCord plugin messaging channel, used by server selector and hub
 # plugins on the backends (Connect, PlayerCount, GetServers, ...).
@@ -54,8 +63,20 @@ plugins_dir = "plugins"
 # automatically (useful during plugin development).
 plugins_auto_reload = false
 
+# Idle read timeout in seconds for active Play connections (0 disables).
+read_timeout_secs = 30
+
+# Optional Unix domain socket for headless local control (`sweep ctl <command>`).
+# control_socket = "sweep.sock"
+
 # Optional 64x64 PNG shown in the server list.
 # favicon = "server-icon.png"
+
+# Pass through backend server list ping metadata (respecting forced_hosts -> try):
+#   "disabled"    - use Sweep's own motd, favicon and player counts (default)
+#   "description" - pass through the target backend's MOTD/description
+#   "all"         - pass through description, favicon, players/sample and version
+ping_passthrough = "disabled"
 
 # Servers tried in order when a player joins or is kicked.
 try = ["lobby"]
@@ -65,9 +86,11 @@ lobby = "127.0.0.1:30066"
 survival = "127.0.0.1:30067"
 
 # Send players straight to a server depending on the address they joined with.
+# Wildcard subdomains like "*.example.com" are supported (exact matches win).
 # If those servers are down, players go to the `try` list instead.
 [forced_hosts]
 # "survival.example.com" = ["survival"]
+# "*.example.com" = ["lobby"]
 
 # Server groups: a group name works anywhere a server name does (try, forced_hosts,
 # /server), and Sweep picks one of its servers that is online.
@@ -105,6 +128,8 @@ fallback = false
 join_when_down = false
 probe = true
 listed = false
+reconnect = true
+reconnect_delay_ms = 250
 
 # Permissions are stored in LuckPerms' database format. Point this at the same
 # database as LuckPerms on your backends to share ranks across the whole network.
@@ -128,18 +153,24 @@ send_floodgate_data = false
 | --- | --- | --- |
 | `bind` | `"0.0.0.0:25565"` | TCP address and port Sweep listens on. Changing this requires a restart. |
 | `motd` | `"&3A Sweep proxy"` | Message of the day shown in the multiplayer server list. Supports `&` color codes. |
-| `max_players` | `500` | Maximum player count advertised in the server list status response. |
+| `max_players` | `500` | Maximum concurrent players enforced during login and advertised in the server list (`0` or negative disables enforcement). Players holding `sweep.bypass.max_players` can join even when full. |
 | `online_mode` | `true` | Authenticate joining players with Mojang. |
+| `prevent_proxy_connections` | `false` | Pass the client's IP to Mojang's `hasJoined` session check (`&ip=...`) so Mojang rejects VPNs/proxies whose IP does not match the client's login IP. |
+| `kick_existing_player` | `false` | When `true`, a duplicate login kicks the existing online session instead of rejecting the new connection. |
 | `compression_threshold` | `256` | Compress packets at least this many bytes long. Set to `-1` to disable compression. |
 | `forwarding` | `"modern"` | Player-info forwarding mode: `"modern"`, `"legacy"`, or `"none"`. |
 | `forwarding_secret` | random 24-char string | Shared HMAC secret used when `forwarding = "modern"`. Must be non-empty for modern forwarding. |
 | `seamless_switch` | `true` (if omitted: `false`) | Switch between compatible servers without a loading screen. |
-| `proxy_protocol` | `false` | Expect a PROXY protocol v1 or v2 header on every incoming TCP connection. |
+| `proxy_protocol` | `false` | Parse a PROXY protocol v1 or v2 header on incoming TCP connections (all connections when `proxy_protocol_trusted` is empty, or only trusted peers when non-empty). |
+| `proxy_protocol_trusted` | `[]` | List of IPs or CIDR ranges (e.g. `["127.0.0.1", "10.0.0.0/8"]`) allowed to send PROXY protocol headers when `proxy_protocol = true`. Connections from other peers are treated as plain TCP. |
 | `bungee_plugin_channel` | `true` | Answer the BungeeCord plugin messaging channel, used by server selector and hub plugins on the backends (`Connect`, `PlayerCount`, `GetServers`, ...). |
 | `accept_transfers` | `true` | Accept clients transferred from another proxy or a restarting Sweep instance (1.20.5+). |
 | `plugins_dir` | `"plugins"` | Directory containing `.wasm` plugin files, resolved relative to `sweep.toml`. |
 | `plugins_auto_reload` | `false` | Check `plugins_dir` every 2 seconds and hot-reload changed `.wasm` files (and load new ones). Meant for plugin development. |
+| `read_timeout_secs` | `30` | Idle read timeout in seconds for active Play connections (`0` disables). |
+| `control_socket` | unset | Optional Unix domain socket path (resolved relative to `sweep.toml`) for headless local control via `sweep ctl <command>` (Unix only). |
 | `favicon` | unset | Optional path to a 64x64 PNG file, resolved relative to `sweep.toml`, shown in the server list. |
+| `ping_passthrough` | `"disabled"` | Pass through backend server list ping metadata (respecting `forced_hosts` then `try`): `"disabled"` (Sweep's own config), `"description"` (backend MOTD), or `"all"` (description, favicon, players/sample, and version). Falls back to Sweep's config if the target backend is offline. |
 | `try` | `["lobby"]` | Ordered list of servers tried when a player joins or is kicked from a backend. Must contain at least one known server. |
 
 ## `[servers]`
@@ -154,11 +185,12 @@ survival = "127.0.0.1:30067"
 
 ## `[forced_hosts]`
 
-Maps a hostname a player connects with to a list of servers to try before `try`. Hostnames are matched case-insensitively with any trailing dot and Forge/FML markers stripped. Every listed server must exist in `[servers]`.
+Maps a hostname a player connects with to a list of servers to try before `try`. Hostnames are matched case-insensitively with any trailing dot and Forge/FML markers stripped. Wildcard subdomains such as `"*.example.com"` are supported (exact matches win, followed by the most specific wildcard). Every listed server must exist in `[servers]` or `[groups]`.
 
 ```toml
 [forced_hosts]
 "survival.example.com" = ["survival"]
+"*.example.com" = ["lobby"]
 ```
 
 ## `[groups]`
@@ -183,7 +215,7 @@ Login protection settings. Setting any check to `0` disables that check.
 
 ## `[metrics]`
 
-Exposes Prometheus metrics at `http://<bind>/metrics`. Keep the metrics endpoint private.
+Exposes Prometheus metrics at `http://<bind>/metrics` as well as health check probes at `/healthz` and `/readyz` (returning `200 OK` with `ok`). Keep the metrics endpoint private.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -215,6 +247,8 @@ Configures Sweep's built-in virtual limbo (see [Integrated Limbo](./limbo.md)).
 | `join_when_down` | `false` | Send joining players to limbo instead of refusing them when all `try` servers are down. |
 | `probe` | `true` | At startup and `reload`, connect to backends as `SweepLimbo` once per missing protocol to capture registries. |
 | `listed` | `false` | Show the limbo in `/server` and `/server` tab completion. |
+| `reconnect` | `true` | Automatically move players who fell back to limbo (via `fallback` or `join_when_down`) back to a backend when one recovers. |
+| `reconnect_delay_ms` | `250` | Delay in milliseconds between reconnecting players when a backend comes back online, staggering join load. |
 
 ## `[floodgate]`
 

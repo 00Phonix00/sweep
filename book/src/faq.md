@@ -12,9 +12,9 @@ Screen-free switching was tested on Minecraft 1.21.11; other versions use packet
 
 ## What does `reload` apply?
 
-Running `reload` in the console re-reads `sweep.toml` and applies every setting except `bind` (changing the listen address requires restarting Sweep).
+Running `reload` in the console, `/reload` in game (`sweep.command.reload`), or sending `SIGHUP` on Unix re-reads `sweep.toml` and applies every setting except `bind` (changing the listen address requires restarting Sweep).
 
-`reload` does **not** reload `.wasm` plugins or their manifests; plugins are loaded only at startup.
+`reload` does **not** reload `.wasm` plugins. To load, reload, or unload plugins without restarting Sweep, use `plugin load <file.wasm>`, `plugin reload <name|all>`, or `plugin unload <name>` (in the console or in game with `sweep.command.plugin`), or set `plugins_auto_reload = true` during development.
 
 ## Can I share an SQLite permissions database with Paper backends?
 
@@ -22,4 +22,4 @@ Only if Sweep and every backend server run on the same host. Across separate mac
 
 ## Why did my plugin get disabled?
 
-If a plugin traps, exceeds the 50-million fuel limit, exceeds the 64 MiB memory cap, or returns an invalid response 5 times in a row, Sweep disables it until the proxy is restarted. Check Sweep's log output for details.
+If a plugin traps, exceeds the 50-million fuel limit, exceeds the 64 MiB memory cap, or returns an invalid response 5 times in a row, Sweep disables it. Check Sweep's log output for details, fix the issue, and run `plugin reload <name>` (or restart Sweep) to load a fresh instance.

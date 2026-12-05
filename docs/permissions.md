@@ -55,6 +55,9 @@ Like LuckPerms, meta is stored as ordinary permission nodes in the same tables:
 | `sweep.command.kick` | Use `/kick` | Denied unless granted |
 | `sweep.command.reload` | Use `/reload` | Denied unless granted |
 | `sweep.command.perm` | Use `/perm` | Denied unless granted |
+| `sweep.command.plugin` | Use `/plugin` (`list`, `load`, `reload`, `unload`) | Denied unless granted |
+| `sweep.command.restart` | Use `/restart` (Unix zero-downtime restart) | Denied unless granted |
+| `sweep.bypass.max_players` | Join even when `max_players` is reached | Denied unless granted |
 
 Plugin commands check the permission declared by the plugin (denied unless granted). The console can run everything without permission checks.
 
@@ -94,6 +97,8 @@ Run permission commands in game with `/perm ...` or from the console with `perm 
 /perm sync
 ```
 
+- `permission check <node> [server=<name>]` evaluates a player's effective permission (including group inheritance, wildcards, server context, and expiry) and explains which node matched.
+- `/perm sync` immediately refreshes groups and online players from the database without waiting for `sync_interval_secs`.
 - `parent set <group>` makes `<group>` the player's primary group and removes other parents.
 - `meta setprefix` / `setsuffix` join the remaining arguments with spaces, strip one pair of surrounding `"..."` quotes (so trailing spaces like `"&c[Admin] "` are kept), keep `&` color codes, and replace any existing global prefix/suffix of the same priority on that user or group.
 - `setweight <n>` replaces any `weight.*` node on the group.

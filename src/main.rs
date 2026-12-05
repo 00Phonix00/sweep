@@ -3,38 +3,292 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use sweep::{config, console, metrics, perms, ping, plugins, session, versions};
+use anyhow::{Context, Result, bail};
+use sweep::{config, console, control, metrics, perms, ping, plugins, session, versions};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+impl LogFormat {
+    fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            other => bail!("invalid log format '{other}' (expected 'text' or 'json')"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Check {
+        config: PathBuf,
+    },
+    Ctl {
+        socket: Option<PathBuf>,
+        config: Option<PathBuf>,
+        command: String,
+    },
+    Run {
+        config: PathBuf,
+        log_format: LogFormat,
+    },
+}
+
+const USAGE: &str = "\
+Usage:
+  sweep [OPTIONS] [CONFIG_PATH]
+  sweep --check [CONFIG_PATH]
+  sweep ctl [--socket <PATH> | --config <PATH>] <COMMAND...>
+
+Options:
+  -h, --help                   Show this help message and exit
+  -V, --version                Show version and exit
+      --check [CONFIG_PATH]    Validate config file and exit without starting
+      --log-format <text|json> Log output format (env: SWEEP_LOG_FORMAT)
+";
+
+fn parse_args(args: &[OsString], env_log_format: Option<&str>) -> Result<CliAction> {
+    if let Some(first) = args.first()
+        && first == "ctl"
+    {
+        return parse_ctl_args(&args[1..]);
+    }
+
+    let mut log_format = match env_log_format {
+        Some(val) if !val.trim().is_empty() => LogFormat::parse(val)?,
+        _ => LogFormat::Text,
+    };
+    let mut check = false;
+    let mut config: Option<PathBuf> = None;
+    let mut positional_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = &args[i];
+        if !positional_only && let Some(s) = raw.to_str() {
+            match s {
+                "-h" | "--help" => return Ok(CliAction::Help),
+                "-V" | "--version" => return Ok(CliAction::Version),
+                "--check" => {
+                    check = true;
+                    i += 1;
+                    continue;
+                }
+                "--log-format" => {
+                    i += 1;
+                    let val = args
+                        .get(i)
+                        .and_then(|v| v.to_str())
+                        .context("--log-format requires a value ('text' or 'json')")?;
+                    log_format = LogFormat::parse(val)?;
+                    i += 1;
+                    continue;
+                }
+                "--" => {
+                    positional_only = true;
+                    i += 1;
+                    continue;
+                }
+                _ if s.starts_with("--log-format=") => {
+                    let val = &s["--log-format=".len()..];
+                    log_format = LogFormat::parse(val)?;
+                    i += 1;
+                    continue;
+                }
+                _ if s.starts_with('-') => {
+                    bail!("unknown option '{s}' (try --help)");
+                }
+                _ => {}
+            }
+        }
+        if config.is_some() {
+            bail!("unexpected extra argument '{}' (try --help)", raw.to_string_lossy());
+        }
+        config = Some(PathBuf::from(raw));
+        i += 1;
+    }
+
+    let config = config.unwrap_or_else(|| PathBuf::from("sweep.toml"));
+    if check {
+        Ok(CliAction::Check { config })
+    } else {
+        Ok(CliAction::Run { config, log_format })
+    }
+}
+
+fn parse_ctl_args(args: &[OsString]) -> Result<CliAction> {
+    let mut socket: Option<PathBuf> = None;
+    let mut config: Option<PathBuf> = None;
+    let mut cmd_parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    let mut parsing_flags = true;
+
+    while i < args.len() {
+        let raw = &args[i];
+        if parsing_flags && let Some(s) = raw.to_str() {
+            match s {
+                "-h" | "--help" => return Ok(CliAction::Help),
+                "--" => {
+                    parsing_flags = false;
+                    i += 1;
+                    continue;
+                }
+                "-s" | "--socket" => {
+                    i += 1;
+                    let val = args.get(i).context("--socket requires a path")?;
+                    socket = Some(PathBuf::from(val));
+                    i += 1;
+                    continue;
+                }
+                "-c" | "--config" => {
+                    i += 1;
+                    let val = args.get(i).context("--config requires a path")?;
+                    config = Some(PathBuf::from(val));
+                    i += 1;
+                    continue;
+                }
+                _ if s.starts_with("--socket=") => {
+                    socket = Some(PathBuf::from(&s["--socket=".len()..]));
+                    i += 1;
+                    continue;
+                }
+                _ if s.starts_with("--config=") => {
+                    config = Some(PathBuf::from(&s["--config=".len()..]));
+                    i += 1;
+                    continue;
+                }
+                _ if s.starts_with('-') => {
+                    bail!("unknown ctl option '{s}' (try --help)");
+                }
+                _ => {
+                    parsing_flags = false;
+                }
+            }
+        }
+        cmd_parts.push(raw.to_string_lossy().into_owned());
+        i += 1;
+    }
+
+    if socket.is_some() && config.is_some() {
+        bail!("cannot specify both --socket and --config");
+    }
+    if cmd_parts.is_empty() {
+        bail!("missing command for ctl (usage: sweep ctl [--socket <path> | --config <path>] <command...>)");
+    }
+    Ok(CliAction::Ctl {
+        socket,
+        config,
+        command: cmd_parts.join(" "),
+    })
+}
+
+fn init_logging(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    match format {
+        LogFormat::Text => {
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
+        LogFormat::Json => {
+            tracing_subscriber::fmt()
+                .json()
+                .with_env_filter(filter)
+                .init();
+        }
+    }
+}
+
+fn config_parent_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn run_check(path: &Path) -> Result<()> {
+    config::Config::load(path)?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let mut raw_args = std::env::args_os();
     let arg0 = raw_args.next().unwrap_or_default();
     let restart_args: Vec<OsString> = raw_args.collect();
+    let env_log_format = std::env::var("SWEEP_LOG_FORMAT").ok();
+
+    let action = match parse_args(&restart_args, env_log_format.as_deref()) {
+        Ok(action) => action,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(2);
+        }
+    };
+
+    let (path, log_format) = match action {
+        CliAction::Help => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        CliAction::Version => {
+            println!("sweep {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::Check { config } => match run_check(&config) {
+            Ok(()) => {
+                println!("config ok: {}", config.display());
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("config error: {e:#}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::Ctl {
+            socket,
+            config,
+            command,
+        } => {
+            let sock_path = match socket {
+                Some(p) => p,
+                None => {
+                    let cfg_path = config.unwrap_or_else(|| PathBuf::from("sweep.toml"));
+                    let cfg = config::Config::load(&cfg_path)?;
+                    let raw = cfg.control_socket.as_deref().with_context(|| {
+                        format!(
+                            "control_socket is not configured in {}",
+                            cfg_path.display()
+                        )
+                    })?;
+                    control::resolve_socket_path(&config_parent_dir(&cfg_path), raw)
+                }
+            };
+            let output = control::send_command(&sock_path, &command).await?;
+            print!("{output}");
+            return Ok(());
+        }
+        CliAction::Run { config, log_format } => (config, log_format),
+    };
+
+    init_logging(log_format);
+
     #[cfg(unix)]
     let restart_exe = resolve_startup_exe(&arg0)?;
     let resume_key = take_resume_key_from_env();
 
-    let path = restart_args
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "sweep.toml".into());
     let cfg = config::Config::load_or_create(&path)?;
-    let config_dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
+    let config_dir = config_parent_dir(&path);
     let permissions = Arc::new(perms::Permissions::open(&cfg.permissions, &config_dir).await?);
     let sync_secs = cfg.permissions.sync_interval_secs;
     let plugins_dir = config_dir.join(&cfg.plugins_dir);
+    let control_socket_cfg = cfg.control_socket.clone();
 
     let mut proxy_inner = session::Proxy::new(cfg, Some(path), permissions.clone())?;
     if let Some(key) = resume_key {
@@ -49,6 +303,22 @@ async fn main() -> Result<()> {
     proxy.set_plugins(loaded_plugins);
     tracing::info!("loaded {plugin_count} plugin(s)");
     proxy.spawn_background();
+
+    if let Some(ref raw_sock) = control_socket_cfg {
+        #[cfg(unix)]
+        {
+            let sock_path = control::resolve_socket_path(&config_dir, raw_sock);
+            let ctrl_listener = control::bind(&sock_path)?;
+            proxy.set_control_socket_path(sock_path.clone());
+            tracing::info!("control socket listening on {}", sock_path.display());
+            tokio::spawn(control::serve(ctrl_listener, proxy.clone()));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = raw_sock;
+            tracing::warn!("control_socket is only supported on Unix; ignoring");
+        }
+    }
 
     if sync_secs > 0 {
         let perms_sync = permissions;
@@ -122,7 +392,24 @@ async fn main() -> Result<()> {
 
     proxy.dispatch_startup_enable();
 
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing SIGTERM handler")?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("installing SIGHUP handler")?;
+
     loop {
+        #[cfg(unix)]
+        let sigterm_fut = sigterm.recv();
+        #[cfg(not(unix))]
+        let sigterm_fut = std::future::pending::<Option<()>>();
+
+        #[cfg(unix)]
+        let sighup_fut = sighup.recv();
+        #[cfg(not(unix))]
+        let sighup_fut = std::future::pending::<Option<()>>();
+
         tokio::select! {
             res = listener.accept() => {
                 let (stream, addr) = res?;
@@ -149,6 +436,21 @@ async fn main() -> Result<()> {
             }
             _ = tokio::signal::ctrl_c() => {
                 console::shutdown(&proxy).await;
+            }
+            _ = sigterm_fut => {
+                tracing::info!("received SIGTERM");
+                console::shutdown(&proxy).await;
+            }
+            _ = sighup_fut => {
+                tracing::info!("received SIGHUP, reloading config");
+                match proxy.reload() {
+                    Ok(warnings) => {
+                        for w in warnings {
+                            tracing::warn!("reload: {w}");
+                        }
+                    }
+                    Err(e) => tracing::error!("SIGHUP reload failed: {e:#}"),
+                }
             }
         }
     }
@@ -279,4 +581,180 @@ async fn perform_restart(
         .exec();
     let _ = set_cloexec(fd, true);
     Err(err).with_context(|| format!("exec {}", exe.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parse_help_and_version_flags() {
+        assert_eq!(parse_args(&os(&["-h"]), None).unwrap(), CliAction::Help);
+        assert_eq!(parse_args(&os(&["--help"]), None).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse_args(&os(&["-V"]), None).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(
+            parse_args(&os(&["--version"]), None).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(
+            parse_args(&os(&["ctl", "--help"]), None).unwrap(),
+            CliAction::Help
+        );
+    }
+
+    #[test]
+    fn parse_check_flag_with_and_without_path() {
+        assert_eq!(
+            parse_args(&os(&["--check"]), None).unwrap(),
+            CliAction::Check {
+                config: PathBuf::from("sweep.toml"),
+            }
+        );
+        assert_eq!(
+            parse_args(&os(&["--check", "/etc/sweep.toml"]), None).unwrap(),
+            CliAction::Check {
+                config: PathBuf::from("/etc/sweep.toml"),
+            }
+        );
+        assert_eq!(
+            parse_args(&os(&["custom.toml", "--check"]), None).unwrap(),
+            CliAction::Check {
+                config: PathBuf::from("custom.toml"),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_log_format_flag_and_env() {
+        assert_eq!(
+            parse_args(&os(&[]), None).unwrap(),
+            CliAction::Run {
+                config: PathBuf::from("sweep.toml"),
+                log_format: LogFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&os(&[]), Some("json")).unwrap(),
+            CliAction::Run {
+                config: PathBuf::from("sweep.toml"),
+                log_format: LogFormat::Json,
+            }
+        );
+        assert_eq!(
+            parse_args(&os(&["--log-format", "text"]), Some("json")).unwrap(),
+            CliAction::Run {
+                config: PathBuf::from("sweep.toml"),
+                log_format: LogFormat::Text,
+            }
+        );
+        assert_eq!(
+            parse_args(&os(&["--log-format=json", "prod.toml"]), None).unwrap(),
+            CliAction::Run {
+                config: PathBuf::from("prod.toml"),
+                log_format: LogFormat::Json,
+            }
+        );
+        assert!(parse_args(&os(&["--log-format", "yaml"]), None).is_err());
+        assert!(parse_args(&os(&[]), Some("yaml")).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_unknown_flags() {
+        assert!(parse_args(&os(&["--unknown"]), None).is_err());
+        assert!(parse_args(&os(&["-x"]), None).is_err());
+        assert!(parse_args(&os(&["a.toml", "b.toml"]), None).is_err());
+    }
+
+    #[test]
+    fn parse_ctl_subcommand() {
+        assert_eq!(
+            parse_args(&os(&["ctl", "list"]), None).unwrap(),
+            CliAction::Ctl {
+                socket: None,
+                config: None,
+                command: "list".into(),
+            }
+        );
+        assert_eq!(
+            parse_args(
+                &os(&["ctl", "--socket", "/tmp/sweep.sock", "send", "alice", "lobby"]),
+                None
+            )
+            .unwrap(),
+            CliAction::Ctl {
+                socket: Some(PathBuf::from("/tmp/sweep.sock")),
+                config: None,
+                command: "send alice lobby".into(),
+            }
+        );
+        assert_eq!(
+            parse_args(
+                &os(&["ctl", "-c", "/etc/sweep.toml", "reload"]),
+                None
+            )
+            .unwrap(),
+            CliAction::Ctl {
+                socket: None,
+                config: Some(PathBuf::from("/etc/sweep.toml")),
+                command: "reload".into(),
+            }
+        );
+        assert_eq!(
+            parse_args(&os(&["ctl", "--socket=/tmp/s.sock", "servers"]), None).unwrap(),
+            CliAction::Ctl {
+                socket: Some(PathBuf::from("/tmp/s.sock")),
+                config: None,
+                command: "servers".into(),
+            }
+        );
+        assert!(parse_args(&os(&["ctl"]), None).is_err());
+        assert!(
+            parse_args(
+                &os(&["ctl", "--socket", "a.sock", "--config", "a.toml", "list"]),
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn check_does_not_create_missing_file_and_validates_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.toml");
+        assert!(run_check(&missing).is_err());
+        assert!(
+            !missing.exists(),
+            "--check must never create a missing config file"
+        );
+
+        let valid = dir.path().join("valid.toml");
+        std::fs::write(
+            &valid,
+            r#"
+bind = "127.0.0.1:25565"
+motd = "hi"
+max_players = 10
+online_mode = false
+compression_threshold = 256
+forwarding = "none"
+try = ["lobby"]
+
+[servers]
+lobby = "127.0.0.1:30066"
+"#,
+        )
+        .unwrap();
+        assert!(run_check(&valid).is_ok());
+
+        let invalid = dir.path().join("invalid.toml");
+        std::fs::write(&invalid, "not valid toml = [").unwrap();
+        assert!(run_check(&invalid).is_err());
+    }
 }

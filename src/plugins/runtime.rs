@@ -24,7 +24,9 @@ pub(super) const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 /// Built-in Sweep command names that plugins may not override.
-const RESERVED_COMMANDS: &[&str] = &["server", "send", "glist", "alert", "perm", "plugin"];
+const RESERVED_COMMANDS: &[&str] = &[
+    "server", "send", "glist", "alert", "perm", "plugin", "restart",
+];
 
 static NEXT_PLUGIN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -294,7 +296,13 @@ impl LoadedPlugin {
 
         let plugin_label = known_name.unwrap_or(file_name);
         let (mut instance, manifest) =
-            PluginInstance::instantiate(engine, linker, &module, plugin_label, host)?;
+            match PluginInstance::instantiate(engine, linker, &module, plugin_label, host) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    host.on_plugin_failure(plugin_label);
+                    return Err(err);
+                }
+            };
 
         if !is_valid_plugin_name(&manifest.name) {
             bail!(
@@ -432,6 +440,7 @@ impl LoadedPlugin {
                 resp
             }
             Err(err) => {
+                host.on_plugin_failure(&self.name);
                 let is_trap = matches!(err, EventCallError::Trap(_));
                 let err = err.into_anyhow();
                 rt.failures += 1;

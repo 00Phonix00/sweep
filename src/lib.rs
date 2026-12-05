@@ -8,6 +8,7 @@ pub mod commands;
 pub mod component;
 pub mod config;
 pub mod console;
+pub mod control;
 pub mod floodgate;
 pub mod gui;
 pub mod hud;

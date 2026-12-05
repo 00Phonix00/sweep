@@ -251,6 +251,8 @@ async fn full_session() {
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
+        control_socket: None,
+        read_timeout_secs: 30,
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits: crate::limits::LimitsConfig {
@@ -436,6 +438,8 @@ async fn start_proxy_with(
         permissions: Default::default(),
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
         plugins_auto_reload: opts.plugins_auto_reload,
+        control_socket: None,
+        read_timeout_secs: 30,
         bungee_plugin_channel: true,
         accept_transfers: opts.accept_transfers.unwrap_or(true),
         limits,
@@ -730,6 +734,8 @@ async fn console_commands() {
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
+        control_socket: None,
+        read_timeout_secs: 30,
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits: crate::limits::LimitsConfig {
@@ -7602,6 +7608,8 @@ async fn limbo_capture_persisted_and_reloaded() {
         permissions: Default::default(),
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
         plugins_auto_reload: false,
+        control_socket: None,
+        read_timeout_secs: 30,
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits: crate::limits::LimitsConfig {
@@ -9184,4 +9192,296 @@ async fn wildcard_forced_hosts_route_clients() {
 
     let (_c3, srv3) = join_as(addr, "ApexUser", "example.com", None).await;
     assert_eq!(srv3, "a");
+}
+
+#[tokio::test]
+async fn reload_warns_on_non_hot_reloadable_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("sweep.toml");
+    let base = r#"
+bind = "127.0.0.1:25565"
+motd = "hello"
+max_players = 10
+online_mode = false
+compression_threshold = 256
+forwarding = "none"
+plugins_dir = "plugins"
+try = ["lobby"]
+
+[servers]
+lobby = "127.0.0.1:30066"
+
+[metrics]
+enabled = false
+bind = "127.0.0.1:9225"
+
+[permissions]
+storage = "sqlite:luckperms-sqlite.db"
+table_prefix = "luckperms_"
+sync_interval_secs = 30
+"#;
+    std::fs::write(&cfg_path, base).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let perms = test_perms(dir.path()).await;
+    let proxy = Proxy::new(cfg, Some(cfg_path.clone()), perms).unwrap();
+
+    // Reloading identical config yields no warnings.
+    assert!(proxy.reload().unwrap().is_empty());
+
+    // Changing all non-hot-reloadable settings yields a warning for each.
+    let updated = r#"
+bind = "127.0.0.1:25566"
+motd = "hello"
+max_players = 10
+online_mode = false
+compression_threshold = 256
+forwarding = "none"
+plugins_dir = "other_plugins"
+control_socket = "sweep.sock"
+try = ["lobby"]
+
+[servers]
+lobby = "127.0.0.1:30066"
+
+[metrics]
+enabled = true
+bind = "127.0.0.1:9226"
+
+[permissions]
+storage = "sqlite:other.db"
+table_prefix = "luckperms_"
+sync_interval_secs = 30
+"#;
+    std::fs::write(&cfg_path, updated).unwrap();
+    let warnings = proxy.reload().unwrap();
+    assert!(warnings.iter().any(|w| w.contains("bind")));
+    assert!(warnings.iter().any(|w| w.contains("[metrics]")));
+    assert!(warnings.iter().any(|w| w.contains("[permissions]")));
+    assert!(warnings.iter().any(|w| w.contains("plugins_dir")));
+    assert!(warnings.iter().any(|w| w.contains("control_socket")));
+}
+
+#[tokio::test]
+async fn plugin_trap_increments_proxy_plugin_failure_metric() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        bind: String::new(),
+        motd: "test".into(),
+        max_players: 10,
+        online_mode: false,
+        compression_threshold: 64,
+        forwarding: Forwarding::None,
+        forwarding_secret: String::new(),
+        favicon: None,
+        seamless_switch: false,
+        try_servers: vec!["a".into()],
+        servers: BTreeMap::from([("a".into(), "127.0.0.1:25566".into())]),
+        forced_hosts: BTreeMap::new(),
+        proxy_protocol: false,
+        favicon_data: None,
+        permissions: Default::default(),
+        plugins_dir: "plugins".into(),
+        plugins_auto_reload: false,
+        control_socket: None,
+        read_timeout_secs: 30,
+        bungee_plugin_channel: true,
+        accept_transfers: true,
+        limits: Default::default(),
+        groups: Default::default(),
+        metrics: Default::default(),
+        limbo: Default::default(),
+        floodgate: Default::default(),
+    };
+    let perms = test_perms(dir.path()).await;
+    let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());
+
+    let manifest = r#"{"abi":1,"name":"boom","version":"1.0","events":["login"]}"#;
+    let m_len = manifest.len();
+    let m_esc = manifest.replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"
+        (module
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param i32 i32) (result i64)
+                unreachable
+            )
+        )
+        "#
+    );
+    let wasm = wat::parse_str(&src).unwrap();
+    let mut plugins = crate::plugins::Plugins::none();
+    plugins
+        .load_bytes("boom.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let _ = proxy.plugins().dispatch(
+        &crate::plugins::Event::Login {
+            player: serde_json::json!({"name": "Steve"}),
+        },
+        proxy.as_ref(),
+    );
+
+    let rendered = proxy.metrics.render(proxy.as_ref());
+    assert!(
+        rendered.contains("sweep_plugin_failures_total{plugin=\"boom\"} 1\n"),
+        "expected plugin failure metric in:\n{rendered}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_socket_round_trip_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("sweep.sock");
+
+    // Refuses to overwrite a regular file.
+    let regular = dir.path().join("not-a-socket");
+    std::fs::write(&regular, b"hello").unwrap();
+    assert!(crate::control::bind(&regular).is_err());
+
+    // Create a stale socket and verify bind() cleans it up.
+    {
+        let _stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    }
+    assert!(sock_path.exists());
+
+    let listener = crate::control::bind(&sock_path).unwrap();
+    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Binding again while live must fail.
+    assert!(crate::control::bind(&sock_path).is_err());
+
+    let cfg = Config {
+        bind: String::new(),
+        motd: "test".into(),
+        max_players: 10,
+        online_mode: false,
+        compression_threshold: 64,
+        forwarding: Forwarding::None,
+        forwarding_secret: String::new(),
+        favicon: None,
+        seamless_switch: false,
+        try_servers: vec!["lobby".into()],
+        servers: BTreeMap::from([("lobby".into(), "127.0.0.1:25566".into())]),
+        forced_hosts: BTreeMap::new(),
+        proxy_protocol: false,
+        favicon_data: None,
+        permissions: Default::default(),
+        plugins_dir: "plugins".into(),
+        plugins_auto_reload: false,
+        control_socket: Some("sweep.sock".into()),
+        read_timeout_secs: 30,
+        bungee_plugin_channel: true,
+        accept_transfers: true,
+        limits: Default::default(),
+        groups: Default::default(),
+        metrics: Default::default(),
+        limbo: Default::default(),
+        floodgate: Default::default(),
+    };
+    let perms = test_perms(dir.path()).await;
+    let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());
+    proxy.set_control_socket_path(sock_path.clone());
+
+    let server_task = tokio::spawn(crate::control::serve(listener, proxy.clone()));
+
+    let list_out = crate::control::send_command(&sock_path, "list")
+        .await
+        .unwrap();
+    assert!(list_out.contains("0 player(s) online"));
+
+    let help_out = crate::control::send_command(&sock_path, "help")
+        .await
+        .unwrap();
+    assert!(help_out.contains("reload"));
+
+    let unknown_out = crate::control::send_command(&sock_path, "nosuchcmd")
+        .await
+        .unwrap();
+    assert!(unknown_out.contains("unknown command nosuchcmd"));
+
+    server_task.abort();
+    proxy.cleanup_control_socket();
+    assert!(!sock_path.exists());
+}
+
+#[tokio::test]
+async fn play_read_timeout_closes_silent_session() {
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        bind: String::new(),
+        motd: "test".into(),
+        max_players: 10,
+        online_mode: false,
+        compression_threshold: 64,
+        forwarding: Forwarding::Modern,
+        forwarding_secret: SECRET.into(),
+        favicon: None,
+        seamless_switch: false,
+        try_servers: vec!["a".into()],
+        servers: BTreeMap::from([("a".into(), a)]),
+        forced_hosts: BTreeMap::new(),
+        proxy_protocol: false,
+        favicon_data: None,
+        permissions: Default::default(),
+        plugins_dir: "plugins".into(),
+        plugins_auto_reload: false,
+        control_socket: None,
+        read_timeout_secs: 1,
+        bungee_plugin_channel: true,
+        accept_transfers: true,
+        limits: crate::limits::LimitsConfig {
+            exempt: vec!["127.0.0.0/8".into(), "::1".into()],
+            ..Default::default()
+        },
+        groups: Default::default(),
+        metrics: Default::default(),
+        limbo: Default::default(),
+        floodgate: Default::default(),
+    };
+    let perms = test_perms(dir.path()).await;
+    let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let p_clone = proxy.clone();
+    tokio::spawn(async move {
+        if let Ok((stream, addr)) = listener.accept().await {
+            let _ = session::handle(p_clone, stream, addr).await;
+        }
+    });
+
+    let (mut c, _srv) =
+        login_and_configure_proto(proxy_addr, "IdlePlayer", PROTO, "localhost", 25565).await;
+    assert_eq!(proxy.player_list().len(), 1);
+
+    // Stay silent longer than read_timeout_secs (1s); proxy should close the connection.
+    let res = tokio::time::timeout(Duration::from_secs(3), c.read()).await;
+    assert!(
+        matches!(res, Ok(Err(_))),
+        "expected silent connection to be closed by read_timeout_secs, got {res:?}"
+    );
 }

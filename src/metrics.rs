@@ -528,18 +528,25 @@ async fn handle_connection(
         return Ok(());
     };
 
-    let (status_line, content_type, body) = if headers_complete(&bytes) && is_metrics_get(&bytes) {
-        (
+    let (status_line, content_type, body) = match headers_complete(&bytes)
+        .then(|| parse_get_path(&bytes))
+        .flatten()
+    {
+        Some("/metrics") => (
             "HTTP/1.1 200 OK",
             "text/plain; version=0.0.4",
             metrics.render(&*snap),
-        )
-    } else {
-        (
+        ),
+        Some("/healthz" | "/readyz") => (
+            "HTTP/1.1 200 OK",
+            "text/plain; charset=utf-8",
+            "ok\n".to_string(),
+        ),
+        _ => (
             "HTTP/1.1 404 Not Found",
             "text/plain; charset=utf-8",
             "not found\n".to_string(),
-        )
+        ),
     };
 
     let header = format!(
@@ -580,17 +587,15 @@ fn headers_complete(buf: &[u8]) -> bool {
     buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
 }
 
-fn is_metrics_get(buf: &[u8]) -> bool {
+fn parse_get_path(buf: &[u8]) -> Option<&str> {
     let first_line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
-    let Ok(line) = std::str::from_utf8(&buf[..first_line_end]) else {
-        return false;
-    };
+    let line = std::str::from_utf8(&buf[..first_line_end]).ok()?;
     let line = line.trim_end_matches('\r');
     let mut parts = line.split_whitespace();
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some("GET"), Some("/metrics"), Some(ver)) if ver.starts_with("HTTP/1.")
-    )
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("GET"), Some(path), Some(ver)) if ver.starts_with("HTTP/1.") => Some(path),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +764,23 @@ mod tests {
         assert!(ok_resp.contains("Connection: close\r\n"));
         assert!(ok_resp.contains("sweep_players{server=\"lobby\"} 7\n"));
         assert!(ok_resp.contains("sweep_connections_total 1\n"));
+
+        let healthz_resp =
+            send_raw_http(addr, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(healthz_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(healthz_resp.ends_with("\r\n\r\nok\n"));
+
+        let readyz_resp =
+            send_raw_http(addr, b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(readyz_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(readyz_resp.ends_with("\r\n\r\nok\n"));
+
+        let post_healthz = send_raw_http(
+            addr,
+            b"POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(post_healthz.starts_with("HTTP/1.1 404 Not Found\r\n"));
 
         let missing_resp =
             send_raw_http(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;

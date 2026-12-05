@@ -25,6 +25,9 @@ use self::runtime::{LoadedPlugin, PluginState, build_engine, build_linker};
 pub trait Host: Send + Sync {
     /// `plugin` is the calling plugin's name (for `data_*` and logging).
     fn call(&self, plugin: &str, request: &Value) -> Value;
+
+    /// Called when a plugin traps, exhausts fuel, or fails an invocation.
+    fn on_plugin_failure(&self, _plugin: &str) {}
 }
 
 /// A command a plugin registered in its manifest.
@@ -2520,5 +2523,76 @@ mod tests {
                 json!({"event": "enable", "reason": "reload"}),
             )]
         );
+    }
+
+    #[test]
+    fn restart_command_is_reserved() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let manifest = r#"{"abi":1,"name":"res","version":"1.0","events":["command"],"commands":[{"name":"restart","description":"override"},{"name":"mycmd","description":"ok"}]}"#;
+        let wasm = simple_plugin_wat(manifest, None);
+        plugins.load_bytes("res.wasm", &wasm, &host).unwrap();
+        let names: Vec<String> = plugins.commands().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, vec!["mycmd"]);
+    }
+
+    #[test]
+    fn plugin_failure_callback_invoked_on_trap() {
+        struct CountingHost {
+            failures: std::sync::Mutex<Vec<String>>,
+        }
+        impl Host for CountingHost {
+            fn call(&self, _plugin: &str, _request: &Value) -> Value {
+                Value::Null
+            }
+            fn on_plugin_failure(&self, plugin: &str) {
+                self.failures.lock().unwrap().push(plugin.to_string());
+            }
+        }
+
+        let host = CountingHost {
+            failures: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut plugins = Plugins::none();
+        let manifest = r#"{"abi":1,"name":"crasher","version":"1.0","events":["login"]}"#;
+        let m_len = manifest.len();
+        let m_esc = wat_escape(manifest);
+        let src = format!(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{m_esc}")
+                (func $pack (param $ptr i32) (param $len i32) (result i64)
+                    (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))
+                    )
+                )
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $heap))
+                    (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                    (local.get $ptr)
+                )
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {m_len}))
+                )
+                (func (export "sweep_event") (param i32 i32) (result i64)
+                    unreachable
+                )
+            )
+            "#
+        );
+        let wasm = wat::parse_str(&src).unwrap();
+        plugins.load_bytes("crasher.wasm", &wasm, &host).unwrap();
+
+        let _ = plugins.dispatch(
+            &Event::Login {
+                player: json!({"name": "Steve"}),
+            },
+            &host,
+        );
+        assert_eq!(host.failures.lock().unwrap().as_slice(), ["crasher"]);
     }
 }

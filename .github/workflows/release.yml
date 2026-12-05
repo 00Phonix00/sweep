@@ -79,6 +79,17 @@ jobs:
             (cd "$dir" && cargo build --release --target wasm32-unknown-unknown)
             cp "$dir"target/wasm32-unknown-unknown/release/*.wasm "out/plugin-$name.wasm"
           done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pdk-ts/package-lock.json
+      - name: Build TypeScript example plugin
+        working-directory: pdk-ts
+        run: |
+          npm ci
+          npm run build:example
+          cp examples/hello/build/hello.wasm ../out/plugin-hello-ts.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: plugins

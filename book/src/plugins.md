@@ -18,5 +18,6 @@ Sweep loads compiled WebAssembly (`.wasm`) plugins from the `plugins_dir` folder
 ## Next Steps
 
 - [Writing a Plugin in Rust](./plugins-rust.md) using the `sweep-pdk` crate in `pdk/`.
+- [Writing a Plugin in TypeScript](./plugins-typescript.md) using the `@sweep/pdk` AssemblyScript kit in `pdk-ts/`.
 - [Plugin ABI (v1)](./plugins-abi.md) for the low-level JSON/WebAssembly contract for any language targeting `wasm32-unknown-unknown`.
 - [Example Plugins](./plugins-examples.md) included in `plugin-examples/`.

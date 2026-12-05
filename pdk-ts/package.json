@@ -1,0 +1,24 @@
+{
+  "name": "@sweep/pdk",
+  "version": "0.1.0",
+  "description": "TypeScript (AssemblyScript) Plugin Development Kit for Sweep WebAssembly plugins",
+  "type": "module",
+  "license": "MIT",
+  "ascMain": "./assembly/index.ts",
+  "exports": {
+    "./assembly": "./assembly/index.ts",
+    "./assembly/*": "./assembly/*.ts"
+  },
+  "scripts": {
+    "build:example": "asc examples/hello/assembly/index.ts --config asconfig.json --outFile examples/hello/build/hello.wasm",
+    "test": "npm run build:example && node --test test/*.test.mjs"
+  },
+  "files": [
+    "assembly/",
+    "asconfig.json",
+    "README.md"
+  ],
+  "devDependencies": {
+    "assemblyscript": "0.28.21"
+  }
+}

@@ -60,6 +60,28 @@ jobs:
           done
           ls -l plugin-examples/*/target/wasm32-unknown-unknown/release/*.wasm
 
+  plugins-ts:
+    name: TypeScript plugin kit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        shell: bash
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch -q --depth=1 origin "${{ github.sha }}"
+          git checkout -q FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pdk-ts/package-lock.json
+      - name: Install, build example, and test
+        working-directory: pdk-ts
+        run: |
+          npm ci
+          npm test
+
   build:
     name: Release build (${{ matrix.artifact }})
     needs: check

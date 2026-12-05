@@ -27,7 +27,7 @@ use crate::auth::{self, KeyPair, Profile, Property};
 use crate::backend::{self, Player};
 use crate::balance;
 use crate::bungeecord;
-use crate::codec::{Conn, PacketReader, PacketWriter};
+use crate::codec::{Conn, PacketReader, PacketWriter, RawPacket};
 use crate::commands;
 use crate::component::Text;
 use crate::config::Config;
@@ -4902,11 +4902,11 @@ impl Drop for TaskGuard {
 
 /// Moves a reader into its own task so reads are cancel-safe inside `select!`.
 /// The channel closes when the peer disconnects or sends garbage.
-fn spawn_reader(mut reader: PacketReader) -> (TaskGuard, mpsc::Receiver<Packet>) {
+fn spawn_reader(mut reader: PacketReader) -> (TaskGuard, mpsc::Receiver<RawPacket>) {
     let (tx, rx) = mpsc::channel(256);
     let task = tokio::spawn(async move {
         loop {
-            match reader.read().await {
+            match reader.read_raw().await {
                 Ok(Some(p)) => {
                     if tx.send(p).await.is_err() {
                         return;
@@ -4923,7 +4923,7 @@ fn spawn_reader(mut reader: PacketReader) -> (TaskGuard, mpsc::Receiver<Packet>)
     (TaskGuard(task), rx)
 }
 
-async fn recv_backend(backend: &mut Option<Backend>) -> Option<Packet> {
+async fn recv_backend(backend: &mut Option<Backend>) -> Option<RawPacket> {
     match backend.as_mut() {
         Some(b) => b.rx.recv().await,
         None => std::future::pending().await,
@@ -4933,7 +4933,7 @@ async fn recv_backend(backend: &mut Option<Backend>) -> Option<Packet> {
 struct Backend {
     name: String,
     writer: PacketWriter,
-    rx: mpsc::Receiver<Packet>,
+    rx: mpsc::Receiver<RawPacket>,
     _task: TaskGuard,
     /// Set once the backend sent a kick, so its disconnect isn't treated as a crash.
     kicked: bool,
@@ -4962,7 +4962,7 @@ struct Session<'a> {
     port: u16,
     resume_server: Option<String>,
     client: PacketWriter,
-    client_rx: mpsc::Receiver<Packet>,
+    client_rx: mpsc::Receiver<RawPacket>,
     _client_task: TaskGuard,
     control_rx: mpsc::UnboundedReceiver<Control>,
     backend: Option<Backend>,
@@ -5436,7 +5436,8 @@ impl Session<'_> {
                     let c_pkt = tokio::time::timeout_at(deadline, self.client_rx.recv())
                         .await
                         .context("timed out waiting for known packs")?
-                        .context("client disconnected during limbo known packs")?;
+                        .context("client disconnected during limbo known packs")?
+                        .decode()?;
                     if self.handle_limbo_config_client_packet(&c_pkt) {
                         continue;
                     }
@@ -5454,7 +5455,8 @@ impl Session<'_> {
             let c_pkt = tokio::time::timeout_at(deadline, self.client_rx.recv())
                 .await
                 .context("timed out waiting for finish configuration ack")?
-                .context("client disconnected during limbo configuration")?;
+                .context("client disconnected during limbo configuration")?
+                .decode()?;
             if self.handle_limbo_config_client_packet(&c_pkt) {
                 continue;
             }
@@ -6049,7 +6051,39 @@ impl Session<'_> {
 
     // ---------------------------------------------------------------- client -> backend
 
-    async fn on_client(&mut self, p: Packet) -> Result<Flow> {
+    fn needs_inspect_client_play(&self, id: i32) -> bool {
+        let ids = &self.ids;
+        if id == ids.play_sb_container_click
+            || id == ids.play_sb_container_close
+            || id == ids.play_sb_interact
+            || Some(id) == ids.play_sb_attack
+            || id == ids.play_sb_move_pos
+            || id == ids.play_sb_move_pos_rot
+            || id == ids.play_sb_config_ack
+            || id == ids.play_sb_keepalive
+            || id == ids.play_sb_client_info
+            || id == ids.play_sb_signed_command
+            || Some(id) == ids.play_sb_unsigned_command
+            || id == ids.play_sb_suggestions_request
+            || id == ids.play_sb_chat
+            || id == ids.play_sb_plugin
+        {
+            return true;
+        }
+        if !self.entity_map.is_identity()
+            && self.play.as_ref().is_some_and(|t| t.sb.get(id).is_some())
+        {
+            return true;
+        }
+        false
+    }
+
+    async fn on_client(&mut self, raw: RawPacket) -> Result<Flow> {
+        if self.state == State::Play && !self.needs_inspect_client_play(raw.id) {
+            self.send_backend_raw(raw).await?;
+            return Ok(Flow::Continue);
+        }
+        let p = raw.decode()?;
         let ids = self.ids;
         match self.state {
             State::Config => {
@@ -6241,11 +6275,25 @@ impl Session<'_> {
         self.client.write(p).await
     }
 
+    async fn send_client_raw(&mut self, raw: RawPacket) -> Result<()> {
+        self.proxy.metrics.bytes(raw.payload_len as u64, 0);
+        self.client.write_raw(raw).await
+    }
+
     async fn send_backend(&mut self, p: &Packet) -> Result<()> {
         if let Some(b) = &mut self.backend {
             self.proxy.metrics.bytes(0, p.data.len() as u64);
             // A write failure means the backend is gone; its reader will report it.
             let _ = b.writer.write(p).await;
+        }
+        Ok(())
+    }
+
+    async fn send_backend_raw(&mut self, raw: RawPacket) -> Result<()> {
+        if let Some(b) = &mut self.backend {
+            self.proxy.metrics.bytes(0, raw.payload_len as u64);
+            // A write failure means the backend is gone; its reader will report it.
+            let _ = b.writer.write_raw(raw).await;
         }
         Ok(())
     }
@@ -6334,7 +6382,71 @@ impl Session<'_> {
 
     // ---------------------------------------------------------------- backend -> client
 
-    async fn on_backend(&mut self, mut p: Packet) -> Result<Flow> {
+    fn needs_inspect_backend_play(&self, id: i32) -> bool {
+        let ids = &self.ids;
+        if id == ids.play_cb_login
+            || id == ids.play_cb_plugin
+            || id == ids.play_cb_open_screen
+            || id == ids.play_cb_container_close
+            || id == ids.play_cb_keepalive
+            || id == ids.play_cb_player_info_update
+            || id == ids.play_cb_player_info_remove
+            || id == ids.play_cb_boss_bar
+            || id == ids.play_cb_header_footer
+            || id == ids.play_cb_display_objective
+            || id == ids.play_cb_update_objectives
+            || id == ids.play_cb_teams
+            || id == ids.play_cb_disconnect
+            || id == ids.play_cb_commands
+        {
+            return true;
+        }
+        if let Some(t) = &self.play {
+            let pp = t.pp;
+            let opt = Some(id);
+            if opt == pp.cb_login
+                || opt == pp.cb_respawn
+                || opt == pp.cb_spawn_entity
+                || opt == pp.cb_spawn_entity_experience_orb
+                || opt == pp.cb_entity_destroy
+                || opt == pp.cb_map_chunk
+                || opt == pp.cb_unload_chunk
+                || opt == pp.cb_entity_effect
+                || opt == pp.cb_remove_entity_effect
+                || opt == pp.cb_scoreboard_objective
+                || opt == pp.cb_teams
+            {
+                return true;
+            }
+            if !self.entity_map.is_identity() && t.cb.get(id).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn on_backend(&mut self, raw: RawPacket) -> Result<Flow> {
+        if self.state == State::Play && !self.awaiting_login {
+            // Chunk packets are the largest in Play and only need their leading (x, z)
+            // coordinates tracked for seamless world unloading: peek 8 bytes and forward raw.
+            if self
+                .play
+                .as_ref()
+                .is_some_and(|t| t.pp.cb_map_chunk == Some(raw.id))
+                && let Ok(coords) = raw.peek_payload::<8>()
+            {
+                let x = i32::from_be_bytes(coords[0..4].try_into().unwrap());
+                let z = i32::from_be_bytes(coords[4..8].try_into().unwrap());
+                self.world.track_chunk(x, z);
+                self.send_client_raw(raw).await?;
+                return Ok(Flow::Continue);
+            }
+            if !self.needs_inspect_backend_play(raw.id) {
+                self.send_client_raw(raw).await?;
+                return Ok(Flow::Continue);
+            }
+        }
+        let mut p = raw.decode()?;
         match self.state {
             State::Config => {
                 if p.id == self.ids.cfg_cb_plugin {
@@ -7115,7 +7227,7 @@ impl Session<'_> {
                     return Ok(Seamless::Fallback(buffered));
                 }
                 Ok(None) => return Ok(Seamless::Done), // gone: the main loop reports it
-                Ok(Some(p)) => p,
+                Ok(Some(raw)) => raw.decode()?,
             };
             let w = &mut backend.writer;
             if p.id == ids.cfg_cb_keepalive {

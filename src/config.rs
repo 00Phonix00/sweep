@@ -6,6 +6,18 @@ use base64::Engine;
 use rand::{Rng, distributions::Alphanumeric};
 use serde::Deserialize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PingPassthrough {
+    /// Answer server list pings using Sweep's own MOTD, favicon, and player count.
+    #[default]
+    Disabled,
+    /// Pass through the target backend's description/MOTD (falling back to Sweep's config if offline).
+    Description,
+    /// Pass through the target backend's description, favicon, players, and version metadata.
+    All,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Forwarding {
@@ -30,6 +42,9 @@ pub struct Config {
     pub forwarding_secret: String,
     #[serde(default)]
     pub favicon: Option<String>,
+    /// Pass through backend server list ping metadata ("disabled", "description", or "all").
+    #[serde(default)]
+    pub ping_passthrough: PingPassthrough,
     /// Switch servers without the "Reconfiguring"/loading screens when possible.
     #[serde(default)]
     pub seamless_switch: bool,
@@ -144,6 +159,12 @@ plugins_auto_reload = false
 # Optional 64x64 PNG shown in the server list.
 # favicon = "server-icon.png"
 
+# Pass through backend server list ping metadata (respecting forced_hosts -> try):
+#   "disabled"    - use Sweep's own motd, favicon and player counts (default)
+#   "description" - pass through the target backend's MOTD/description
+#   "all"         - pass through description, favicon, players/sample and version
+ping_passthrough = "disabled"
+
 # Servers tried in order when a player joins or is kicked.
 try = ["lobby"]
 
@@ -192,6 +213,8 @@ fallback = false
 join_when_down = false
 probe = true
 listed = false
+reconnect = true
+reconnect_delay_ms = 250
 
 # Permissions are stored in LuckPerms' database format. Point this at the same
 # database as LuckPerms on your backends to share ranks across the whole network.
@@ -401,6 +424,7 @@ mod tests {
         assert!(cfg.forced_hosts.is_empty());
         assert!(!cfg.proxy_protocol);
         assert!(cfg.accept_transfers);
+        assert_eq!(cfg.ping_passthrough, PingPassthrough::Disabled);
     }
 
     #[test]
@@ -428,5 +452,39 @@ mod tests {
         assert_eq!(cfg.servers_for("other.example.com"), ["lobby"]);
         cfg.forced_hosts.insert("x".into(), vec!["nope".into()]);
         assert!(cfg.prepare(Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn ping_passthrough_and_limbo_reconnect_parse() {
+        let base = template();
+        let cfg: Config = toml::from_str(&base).unwrap();
+        assert_eq!(cfg.ping_passthrough, PingPassthrough::Disabled);
+        assert!(cfg.limbo.reconnect);
+        assert_eq!(cfg.limbo.reconnect_delay_ms, 250);
+
+        let desc_toml = base.replace(
+            r#"ping_passthrough = "disabled""#,
+            r#"ping_passthrough = "description""#,
+        );
+        let cfg: Config = toml::from_str(&desc_toml).unwrap();
+        assert_eq!(cfg.ping_passthrough, PingPassthrough::Description);
+
+        let all_toml = base
+            .replace(
+                r#"ping_passthrough = "disabled""#,
+                r#"ping_passthrough = "all""#,
+            )
+            .replace("reconnect = true", "reconnect = false")
+            .replace("reconnect_delay_ms = 250", "reconnect_delay_ms = 500");
+        let cfg: Config = toml::from_str(&all_toml).unwrap();
+        assert_eq!(cfg.ping_passthrough, PingPassthrough::All);
+        assert!(!cfg.limbo.reconnect);
+        assert_eq!(cfg.limbo.reconnect_delay_ms, 500);
+
+        let bad_toml = base.replace(
+            r#"ping_passthrough = "disabled""#,
+            r#"ping_passthrough = "invalid""#,
+        );
+        assert!(toml::from_str::<Config>(&bad_toml).is_err());
     }
 }

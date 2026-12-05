@@ -19,11 +19,21 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// Answered the last ping: players it reports and round trip in milliseconds.
+    /// Answered the last ping: players it reports, round trip in milliseconds, and status metadata.
     Online {
         players: i32,
         max: i32,
         ping_ms: u64,
+        /// Raw JSON `description` component from the backend status response.
+        description: Option<serde_json::Value>,
+        /// Optional `data:image/png;base64,...` favicon from the backend.
+        favicon: Option<String>,
+        /// Backend reported `version.name`.
+        version_name: Option<String>,
+        /// Backend reported `version.protocol`.
+        version_protocol: Option<i32>,
+        /// Backend reported `players.sample` array.
+        sample: Vec<serde_json::Value>,
     },
     /// Did not answer the last ping.
     Offline(String),
@@ -62,10 +72,23 @@ async fn ping_inner(addr: &str) -> Result<Status> {
     }
     let json: serde_json::Value = serde_json::from_str(&p.reader().string(32767)?)?;
     let players = &json["players"];
+    let description = json.get("description").filter(|v| !v.is_null()).cloned();
+    let favicon = json["favicon"]
+        .as_str()
+        .filter(|f| f.starts_with("data:image/png;base64,") && f.len() <= 64 * 1024)
+        .map(str::to_string);
+    let version_name = json["version"]["name"].as_str().map(str::to_string);
+    let version_protocol = json["version"]["protocol"].as_i64().map(|p| p as i32);
+    let sample = players["sample"].as_array().cloned().unwrap_or_default();
     Ok(Status::Online {
         players: players["online"].as_i64().unwrap_or(0) as i32,
         max: players["max"].as_i64().unwrap_or(0) as i32,
         ping_ms: started.elapsed().as_millis() as u64,
+        description,
+        favicon,
+        version_name,
+        version_protocol,
+        sample,
     })
 }
 
@@ -116,9 +139,15 @@ pub async fn ping_all(proxy: &Proxy) {
             statuses.insert(name, status);
         }
     }
-    if !came_online.is_empty() && proxy.limbo_active() && cfg.limbo.probe {
-        for (name, addr) in came_online {
-            proxy.spawn_probe_backend(name, addr);
+    if !came_online.is_empty() && proxy.limbo_active() {
+        if cfg.limbo.probe {
+            for (name, addr) in &came_online {
+                proxy.spawn_probe_backend(name.clone(), addr.clone());
+            }
+        }
+        if cfg.limbo.reconnect {
+            let recovered: Vec<String> = came_online.into_iter().map(|(name, _)| name).collect();
+            proxy.spawn_limbo_reconnect(recovered);
         }
     }
 }

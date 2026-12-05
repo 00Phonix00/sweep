@@ -87,6 +87,10 @@ pub struct LimboConfig {
     pub join_when_down: bool,
     pub probe: bool,
     pub listed: bool,
+    /// Automatically reconnect fallback-limbo players when their backend or a `try` server recovers.
+    pub reconnect: bool,
+    /// Stagger delay in milliseconds between reconnecting each player on backend recovery.
+    pub reconnect_delay_ms: u64,
 }
 
 impl Default for LimboConfig {
@@ -104,6 +108,8 @@ impl Default for LimboConfig {
             join_when_down: false,
             probe: true,
             listed: false,
+            reconnect: true,
+            reconnect_delay_ms: 250,
         }
     }
 }

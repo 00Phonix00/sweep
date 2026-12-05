@@ -53,6 +53,12 @@ pub struct Config {
     /// Watch `plugins_dir` every 2 seconds and hot-reload changed or newly added `.wasm` files.
     #[serde(default)]
     pub plugins_auto_reload: bool,
+    /// Optional Unix domain socket path for headless local control (`sweep ctl`).
+    #[serde(default)]
+    pub control_socket: Option<String>,
+    /// Idle read timeout in seconds for active Play connections (0 disables).
+    #[serde(default = "default_read_timeout_secs")]
+    pub read_timeout_secs: u64,
     /// Answer the BungeeCord plugin messaging channel for backend plugins.
     #[serde(default = "yes")]
     pub bungee_plugin_channel: bool,
@@ -85,6 +91,10 @@ fn yes() -> bool {
 
 fn default_plugins_dir() -> String {
     "plugins".into()
+}
+
+fn default_read_timeout_secs() -> u64 {
+    30
 }
 
 fn template() -> String {
@@ -140,6 +150,12 @@ plugins_dir = "plugins"
 # Watch the plugins folder every 2 seconds and reload changed or new .wasm files
 # automatically (useful during plugin development).
 plugins_auto_reload = false
+
+# Idle read timeout in seconds for active Play connections (0 disables).
+read_timeout_secs = 30
+
+# Optional Unix domain socket for headless local control (`sweep ctl <command>`).
+# control_socket = "sweep.sock"
 
 # Optional 64x64 PNG shown in the server list.
 # favicon = "server-icon.png"

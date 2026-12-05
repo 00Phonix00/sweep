@@ -37,6 +37,7 @@ async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn
     let stream = TcpStream::connect(addr)
         .await
         .context("connection refused")?;
+    configure_keepalive(&stream);
     let mut conn = Conn::new(stream);
 
     let (host, port) = addr.rsplit_once(':').context("bad address")?;
@@ -102,6 +103,24 @@ async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn
             }
             _ => {}
         }
+    }
+}
+
+fn configure_keepalive(stream: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    let ka = ka.with_retries(3);
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&ka) {
+        tracing::debug!("failed to enable TCP keepalive on backend socket: {e}");
     }
 }
 

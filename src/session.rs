@@ -109,6 +109,7 @@ pub struct Proxy {
     restarting: AtomicBool,
     restarting_watch: tokio::sync::watch::Sender<bool>,
     restart_tx: OnceLock<mpsc::Sender<()>>,
+    control_socket_path: OnceLock<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -371,6 +372,7 @@ impl Proxy {
             restarting: AtomicBool::new(false),
             restarting_watch,
             restart_tx: OnceLock::new(),
+            control_socket_path: OnceLock::new(),
         };
         proxy.limbo.load_from_dir(&proxy.limbo_dir());
         Ok(proxy)
@@ -386,6 +388,16 @@ impl Proxy {
 
     pub fn set_restart_tx(&self, tx: mpsc::Sender<()>) {
         let _ = self.restart_tx.set(tx);
+    }
+
+    pub fn set_control_socket_path(&self, path: PathBuf) {
+        let _ = self.control_socket_path.set(path);
+    }
+
+    pub fn cleanup_control_socket(&self) {
+        if let Some(path) = self.control_socket_path.get() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Triggers a zero-downtime restart if a restart handler is registered and not already running.
@@ -881,6 +893,18 @@ impl Proxy {
             let mut guard = self.cfg.write().unwrap();
             if new_cfg.bind != guard.bind {
                 warnings.push("bind address changed: restart Sweep to apply it".into());
+            }
+            if new_cfg.metrics != guard.metrics {
+                warnings.push("[metrics] changed: restart Sweep to apply it".into());
+            }
+            if new_cfg.permissions != guard.permissions {
+                warnings.push("[permissions] changed: restart Sweep to apply it".into());
+            }
+            if new_cfg.plugins_dir != guard.plugins_dir {
+                warnings.push("plugins_dir changed: restart Sweep to apply it".into());
+            }
+            if new_cfg.control_socket != guard.control_socket {
+                warnings.push("control_socket changed: restart Sweep to apply it".into());
             }
             *guard = Arc::new(new_cfg);
         }
@@ -3219,6 +3243,10 @@ fn err_json(msg: &str) -> Value {
 }
 
 impl Host for Proxy {
+    fn on_plugin_failure(&self, plugin: &str) {
+        self.metrics.plugin_failure(plugin);
+    }
+
     fn call(&self, plugin: &str, request: &Value) -> Value {
         let Some(op) = request.get("op").and_then(Value::as_str) else {
             return err_json("missing 'op'");
@@ -4783,7 +4811,8 @@ async fn login(
         floodgate: floodgate_data,
     };
     let Conn { reader, writer } = conn;
-    let (client_task, client_rx) = spawn_reader(reader);
+    let read_timeout = play_read_timeout(&proxy.cfg());
+    let (client_task, client_rx) = spawn_reader(reader, read_timeout);
 
     let mut session = Session {
         proxy,
@@ -4900,13 +4929,30 @@ impl Drop for TaskGuard {
     }
 }
 
+fn play_read_timeout(cfg: &Config) -> Option<Duration> {
+    (cfg.read_timeout_secs > 0).then(|| Duration::from_secs(cfg.read_timeout_secs))
+}
+
 /// Moves a reader into its own task so reads are cancel-safe inside `select!`.
-/// The channel closes when the peer disconnects or sends garbage.
-fn spawn_reader(mut reader: PacketReader) -> (TaskGuard, mpsc::Receiver<Packet>) {
+/// The channel closes when the peer disconnects, times out, or sends garbage.
+fn spawn_reader(
+    mut reader: PacketReader,
+    read_timeout: Option<Duration>,
+) -> (TaskGuard, mpsc::Receiver<Packet>) {
     let (tx, rx) = mpsc::channel(256);
     let task = tokio::spawn(async move {
         loop {
-            match reader.read().await {
+            let res = match read_timeout {
+                Some(dur) => match timeout(dur, reader.read()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        tracing::debug!("read timed out after {dur:?}");
+                        return;
+                    }
+                },
+                None => reader.read().await,
+            };
+            match res {
                 Ok(Some(p)) => {
                     if tx.send(p).await.is_err() {
                         return;
@@ -7018,7 +7064,7 @@ impl Session<'_> {
         let addr = cfg.servers.get(name).context("unknown server")?;
         let conn = backend::connect(&cfg, addr, &self.player).await?;
         let Conn { reader, writer } = conn;
-        let (task, rx) = spawn_reader(reader);
+        let (task, rx) = spawn_reader(reader, play_read_timeout(&cfg));
         Ok(Backend {
             name: name.to_owned(),
             writer,

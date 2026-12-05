@@ -249,6 +249,7 @@ pub async fn run(proxy: Arc<Proxy>) {
 /// Kicks everyone and exits after a brief pause so disconnect packets flush.
 pub async fn shutdown(proxy: &Proxy) {
     tracing::info!("shutting down");
+    proxy.cleanup_control_socket();
     proxy.broadcast(|| Control::Kick(messages::shutdown()));
     tokio::time::sleep(Duration::from_millis(500)).await;
     std::process::exit(0);

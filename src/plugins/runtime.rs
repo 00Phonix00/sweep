@@ -91,6 +91,8 @@ struct RawManifest {
     console: bool,
     #[serde(default)]
     http: Vec<String>,
+    #[serde(default)]
+    limbo: bool,
 }
 
 /// Mutable runtime state protected by a per-plugin mutex.
@@ -122,6 +124,7 @@ pub(super) struct LoadedPlugin {
     pub(super) channels: Vec<String>,
     pub(super) console: bool,
     http: Vec<String>,
+    pub(super) limbo: bool,
     enabled: AtomicBool,
     engine: Engine,
     linker: Linker<PluginState>,
@@ -367,6 +370,7 @@ impl LoadedPlugin {
             channels: accepted_channels,
             console: manifest.console,
             http: accepted_http,
+            limbo: manifest.limbo,
             enabled: AtomicBool::new(true),
             engine: engine.clone(),
             linker: linker.clone(),

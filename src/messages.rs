@@ -47,6 +47,18 @@ pub fn no_server(errors: &[String]) -> Text {
     screen("Couldn't connect you to a server", errors)
 }
 
+pub fn no_server_available() -> Text {
+    legacy("&cNo server is available right now. Please try again later.")
+}
+
+pub fn unknown_command() -> Text {
+    legacy("&cUnknown command.")
+}
+
+pub fn timed_out() -> Text {
+    screen("Timed out", &[])
+}
+
 pub fn lost_connection(server: &str) -> Text {
     screen(
         format!("Lost connection to {server}"),

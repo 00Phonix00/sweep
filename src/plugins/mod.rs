@@ -545,6 +545,11 @@ impl Plugins {
             .any(|p| p.name == plugin && p.is_enabled() && p.allows_http_host(host))
     }
 
+    /// Returns `true` if any enabled plugin declared `"limbo": true` in its manifest.
+    pub fn wants_limbo(&self) -> bool {
+        self.plugins.iter().any(|p| p.is_enabled() && p.limbo)
+    }
+
     /// Sends `event` to every enabled plugin subscribed to it, in load order, and merges
     /// their responses (first value set for each field wins). `Command` and
     /// `TabComplete` events go only to the plugin owning that command; `PluginMessage`

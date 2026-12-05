@@ -248,6 +248,7 @@ async fn full_session() {
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
         bungee_plugin_channel: true,
+        accept_transfers: true,
         limits: crate::limits::LimitsConfig {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
             ..Default::default()
@@ -389,6 +390,7 @@ struct ProxyOpts {
     limits: Option<crate::limits::LimitsConfig>,
     plugins_auto_reload: bool,
     limbo: crate::limbo::LimboConfig,
+    accept_transfers: Option<bool>,
 }
 
 async fn start_proxy_with(
@@ -424,6 +426,7 @@ async fn start_proxy_with(
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
         plugins_auto_reload: opts.plugins_auto_reload,
         bungee_plugin_channel: true,
+        accept_transfers: opts.accept_transfers.unwrap_or(true),
         limits,
         groups: opts.groups,
         metrics: Default::default(),
@@ -713,6 +716,7 @@ async fn console_commands() {
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
         bungee_plugin_channel: true,
+        accept_transfers: true,
         limits: crate::limits::LimitsConfig {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
             ..Default::default()
@@ -7580,6 +7584,7 @@ async fn limbo_capture_persisted_and_reloaded() {
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
         plugins_auto_reload: false,
         bungee_plugin_channel: true,
+        accept_transfers: true,
         limits: crate::limits::LimitsConfig {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
             ..Default::default()
@@ -8377,4 +8382,566 @@ async fn floodgate_java_player_gets_bedrock_null() {
     );
     let obj = login_ev["player"].as_object().unwrap();
     assert_eq!(obj.get("bedrock"), Some(&serde_json::Value::Null));
+}
+
+async fn login_and_configure_proto(
+    addr: std::net::SocketAddr,
+    name: &str,
+    proto: i32,
+    host: &str,
+    port: u16,
+) -> (Conn, String) {
+    let ids = crate::versions::ids(proto).unwrap();
+    let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(proto).string(host).u16(port).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string(name).uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    let comp = expect(&mut c, 0x03).await;
+    let threshold = comp.reader().varint().unwrap();
+    c.set_compression(threshold);
+    expect(&mut c, 0x02).await;
+    c.send(&Packet::new(0x03, vec![])).await.unwrap();
+    c.send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+        .await
+        .unwrap();
+
+    let p = expect(&mut c, ids.cfg_cb_plugin).await;
+    let mut r = p.reader();
+    assert_eq!(r.string(64).unwrap(), "sweep:server");
+    let server = String::from_utf8(r.remaining().to_vec()).unwrap();
+    expect(&mut c, ids.cfg_cb_registry).await;
+    expect(&mut c, ids.cfg_cb_finish).await;
+    c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+    let welcome = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&welcome.data, &format!("welcome to {server}")));
+    expect(&mut c, ids.play_cb_commands).await;
+    (c, server)
+}
+
+#[test]
+fn resume_cookie_encode_and_verify() {
+    let key = [0x42u8; 32];
+    let uuid = crate::auth::offline_uuid("Notch");
+    let now = 1_700_000_000_000u64;
+    let expires = now + 60_000;
+
+    let cookie = session::encode_resume_cookie(&key, "survival", uuid, expires);
+    assert_eq!(
+        session::verify_resume_cookie(&key, &cookie, uuid, now + 10_000).as_deref(),
+        Some("survival")
+    );
+    // Boundary: exact expiry timestamp still valid, 1 ms later expired.
+    assert_eq!(
+        session::verify_resume_cookie(&key, &cookie, uuid, expires).as_deref(),
+        Some("survival")
+    );
+    assert_eq!(
+        session::verify_resume_cookie(&key, &cookie, uuid, expires + 1),
+        None
+    );
+
+    // UUID mismatch
+    let other_uuid = crate::auth::offline_uuid("Alex");
+    assert_eq!(
+        session::verify_resume_cookie(&key, &cookie, other_uuid, now),
+        None
+    );
+
+    // Wrong HMAC key
+    let wrong_key = [0x24u8; 32];
+    assert_eq!(
+        session::verify_resume_cookie(&wrong_key, &cookie, uuid, now),
+        None
+    );
+
+    // Tampered payload bytes & tampered HMAC tag
+    let mut tampered_body = cookie.clone();
+    tampered_body[5] ^= 0xFF;
+    assert_eq!(
+        session::verify_resume_cookie(&key, &tampered_body, uuid, now),
+        None
+    );
+    let mut tampered_sig = cookie.clone();
+    let last = tampered_sig.len() - 1;
+    tampered_sig[last] ^= 0x01;
+    assert_eq!(
+        session::verify_resume_cookie(&key, &tampered_sig, uuid, now),
+        None
+    );
+
+    // Truncated / malformed
+    assert_eq!(
+        session::verify_resume_cookie(&key, &cookie[..10], uuid, now),
+        None
+    );
+
+    // Hex key round-trip
+    let hex = session::encode_hex_key(&key);
+    assert_eq!(hex.len(), 64);
+    assert_eq!(session::decode_hex_key(&hex), Some(key));
+    assert_eq!(session::decode_hex_key("zz"), None);
+
+    // Transfer target fallback
+    assert_eq!(
+        session::resolve_transfer_target("play.example.com", 25577, "0.0.0.0:25565"),
+        ("play.example.com".to_string(), 25577)
+    );
+    assert_eq!(
+        session::resolve_transfer_target("", 0, "0.0.0.0:25570"),
+        ("127.0.0.1".to_string(), 25570)
+    );
+}
+
+#[tokio::test]
+async fn transfer_op_and_restart_drain() {
+    use crate::plugins::Host;
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a_767 = fake_backend_proto("a", 767, ev_tx.clone()).await;
+    let b_767 = fake_backend_proto("b", 767, ev_tx.clone()).await;
+    let old_764 = fake_backend_proto("old", 764, ev_tx.clone()).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            try_servers: Some(vec!["a".into()]),
+            forced_hosts: BTreeMap::from([("old.local".into(), vec!["old".into()])]),
+            ..Default::default()
+        },
+        &[("a", a_767), ("b", b_767), ("old", old_764)],
+    )
+    .await;
+
+    let (mut modern_c, srv_m) =
+        login_and_configure_proto(addr, "ModernPlayer", 767, "play.example.com", 25577).await;
+    assert_eq!(srv_m, "a");
+    let (mut legacy_c, srv_l) =
+        login_and_configure_proto(addr, "LegacyPlayer", 764, "old.local", 25565).await;
+    assert_eq!(srv_l, "old");
+
+    // Plugin transfer op: returns ok=false for older (1.20.2) and offline players.
+    assert_eq!(
+        proxy.call(
+            "testplug",
+            &serde_json::json!({
+                "op": "transfer",
+                "player": "LegacyPlayer",
+                "host": "play.other.net",
+                "port": 25565
+            }),
+        ),
+        serde_json::json!({"ok": false})
+    );
+    assert_eq!(
+        proxy.call(
+            "testplug",
+            &serde_json::json!({
+                "op": "transfer",
+                "player": "NoSuchPlayer",
+                "host": "play.other.net",
+                "port": 25565
+            }),
+        ),
+        serde_json::json!({"ok": false})
+    );
+    // Plugin transfer op: sends Transfer packet to 1.20.5+ client and returns ok=true.
+    assert_eq!(
+        proxy.call(
+            "testplug",
+            &serde_json::json!({
+                "op": "transfer",
+                "player": "ModernPlayer",
+                "host": "play.other.net",
+                "port": 25566
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    let ids_767 = crate::versions::ids(767).unwrap();
+    let transfer_pkt = expect(&mut modern_c, ids_767.play_cb_transfer.unwrap()).await;
+    let mut r = transfer_pkt.reader();
+    assert_eq!(r.string(255).unwrap(), "play.other.net");
+    assert_eq!(r.varint().unwrap(), 25566);
+
+    // Reconnect ModernPlayer onto server "b" (via forced host) and test restart drain alongside
+    // LegacyPlayer (1.20.2) and LoginPlayer (still in login before Login Acknowledged).
+    let (mut modern2_c, srv_m2) =
+        login_and_configure_proto(addr, "ModernResume", 767, "resume.example.com", 25578).await;
+    assert_eq!(srv_m2, "a");
+    assert!(proxy.control("ModernResume", crate::session::Control::Send("b".into())));
+    expect(&mut modern2_c, ids_767.play_cb_system_chat).await;
+    expect(&mut modern2_c, ids_767.play_cb_title_clear).await;
+    expect(&mut modern2_c, ids_767.play_cb_start_config).await;
+    modern2_c
+        .send(&Packet::new(ids_767.play_sb_config_ack, vec![]))
+        .await
+        .unwrap();
+    let p = expect(&mut modern2_c, ids_767.cfg_cb_plugin).await;
+    assert_eq!(p.reader().string(64).unwrap(), "sweep:server");
+    expect(&mut modern2_c, ids_767.cfg_cb_registry).await;
+    expect(&mut modern2_c, ids_767.cfg_cb_finish).await;
+    modern2_c
+        .send(&Packet::new(ids_767.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+    let welcome_b = expect(&mut modern2_c, ids_767.play_cb_system_chat).await;
+    assert!(contains(&welcome_b.data, "welcome to b"));
+    expect(&mut modern2_c, ids_767.play_cb_commands).await;
+
+    // LoginPlayer: enters login and sits waiting before sending Login Acknowledged.
+    let mut login_c = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(767).string("localhost").u16(25565).varint(2);
+    login_c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("LoginPlayer").uuid(&uuid::Uuid::nil());
+    login_c.send(&w.packet(0x00)).await.unwrap();
+    let comp = expect(&mut login_c, 0x03).await;
+    login_c.set_compression(comp.reader().varint().unwrap());
+    expect(&mut login_c, 0x02).await;
+
+    // Drain for restart: 1.20.5+ in-play gets Store Cookie + Transfer; legacy & login get kicked.
+    proxy.drain_for_restart(Duration::from_secs(3)).await;
+
+    let store_pkt = expect(&mut modern2_c, ids_767.play_cb_store_cookie.unwrap()).await;
+    let mut sr = store_pkt.reader();
+    assert_eq!(sr.string(255).unwrap(), session::RESUME_COOKIE_KEY);
+    let cookie_bytes = sr.byte_array(5120).unwrap().to_vec();
+    let verified = session::verify_resume_cookie(
+        &proxy.resume_key(),
+        &cookie_bytes,
+        crate::auth::offline_uuid("ModernResume"),
+        session::now_unix_ms(),
+    );
+    assert_eq!(verified.as_deref(), Some("b"));
+
+    let xfer_pkt = expect(&mut modern2_c, ids_767.play_cb_transfer.unwrap()).await;
+    let mut tr = xfer_pkt.reader();
+    assert_eq!(tr.string(255).unwrap(), "resume.example.com");
+    assert_eq!(tr.varint().unwrap(), 25578);
+
+    let ids_764 = crate::versions::ids(764).unwrap();
+    let legacy_kick = expect(&mut legacy_c, ids_764.play_cb_disconnect).await;
+    assert!(contains(
+        &legacy_kick.data,
+        "The proxy is restarting. Please reconnect in a few seconds."
+    ));
+
+    let login_kick = expect(&mut login_c, 0x00).await;
+    assert!(contains(
+        &login_kick.data,
+        "The proxy is restarting. Please reconnect in a few seconds."
+    ));
+    assert_eq!(proxy.online(), 0);
+}
+
+#[tokio::test]
+async fn transfer_intent_cookie_resume_fallback_and_reject() {
+    use crate::plugins::Host;
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", 767, ev_tx.clone()).await;
+    let b = fake_backend_proto("b", 767, ev_tx.clone()).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            try_servers: Some(vec!["a".into()]),
+            ..Default::default()
+        },
+        &[("a", a), ("b", b)],
+    )
+    .await;
+
+    // Register a plugin that records what `choose_server` proposed via `data_set`.
+    let choose_manifest =
+        r#"{"abi":1,"name":"chooser","version":"1.0.0","events":["choose_server"]}"#;
+    let req_b = r#"{"op":"data_set","key":"proposed","value":"b"}"#;
+    let req_a = r#"{"op":"data_set","key":"proposed","value":"a"}"#;
+    let empty_resp = "{}";
+    let needle = r#""server":"b""#;
+    let mut off = 16384usize;
+    let mut data_segs = String::new();
+    let mut alloc_str = |s: &str| -> (usize, usize) {
+        let p = off;
+        let esc = wat_escape(s);
+        data_segs.push_str(&format!("  (data (i32.const {p}) \"{esc}\")\n"));
+        off += s.len() + 16;
+        (p, s.len())
+    };
+    let (man_ptr, man_len) = alloc_str(choose_manifest);
+    let (pb_ptr, pb_len) = alloc_str(req_b);
+    let (pa_ptr, pa_len) = alloc_str(req_a);
+    let (resp_ptr, resp_len) = alloc_str(empty_resp);
+    let (needle_ptr, needle_len) = alloc_str(needle);
+    let wat_src = format!(
+        r#"(module
+          (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+          (memory (export "memory") 1)
+          (global $hp (mut i32) (i32.const 1024))
+          {data_segs}
+          (func $pack (param $ptr i32) (param $len i32) (result i64)
+            (i64.or (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32)) (i64.extend_i32_u (local.get $len))))
+          (func (export "sweep_alloc") (param $n i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $hp))
+            (global.set $hp (i32.add (local.get $p) (local.get $n)))
+            (local.get $p))
+          (func (export "sweep_init") (result i64)
+            (call $pack (i32.const {man_ptr}) (i32.const {man_len})))
+          (func $has_b (param $ptr i32) (param $len i32) (result i32)
+            (local $i i32)
+            (local $j i32)
+            (local $limit i32)
+            (if (i32.lt_u (local.get $len) (i32.const {needle_len})) (then (return (i32.const 0))))
+            (local.set $limit (i32.sub (local.get $len) (i32.const {needle_len})))
+            (block $outer
+              (loop $loop_i
+                (local.set $j (i32.const 0))
+                (block $mismatch
+                  (loop $loop_j
+                    (br_if $mismatch (i32.ne
+                      (i32.load8_u (i32.add (local.get $ptr) (i32.add (local.get $i) (local.get $j))))
+                      (i32.load8_u (i32.add (i32.const {needle_ptr}) (local.get $j)))))
+                    (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                    (br_if $loop_j (i32.lt_u (local.get $j) (i32.const {needle_len})))))
+                (if (i32.eq (local.get $j) (i32.const {needle_len})) (then (return (i32.const 1))))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $loop_i (i32.le_u (local.get $i) (local.get $limit)))))
+            (i32.const 0))
+          (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+            (if (call $has_b (local.get $ptr) (local.get $len))
+              (then (drop (call $host_call (i32.const {pb_ptr}) (i32.const {pb_len}))))
+              (else (drop (call $host_call (i32.const {pa_ptr}) (i32.const {pa_len})))))
+            (call $pack (i32.const {resp_ptr}) (i32.const {resp_len})))
+        )"#,
+    );
+    let wasm = wat::parse_str(&wat_src).unwrap();
+    std::fs::create_dir_all(proxy.plugins_dir()).unwrap();
+    std::fs::write(proxy.plugins_dir().join("01_chooser.wasm"), &wasm).unwrap();
+    proxy.load_plugin_file("01_chooser.wasm").await.unwrap();
+
+    let ids = crate::versions::ids(767).unwrap();
+    let connect_transfer = |user: String, cookie_payload: Option<Vec<u8>>| async move {
+        let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
+        let mut w = Writer::new();
+        w.varint(767).string("localhost").u16(25565).varint(3);
+        c.send(&w.packet(0x00)).await.unwrap();
+        let mut w = Writer::new();
+        w.string(&user).uuid(&uuid::Uuid::nil());
+        c.send(&w.packet(0x00)).await.unwrap();
+
+        let req = expect(&mut c, ids.login_cb_cookie_request.unwrap()).await;
+        assert_eq!(
+            req.reader().string(255).unwrap(),
+            session::RESUME_COOKIE_KEY
+        );
+        let mut resp = Writer::new();
+        resp.string(session::RESUME_COOKIE_KEY);
+        match cookie_payload {
+            Some(bytes) => resp.bool(true).byte_array(&bytes),
+            None => resp.bool(false),
+        };
+        c.send(&resp.packet(ids.login_sb_cookie_response.unwrap()))
+            .await
+            .unwrap();
+
+        let comp = expect(&mut c, 0x03).await;
+        c.set_compression(comp.reader().varint().unwrap());
+        expect(&mut c, 0x02).await;
+        c.send(&Packet::new(0x03, vec![])).await.unwrap();
+        c.send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+            .await
+            .unwrap();
+
+        let p = expect(&mut c, ids.cfg_cb_plugin).await;
+        let mut r = p.reader();
+        assert_eq!(r.string(64).unwrap(), "sweep:server");
+        let server = String::from_utf8(r.remaining().to_vec()).unwrap();
+        expect(&mut c, ids.cfg_cb_registry).await;
+        expect(&mut c, ids.cfg_cb_finish).await;
+        c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+            .await
+            .unwrap();
+        expect(&mut c, ids.play_cb_system_chat).await;
+        expect(&mut c, ids.play_cb_commands).await;
+        (c, server)
+    };
+
+    // 1. Valid cookie -> goes to server "b" (skipping try=["a"]), choose_server receives "b".
+    let now = session::now_unix_ms();
+    let valid = session::encode_resume_cookie(
+        &proxy.resume_key(),
+        "b",
+        crate::auth::offline_uuid("ValidUser"),
+        now + 60_000,
+    );
+    let (_c1, srv1) = connect_transfer("ValidUser".into(), Some(valid)).await;
+    assert_eq!(srv1, "b");
+    assert_eq!(
+        proxy.call(
+            "chooser",
+            &serde_json::json!({"op": "data_get", "key": "proposed"})
+        ),
+        serde_json::json!("b")
+    );
+
+    // 2. Forged/tampered cookie -> falls back to try=["a"].
+    let mut forged = session::encode_resume_cookie(
+        &proxy.resume_key(),
+        "b",
+        crate::auth::offline_uuid("ForgedUser"),
+        now + 60_000,
+    );
+    let last = forged.len() - 1;
+    forged[last] ^= 0x5A;
+    let (_c2, srv2) = connect_transfer("ForgedUser".into(), Some(forged)).await;
+    assert_eq!(srv2, "a");
+    assert_eq!(
+        proxy.call(
+            "chooser",
+            &serde_json::json!({"op": "data_get", "key": "proposed"})
+        ),
+        serde_json::json!("a")
+    );
+
+    // 3. Expired cookie -> falls back to try=["a"].
+    let expired = session::encode_resume_cookie(
+        &proxy.resume_key(),
+        "b",
+        crate::auth::offline_uuid("ExpiredUser"),
+        now.saturating_sub(1_000),
+    );
+    let (_c3, srv3) = connect_transfer("ExpiredUser".into(), Some(expired)).await;
+    assert_eq!(srv3, "a");
+
+    // 4. UUID mismatch cookie -> falls back to try=["a"].
+    let wrong_user = session::encode_resume_cookie(
+        &proxy.resume_key(),
+        "b",
+        crate::auth::offline_uuid("SomeoneElse"),
+        now + 60_000,
+    );
+    let (_c4, srv4) = connect_transfer("MismatchUser".into(), Some(wrong_user)).await;
+    assert_eq!(srv4, "a");
+
+    // 5. Cookie pointing to an unknown/removed server -> falls back to try=["a"].
+    let unknown_srv = session::encode_resume_cookie(
+        &proxy.resume_key(),
+        "removed_server",
+        crate::auth::offline_uuid("RemovedSrvUser"),
+        now + 60_000,
+    );
+    let (_c5, srv5) = connect_transfer("RemovedSrvUser".into(), Some(unknown_srv)).await;
+    assert_eq!(srv5, "a");
+
+    // 6. Missing cookie -> falls back to try=["a"].
+    let (_c6, srv6) = connect_transfer("MissingUser".into(), None).await;
+    assert_eq!(srv6, "a");
+
+    // 6. accept_transfers = false -> disconnects immediately on intent 3.
+    let a2 = fake_backend_proto("a", 767, ev_tx).await;
+    let (addr_rej, _proxy_rej, _dir_rej) = start_proxy_with(
+        ProxyOpts {
+            try_servers: Some(vec!["a".into()]),
+            accept_transfers: Some(false),
+            ..Default::default()
+        },
+        &[("a", a2)],
+    )
+    .await;
+    let mut c_rej = Conn::new(TcpStream::connect(addr_rej).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(767).string("localhost").u16(25565).varint(3);
+    c_rej.send(&w.packet(0x00)).await.unwrap();
+    let kick = expect(&mut c_rej, 0x00).await;
+    assert!(contains(&kick.data, "Transfers are not accepted"));
+}
+
+#[tokio::test]
+async fn restart_command_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let perms = test_perms(dir.path()).await;
+    let cfg: Config = toml::from_str(
+        "bind = \"127.0.0.1:0\"\nmotd = \"x\"\nmax_players = 1\nonline_mode = false\ncompression_threshold = -1\nforwarding = \"none\"\ntry = [\"a\"]\n[servers]\na = \"127.0.0.1:1\"\n",
+    )
+    .unwrap();
+    let proxy = Proxy::new(cfg, None, perms).unwrap();
+    let outcome = console::execute(&proxy, "restart").await;
+    #[cfg(unix)]
+    assert!(matches!(outcome, Outcome::Restart));
+    #[cfg(not(unix))]
+    {
+        let Outcome::Lines(lines) = outcome else {
+            panic!("expected lines on non-unix");
+        };
+        assert_eq!(lines, vec!["restart is only supported on Linux and macOS"]);
+    }
+}
+
+#[tokio::test]
+async fn ingame_restart_requires_permission_and_triggers_handler() {
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", 767, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            try_servers: Some(vec!["a".into()]),
+            ..Default::default()
+        },
+        &[("a", a)],
+    )
+    .await;
+
+    let (tx, mut rx) = mpsc::channel(1);
+    proxy.set_restart_tx(tx);
+
+    let (mut c, _srv) = login_and_configure_proto(addr, "AdminUser", 767, "localhost", 25565).await;
+    let ids = crate::versions::ids(767).unwrap();
+
+    // Without sweep.command.restart, `/restart` is denied.
+    let mut w = Writer::new();
+    w.string("restart");
+    c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    let denied = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(
+        &denied.data,
+        "You don't have permission to use this command."
+    ));
+    assert!(rx.try_recv().is_err());
+
+    // Grant sweep.command.restart and run `/restart`.
+    let out = crate::admin::perm_command(
+        &proxy.perms,
+        &[
+            "user",
+            "AdminUser",
+            "permission",
+            "set",
+            "sweep.command.restart",
+        ],
+    )
+    .await;
+    assert_eq!(out, vec!["Set sweep.command.restart = true for adminuser."]);
+
+    let mut w = Writer::new();
+    w.string("restart");
+    c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    #[cfg(unix)]
+    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("restart signal timed out")
+        .expect("restart channel closed");
+    #[cfg(not(unix))]
+    {
+        let msg = expect(&mut c, ids.play_cb_system_chat).await;
+        assert!(contains(
+            &msg.data,
+            "restart is only supported on Linux and macOS"
+        ));
+    }
 }

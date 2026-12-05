@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use hmac::{Hmac, Mac};
 use rand::{Rng, RngCore};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -102,6 +103,12 @@ pub struct Proxy {
     pub limbo: limbo::CaptureStore,
     limbo_ka_interval_ms: AtomicU64,
     limbo_ka_timeout_ms: AtomicU64,
+    resume_key: [u8; 32],
+    active_connections: AtomicUsize,
+    connections_notify: tokio::sync::Notify,
+    restarting: AtomicBool,
+    restarting_watch: tokio::sync::watch::Sender<bool>,
+    restart_tx: OnceLock<mpsc::Sender<()>>,
 }
 
 #[derive(Clone, Debug)]
@@ -292,12 +299,20 @@ pub enum Control {
         id: String,
     },
     RefreshCommands,
+    Transfer {
+        host: String,
+        port: u16,
+    },
+    Restart,
 }
 
 impl Proxy {
     pub fn new(cfg: Config, config_path: Option<PathBuf>, perms: Arc<Permissions>) -> Result<Self> {
+        let mut resume_key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut resume_key);
         let limiter = Limiter::new(&cfg.limits);
         let (console_tx, console_rx) = mpsc::unbounded_channel();
+        let (restarting_watch, _) = tokio::sync::watch::channel(false);
         let proxy = Self {
             cfg: std::sync::RwLock::new(Arc::new(cfg)),
             config_path,
@@ -350,9 +365,81 @@ impl Proxy {
             limbo: limbo::CaptureStore::default(),
             limbo_ka_interval_ms: AtomicU64::new(limbo::KEEPALIVE_INTERVAL.as_millis() as u64),
             limbo_ka_timeout_ms: AtomicU64::new(limbo::KEEPALIVE_TIMEOUT.as_millis() as u64),
+            resume_key,
+            active_connections: AtomicUsize::new(0),
+            connections_notify: tokio::sync::Notify::new(),
+            restarting: AtomicBool::new(false),
+            restarting_watch,
+            restart_tx: OnceLock::new(),
         };
         proxy.limbo.load_from_dir(&proxy.limbo_dir());
         Ok(proxy)
+    }
+
+    pub fn set_resume_key(&mut self, key: [u8; 32]) {
+        self.resume_key = key;
+    }
+
+    pub fn resume_key(&self) -> [u8; 32] {
+        self.resume_key
+    }
+
+    pub fn set_restart_tx(&self, tx: mpsc::Sender<()>) {
+        let _ = self.restart_tx.set(tx);
+    }
+
+    /// Triggers a zero-downtime restart if a restart handler is registered and not already running.
+    pub fn request_restart(&self) -> bool {
+        if self.restarting.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if let Some(tx) = self.restart_tx.get()
+            && tx.try_send(()).is_ok()
+        {
+            true
+        } else {
+            self.restarting.store(false, Ordering::Release);
+            false
+        }
+    }
+
+    /// Re-enables normal operation after a failed restart exec.
+    pub fn cancel_restart(&self) {
+        self.restarting_watch.send_replace(false);
+        self.restarting.store(false, Ordering::Release);
+    }
+
+    /// Signals all active connections to drain (sending resume cookies + transfers to 1.20.5+
+    /// players in play, disconnecting everyone else) and waits until all connections close or
+    /// `max_wait` elapses.
+    pub async fn drain_for_restart(&self, max_wait: Duration) {
+        self.restarting_watch.send_replace(true);
+        self.broadcast(|| Control::Restart);
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            let notified = self.connections_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_connections.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                tracing::warn!(
+                    "restart drain timed out with {} connection(s) still open",
+                    self.active_connections.load(Ordering::Relaxed)
+                );
+                break;
+            }
+        }
+    }
+
+    fn track_connection(&self) -> ActiveConnGuard<'_> {
+        self.active_connections.fetch_add(1, Ordering::AcqRel);
+        ActiveConnGuard(self)
+    }
+
+    fn subscribe_restart(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.restarting_watch.subscribe()
     }
 
     pub fn set_plugins(&self, plugins: Plugins) {
@@ -838,6 +925,11 @@ impl Proxy {
                         console::Outcome::Stop => {
                             console::shutdown(&console_proxy).await;
                             return;
+                        }
+                        console::Outcome::Restart => {
+                            if !console_proxy.request_restart() {
+                                tracing::warn!("[plugin console] restart is unavailable");
+                            }
                         }
                     }
                 }
@@ -2589,6 +2681,37 @@ impl Proxy {
         })
     }
 
+    fn op_transfer(&self, request: &Value) -> Value {
+        let Some(player) = request.get("player").and_then(Value::as_str) else {
+            return err_json("missing 'player'");
+        };
+        let Some(host) = request
+            .get("host")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'host'");
+        };
+        let Some(port_u64) = request.get("port").and_then(Value::as_u64) else {
+            return err_json("missing or invalid 'port'");
+        };
+        let Some(port) = u16::try_from(port_u64).ok().filter(|&p| p > 0) else {
+            return err_json("invalid 'port'");
+        };
+        let players = self.players.lock().unwrap();
+        let ok = match find_player_entry(&players, player) {
+            Some(entry) if entry.protocol >= p::V1_20_5 => entry
+                .control
+                .send(Control::Transfer {
+                    host: host.to_string(),
+                    port,
+                })
+                .is_ok(),
+            _ => false,
+        };
+        serde_json::json!({"ok": ok})
+    }
+
     fn resolve_skin_player(&self, target: &str) -> Option<npc::Skin> {
         {
             let players = self.players.lock().unwrap();
@@ -3517,6 +3640,7 @@ impl Host for Proxy {
             "npc_remove" => self.op_npc_remove(plugin, request),
             "npc_list" => self.op_npc_list(plugin),
             "player_position" => self.op_player_position(request),
+            "transfer" => self.op_transfer(request),
             "http" => self.op_http(plugin, request),
             "login_decision" => self.op_login_decision(plugin, request),
             "console" => {
@@ -3848,6 +3972,156 @@ impl Drop for OnlineMetricGuard<'_> {
     }
 }
 
+struct ActiveConnGuard<'a>(&'a Proxy);
+
+impl Drop for ActiveConnGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.active_connections.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.connections_notify.notify_waiters();
+        }
+    }
+}
+
+pub const RESUME_COOKIE_KEY: &str = "sweep:resume";
+const RESUME_COOKIE_VERSION: u8 = 1;
+const RESUME_COOKIE_TTL_MS: u64 = 60_000;
+
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn encode_hex_key(key: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in key {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+pub fn decode_hex_key(s: &str) -> Option<[u8; 32]> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = (hex_val(bytes[2 * i])? << 4) | hex_val(bytes[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+/// Encodes a signed `sweep:resume` cookie payload:
+/// `version(1) || uuid(16) || expires_unix_ms(8 BE) || server_len(2 BE) || server_utf8 || hmac_sha256(32)`.
+pub fn encode_resume_cookie(
+    key: &[u8; 32],
+    server: &str,
+    uuid: Uuid,
+    expires_unix_ms: u64,
+) -> Vec<u8> {
+    let server_bytes = server.as_bytes();
+    let server_len = u16::try_from(server_bytes.len()).expect("server name fits in u16");
+    let mut out = Vec::with_capacity(1 + 16 + 8 + 2 + server_bytes.len() + 32);
+    out.push(RESUME_COOKIE_VERSION);
+    out.extend_from_slice(uuid.as_bytes());
+    out.extend_from_slice(&expires_unix_ms.to_be_bytes());
+    out.extend_from_slice(&server_len.to_be_bytes());
+    out.extend_from_slice(server_bytes);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("32-byte key");
+    mac.update(&out);
+    out.extend_from_slice(&mac.finalize().into_bytes());
+    out
+}
+
+/// Verifies a `sweep:resume` cookie payload (HMAC, expiry, UUID) and returns the server name.
+pub fn verify_resume_cookie(
+    key: &[u8; 32],
+    payload: &[u8],
+    expected_uuid: Uuid,
+    now_ms: u64,
+) -> Option<String> {
+    if payload.len() < 1 + 16 + 8 + 2 + 32 {
+        return None;
+    }
+    let (body, sig) = payload.split_at(payload.len() - 32);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
+    mac.update(body);
+    mac.verify_slice(sig).ok()?;
+    if body[0] != RESUME_COOKIE_VERSION {
+        return None;
+    }
+    let uuid = Uuid::from_slice(&body[1..17]).ok()?;
+    if uuid != expected_uuid {
+        return None;
+    }
+    let expires_unix_ms = u64::from_be_bytes(body[17..25].try_into().ok()?);
+    if now_ms > expires_unix_ms {
+        return None;
+    }
+    let server_len = u16::from_be_bytes(body[25..27].try_into().ok()?) as usize;
+    if body.len() != 27 + server_len {
+        return None;
+    }
+    let server = std::str::from_utf8(&body[27..]).ok()?;
+    (!server.is_empty()).then(|| server.to_string())
+}
+
+pub fn resolve_transfer_target(
+    handshake_host: &str,
+    handshake_port: u16,
+    bind: &str,
+) -> (String, u16) {
+    let (bind_host, bind_port) = parse_bind_host_port(bind);
+    let host = if !handshake_host.is_empty() {
+        handshake_host.to_string()
+    } else if !bind_host.is_empty() {
+        bind_host
+    } else {
+        "127.0.0.1".to_string()
+    };
+    let port = if handshake_port != 0 {
+        handshake_port
+    } else if bind_port != 0 {
+        bind_port
+    } else {
+        25565
+    };
+    (host, port)
+}
+
+fn parse_bind_host_port(bind: &str) -> (String, u16) {
+    if let Ok(sa) = bind.parse::<SocketAddr>() {
+        let host = if sa.ip().is_unspecified() {
+            match sa {
+                SocketAddr::V4(_) => "127.0.0.1".to_string(),
+                SocketAddr::V6(_) => "::1".to_string(),
+            }
+        } else {
+            sa.ip().to_string()
+        };
+        return (host, sa.port());
+    }
+    if let Some((h, p)) = bind.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        let h = h.trim_start_matches('[').trim_end_matches(']');
+        return (h.to_string(), port);
+    }
+    (String::new(), 0)
+}
+
 async fn run_with_deadline<T>(
     deadline: Option<tokio::time::Instant>,
     fut: impl std::future::Future<Output = Result<T>>,
@@ -3859,7 +4133,12 @@ async fn run_with_deadline<T>(
 }
 
 pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAddr) -> Result<()> {
+    let _active_guard = proxy.track_connection();
     proxy.metrics.connection_opened();
+    let mut restart_rx = proxy.subscribe_restart();
+    if *restart_rx.borrow() {
+        return Ok(());
+    }
     if proxy.cfg().proxy_protocol {
         match timeout(
             Duration::from_secs(5),
@@ -3887,9 +4166,11 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
     let login_deadline =
         (!login_timeout.is_zero()).then(|| tokio::time::Instant::now() + login_timeout);
     let mut conn = Conn::new(stream);
-    let hs = run_with_deadline(login_deadline, conn.read())
-        .await
-        .context("handshake")?;
+    let hs = tokio::select! {
+        biased;
+        res = run_with_deadline(login_deadline, conn.read()) => res.context("handshake")?,
+        _ = restart_rx.wait_for(|&v| v) => return Ok(()),
+    };
     if hs.id != 0x00 {
         bail!("expected handshake");
     }
@@ -3905,7 +4186,7 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
     if cfg.floodgate.enabled && raw_host.len() > floodgate::MAX_HANDSHAKE_HOST_LEN {
         bail!("string too long");
     }
-    let _port = r.u16()?;
+    let port = r.u16()?;
     let next_state = r.varint()?;
     let (clean_host, floodgate_part) = if cfg.floodgate.enabled {
         let (rest, fg) = floodgate::split_handshake_address(&raw_host);
@@ -3916,7 +4197,7 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
     let host = crate::config::normalize_host(&clean_host);
     match next_state {
         1 => status(&proxy, conn, protocol, addr, host).await,
-        2 | 3 => {
+        2 => {
             login(
                 &proxy,
                 conn,
@@ -3924,6 +4205,28 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
                 addr,
                 host,
                 floodgate_part,
+                port,
+                false,
+                login_deadline,
+            )
+            .await
+        }
+        3 => {
+            if !proxy.cfg().accept_transfers {
+                proxy.metrics.rejected("transfers_disabled");
+                let _ =
+                    login_disconnect(&mut conn, &messages::transfers_disabled(), protocol).await;
+                return Ok(());
+            }
+            login(
+                &proxy,
+                conn,
+                protocol,
+                addr,
+                host,
+                floodgate_part,
+                port,
+                true,
                 login_deadline,
             )
             .await
@@ -3961,8 +4264,13 @@ async fn status(
     host: String,
 ) -> Result<()> {
     let supported = versions::ids(protocol).is_some();
+    let mut restart_rx = proxy.subscribe_restart();
     for _ in 0..2 {
-        let p = timeout(Duration::from_secs(10), conn.read()).await??;
+        let p = tokio::select! {
+            biased;
+            res = timeout(Duration::from_secs(10), conn.read()) => res??,
+            _ = restart_rx.wait_for(|&v| v) => return Ok(()),
+        };
         match p.id {
             0x00 => {
                 let resp = proxy.plugins().dispatch(
@@ -4052,337 +4360,410 @@ async fn login_disconnect(conn: &mut Conn, text: &Text, protocol: i32) -> Result
     conn.send(&w.packet(0x00)).await
 }
 
-async fn login(
-    proxy: &Proxy,
-    mut conn: Conn,
+struct ReadyLogin<'a> {
+    ids: Ids,
+    profile: Profile,
+    /// The player's address (Floodgate replaces the IP with the Bedrock player's).
+    addr: SocketAddr,
+    floodgate_data: Option<FloodgateData>,
+    control_rx: mpsc::UnboundedReceiver<Control>,
+    ping: Arc<AtomicU32>,
+    in_play: Arc<AtomicBool>,
+    position: Arc<Mutex<Option<TrackedPosition>>>,
+    _perms_guard: PermsGuard<'a>,
+    _online_guard: OnlineGuard<'a>,
+    resume_server: Option<String>,
+}
+
+async fn login_inner<'a>(
+    proxy: &'a Proxy,
+    conn: &mut Conn,
     protocol: i32,
     mut addr: SocketAddr,
-    host: String,
     floodgate_part: Option<String>,
-    login_deadline: Option<tokio::time::Instant>,
-) -> Result<()> {
-    let mut login_metric = LoginMetricGuard(&proxy.metrics, false);
-    let ready = run_with_deadline(login_deadline, async {
-        let start = conn.read().await?;
-        let Some(ids) = versions::ids(protocol) else {
-            proxy.metrics.rejected("unsupported_version");
-            login_disconnect(&mut conn, &messages::unsupported_version(), protocol).await?;
+    is_transfer: bool,
+) -> Result<Option<ReadyLogin<'a>>> {
+    let start = conn.read().await?;
+    let Some(ids) = versions::ids(protocol) else {
+        proxy.metrics.rejected("unsupported_version");
+        login_disconnect(conn, &messages::unsupported_version(), protocol).await?;
+        return Ok(None);
+    };
+    if start.id != 0x00 {
+        bail!("expected login start");
+    }
+    let mut r = start.reader();
+    let name = r.string(if floodgate_part.is_some() { 64 } else { 16 })?;
+
+    let cfg = proxy.cfg();
+    let floodgate_data = if let Some(raw_fg) = floodgate_part.as_deref() {
+        let Some(key) = cfg.floodgate.key.as_ref() else {
+            tracing::warn!("{addr}: Invalid Floodgate data (missing key)");
+            proxy.metrics.rejected("invalid_floodgate_data");
+            login_disconnect(conn, &messages::invalid_floodgate_data(), protocol).await?;
             return Ok(None);
         };
-        if start.id != 0x00 {
-            bail!("expected login start");
-        }
-        let mut r = start.reader();
-        let name = r.string(if floodgate_part.is_some() { 64 } else { 16 })?;
-
-        let cfg = proxy.cfg();
-        let floodgate_data = if let Some(raw_fg) = floodgate_part.as_deref() {
-            let Some(key) = cfg.floodgate.key.as_ref() else {
-                tracing::warn!("{addr}: Invalid Floodgate data (missing key)");
+        match FloodgateData::decrypt(raw_fg, &key.0) {
+            Ok(data) => {
+                addr = SocketAddr::new(data.ip, addr.port());
+                Some(data)
+            }
+            Err(err) => {
+                tracing::warn!("{addr}: {}", err.client_message());
                 proxy.metrics.rejected("invalid_floodgate_data");
-                login_disconnect(&mut conn, &messages::invalid_floodgate_data(), protocol).await?;
-                return Ok(None);
-            };
-            match FloodgateData::decrypt(raw_fg, &key.0) {
-                Ok(data) => {
-                    addr = SocketAddr::new(data.ip, addr.port());
-                    Some(data)
-                }
-                Err(err) => {
-                    tracing::warn!("{addr}: {}", err.client_message());
-                    proxy.metrics.rejected("invalid_floodgate_data");
-                    let msg = match err {
-                        FloodgateError::InvalidData => messages::invalid_floodgate_data(),
-                        FloodgateError::InvalidLength => messages::invalid_floodgate_data_length(),
-                    };
-                    login_disconnect(&mut conn, &msg, protocol).await?;
-                    return Ok(None);
-                }
-            }
-        } else {
-            if !auth::valid_username(&name) {
-                proxy.metrics.rejected("invalid_username");
-                login_disconnect(&mut conn, &messages::invalid_username(), protocol).await?;
-                return Ok(None);
-            }
-            None
-        };
-
-        if let Err(rej) = proxy.limiter.on_login(addr.ip(), Instant::now()) {
-            tracing::debug!("{addr}: {rej}");
-            proxy.metrics.rejected("login_rate_limit");
-            login_disconnect(
-                &mut conn,
-                &messages::login_rejected(rej.message()),
-                protocol,
-            )
-            .await?;
-            return Ok(None);
-        }
-
-        let profile = if let Some(fg) = floodgate_data.as_ref() {
-            let (uuid, derived_name) =
-                fg.java_identity(&cfg.floodgate.username_prefix, cfg.floodgate.replace_spaces);
-            let properties = if fg.linked.is_some() {
-                let uuid_str = uuid.to_string();
-                if let Some(skin) = proxy.cached_skin(&uuid_str) {
-                    vec![Property {
-                        name: "textures".into(),
-                        value: skin.value,
-                        signature: Some(skin.signature),
-                    }]
-                } else {
-                    proxy.spawn_linked_skin_fetch(&uuid_str);
-                    vec![]
-                }
-            } else {
-                vec![]
-            };
-            Profile {
-                uuid,
-                name: derived_name,
-                properties,
-            }
-        } else if cfg.online_mode {
-            match authenticate(proxy, &mut conn, &name, protocol).await {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::info!("{name} ({addr}) failed to authenticate: {e:#}");
-                    proxy.metrics.rejected("auth_failed");
-                    let _ = login_disconnect(&mut conn, &messages::auth_failed(), protocol).await;
-                    return Ok(None);
-                }
-            }
-        } else {
-            Profile {
-                uuid: auth::offline_uuid(&name),
-                name: name.clone(),
-                properties: vec![],
-            }
-        };
-
-        let ip = addr.ip().to_string();
-        let already_online = {
-            if proxy.players.lock().unwrap().contains_key(&profile.uuid) {
-                true
-            } else {
-                use std::collections::hash_map::Entry;
-                let mut joining = proxy.joining.lock().unwrap();
-                match joining.entry(profile.uuid) {
-                    Entry::Occupied(_) => true,
-                    Entry::Vacant(v) => {
-                        v.insert(JoiningEntry {
-                            name: profile.name.clone(),
-                            ip: ip.clone(),
-                            protocol,
-                            bedrock: floodgate_data.clone(),
-                        });
-                        false
-                    }
-                }
-            }
-        };
-        if already_online {
-            proxy.metrics.rejected("already_connected");
-            login_disconnect(&mut conn, &messages::already_connected(), protocol).await?;
-            return Ok(None);
-        }
-        let mut joining_guard = JoiningGuard(proxy, profile.uuid, true);
-
-        if let Err(e) = proxy.perms.load_user(profile.uuid, &profile.name).await {
-            tracing::error!("failed to load permissions for {}: {e:#}", profile.name);
-            proxy.metrics.rejected("permissions_failed");
-            login_disconnect(&mut conn, &messages::permissions_load_failed(), protocol).await?;
-            return Ok(None);
-        }
-        let perms_guard = PermsGuard(proxy, profile.uuid);
-
-        let login_player = proxy.make_player_json(
-            profile.uuid,
-            &profile.name,
-            &ip,
-            None,
-            protocol,
-            u32::MAX,
-            floodgate_data.as_ref(),
-        );
-        let (login_resp, holds) = proxy.plugins().dispatch_login(
-            &Event::Login {
-                player: login_player,
-            },
-            proxy,
-        );
-        if let Some(reason) = login_resp.deny {
-            proxy.metrics.rejected("plugin_deny");
-            login_disconnect(&mut conn, &messages::legacy(&reason), protocol).await?;
-            return Ok(None);
-        } else if !holds.is_empty() {
-            let max_hold_ms = holds
-                .iter()
-                .map(|(_, ms)| (*ms).min(MAX_LOGIN_HOLD_MS))
-                .max()
-                .unwrap_or(0);
-            let pending: Vec<String> = holds.into_iter().map(|(name, _)| name).collect();
-            let notify = Arc::new(tokio::sync::Notify::new());
-            {
-                let mut map = proxy.login_holds.lock().unwrap();
-                map.insert(
-                    profile.uuid,
-                    LoginHold {
-                        pending,
-                        deny: None,
-                        notify: Arc::clone(&notify),
-                    },
-                );
-            }
-            let mut hold_guard = LoginHoldGuard(proxy, profile.uuid, true);
-            let hold_deadline = tokio::time::Instant::now() + Duration::from_millis(max_hold_ms);
-
-            loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let done = {
-                    let map = proxy.login_holds.lock().unwrap();
-                    map.get(&profile.uuid).is_none_or(|h| h.pending.is_empty())
+                let msg = match err {
+                    FloodgateError::InvalidData => messages::invalid_floodgate_data(),
+                    FloodgateError::InvalidLength => messages::invalid_floodgate_data_length(),
                 };
-                if done {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = &mut notified => {}
-                    _ = tokio::time::sleep_until(hold_deadline) => break,
-                    pkt = conn.read() => {
-                        match pkt {
-                            Ok(p) => bail!("unexpected packet 0x{:02X} during login hold", p.id),
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-            }
-
-            if let Some(entry) = hold_guard.take() {
-                if !entry.pending.is_empty() {
-                    tracing::warn!(
-                        "login hold timed out for {} ({}) waiting on: {}",
-                        profile.name,
-                        profile.uuid,
-                        entry.pending.join(", ")
-                    );
-                }
-                if let Some(reason) = entry.deny {
-                    proxy.metrics.rejected("plugin_deny");
-                    login_disconnect(&mut conn, &messages::legacy(&reason), protocol).await?;
-                    return Ok(None);
-                }
+                login_disconnect(conn, &msg, protocol).await?;
+                return Ok(None);
             }
         }
+    } else {
+        if !auth::valid_username(&name) {
+            proxy.metrics.rejected("invalid_username");
+            login_disconnect(conn, &messages::invalid_username(), protocol).await?;
+            return Ok(None);
+        }
+        None
+    };
 
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
-        let ping = Arc::new(AtomicU32::new(u32::MAX));
-        let in_play = Arc::new(AtomicBool::new(false));
-        let position = Arc::new(Mutex::new(None));
-        let properties = Arc::new(profile.properties.clone());
-        let session_seq = proxy.next_session_seq.fetch_add(1, Ordering::Relaxed);
-        let conflict = {
+    if let Err(rej) = proxy.limiter.on_login(addr.ip(), Instant::now()) {
+        tracing::debug!("{addr}: {rej}");
+        proxy.metrics.rejected("login_rate_limit");
+        login_disconnect(conn, &messages::login_rejected(rej.message()), protocol).await?;
+        return Ok(None);
+    }
+
+    let profile = if let Some(fg) = floodgate_data.as_ref() {
+        let (uuid, derived_name) =
+            fg.java_identity(&cfg.floodgate.username_prefix, cfg.floodgate.replace_spaces);
+        let properties = if fg.linked.is_some() {
+            let uuid_str = uuid.to_string();
+            if let Some(skin) = proxy.cached_skin(&uuid_str) {
+                vec![Property {
+                    name: "textures".into(),
+                    value: skin.value,
+                    signature: Some(skin.signature),
+                }]
+            } else {
+                proxy.spawn_linked_skin_fetch(&uuid_str);
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+        Profile {
+            uuid,
+            name: derived_name,
+            properties,
+        }
+    } else if cfg.online_mode {
+        match authenticate(proxy, conn, &name, protocol).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!("{name} ({addr}) failed to authenticate: {e:#}");
+                proxy.metrics.rejected("auth_failed");
+                let _ = login_disconnect(conn, &messages::auth_failed(), protocol).await;
+                return Ok(None);
+            }
+        }
+    } else {
+        Profile {
+            uuid: auth::offline_uuid(&name),
+            name: name.clone(),
+            properties: vec![],
+        }
+    };
+
+    let ip = addr.ip().to_string();
+    let already_online = {
+        if proxy.players.lock().unwrap().contains_key(&profile.uuid) {
+            true
+        } else {
             use std::collections::hash_map::Entry;
-            let mut players = proxy.players.lock().unwrap();
-            match players.entry(profile.uuid) {
+            let mut joining = proxy.joining.lock().unwrap();
+            match joining.entry(profile.uuid) {
                 Entry::Occupied(_) => true,
                 Entry::Vacant(v) => {
-                    v.insert(PlayerEntry {
+                    v.insert(JoiningEntry {
                         name: profile.name.clone(),
-                        ip,
-                        addr,
+                        ip: ip.clone(),
                         protocol,
-                        server: String::new(),
-                        properties,
-                        ping: ping.clone(),
-                        in_play: in_play.clone(),
-                        position: position.clone(),
-                        session_seq,
-                        control: control_tx,
-                        open_gui: None,
                         bedrock: floodgate_data.clone(),
                     });
                     false
                 }
             }
-        };
-        if conflict {
-            proxy.metrics.rejected("already_connected");
-            login_disconnect(&mut conn, &messages::already_connected(), protocol).await?;
-            return Ok(None);
         }
-        let online_guard = OnlineGuard(proxy, profile.uuid, session_seq);
-        joining_guard.disarm();
+    };
+    if already_online {
+        proxy.metrics.rejected("already_connected");
+        login_disconnect(conn, &messages::already_connected(), protocol).await?;
+        return Ok(None);
+    }
+    let mut joining_guard = JoiningGuard(proxy, profile.uuid, true);
 
-        let threshold = cfg.compression_threshold;
-        if threshold >= 0 {
-            let mut w = Writer::new();
-            w.varint(threshold);
-            conn.send(&w.packet(0x03)).await?;
-            conn.set_compression(threshold);
-        }
+    if let Err(e) = proxy.perms.load_user(profile.uuid, &profile.name).await {
+        tracing::error!("failed to load permissions for {}: {e:#}", profile.name);
+        proxy.metrics.rejected("permissions_failed");
+        login_disconnect(conn, &messages::permissions_load_failed(), protocol).await?;
+        return Ok(None);
+    }
+    let perms_guard = PermsGuard(proxy, profile.uuid);
 
-        let mut w = Writer::new();
-        w.uuid(&profile.uuid)
-            .string(&profile.name)
-            .varint(profile.properties.len() as i32);
-        for prop in &profile.properties {
-            w.string(&prop.name).string(&prop.value);
-            match &prop.signature {
-                Some(s) => w.bool(true).string(s),
-                None => w.bool(false),
-            };
+    let login_player = proxy.make_player_json(
+        profile.uuid,
+        &profile.name,
+        &ip,
+        None,
+        protocol,
+        u32::MAX,
+        floodgate_data.as_ref(),
+    );
+    let (login_resp, holds) = proxy.plugins().dispatch_login(
+        &Event::Login {
+            player: login_player,
+        },
+        proxy,
+    );
+    if let Some(reason) = login_resp.deny {
+        proxy.metrics.rejected("plugin_deny");
+        login_disconnect(conn, &messages::legacy(&reason), protocol).await?;
+        return Ok(None);
+    } else if !holds.is_empty() {
+        let max_hold_ms = holds
+            .iter()
+            .map(|(_, ms)| (*ms).min(MAX_LOGIN_HOLD_MS))
+            .max()
+            .unwrap_or(0);
+        let pending: Vec<String> = holds.into_iter().map(|(name, _)| name).collect();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut map = proxy.login_holds.lock().unwrap();
+            map.insert(
+                profile.uuid,
+                LoginHold {
+                    pending,
+                    deny: None,
+                    notify: Arc::clone(&notify),
+                },
+            );
         }
-        if protocol == p::V1_20_5 || protocol == p::V1_21 {
-            w.bool(false); // strict error handling
-        }
-        if protocol >= p::V26_2 {
-            w.uuid(&proxy.session_id);
-        }
-        conn.send(&w.packet(0x02)).await?;
+        let mut hold_guard = LoginHoldGuard(proxy, profile.uuid, true);
+        let hold_deadline = tokio::time::Instant::now() + Duration::from_millis(max_hold_ms);
 
         loop {
-            let p = conn.read().await?;
-            if p.id == 0x03 {
-                break; // Login Acknowledged: client is now in the configuration state
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let done = {
+                let map = proxy.login_holds.lock().unwrap();
+                map.get(&profile.uuid).is_none_or(|h| h.pending.is_empty())
+            };
+            if done {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(hold_deadline) => break,
+                pkt = conn.read() => {
+                    match pkt {
+                        Ok(p) => bail!("unexpected packet 0x{:02X} during login hold", p.id),
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
 
-        Ok(Some((
-            ids,
-            profile,
-            addr,
-            floodgate_data,
-            conn,
-            control_rx,
-            ping,
-            in_play,
-            position,
-            perms_guard,
-            online_guard,
-        )))
-    })
-    .await?;
+        if let Some(entry) = hold_guard.take() {
+            if !entry.pending.is_empty() {
+                tracing::warn!(
+                    "login hold timed out for {} ({}) waiting on: {}",
+                    profile.name,
+                    profile.uuid,
+                    entry.pending.join(", ")
+                );
+            }
+            if let Some(reason) = entry.deny {
+                proxy.metrics.rejected("plugin_deny");
+                login_disconnect(conn, &messages::legacy(&reason), protocol).await?;
+                return Ok(None);
+            }
+        }
+    }
 
-    let Some((
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let ping = Arc::new(AtomicU32::new(u32::MAX));
+    let in_play = Arc::new(AtomicBool::new(false));
+    let position = Arc::new(Mutex::new(None));
+    let properties = Arc::new(profile.properties.clone());
+    let session_seq = proxy.next_session_seq.fetch_add(1, Ordering::Relaxed);
+    let conflict = {
+        use std::collections::hash_map::Entry;
+        let mut players = proxy.players.lock().unwrap();
+        match players.entry(profile.uuid) {
+            Entry::Occupied(_) => true,
+            Entry::Vacant(v) => {
+                v.insert(PlayerEntry {
+                    name: profile.name.clone(),
+                    ip,
+                    addr,
+                    protocol,
+                    server: String::new(),
+                    properties,
+                    ping: ping.clone(),
+                    in_play: in_play.clone(),
+                    position: position.clone(),
+                    session_seq,
+                    control: control_tx,
+                    open_gui: None,
+                    bedrock: floodgate_data.clone(),
+                });
+                false
+            }
+        }
+    };
+    if conflict {
+        proxy.metrics.rejected("already_connected");
+        login_disconnect(conn, &messages::already_connected(), protocol).await?;
+        return Ok(None);
+    }
+    let online_guard = OnlineGuard(proxy, profile.uuid, session_seq);
+    joining_guard.disarm();
+
+    let mut resume_server = None;
+    if is_transfer
+        && let Some(req_id) = ids.login_cb_cookie_request
+        && let Some(resp_id) = ids.login_sb_cookie_response
+    {
+        let mut cw = Writer::new();
+        cw.string(RESUME_COOKIE_KEY);
+        conn.send(&cw.packet(req_id)).await?;
+        let resp = conn.read().await?;
+        if resp.id != resp_id {
+            bail!(
+                "expected cookie response 0x{resp_id:02X}, got 0x{:02X}",
+                resp.id
+            );
+        }
+        let mut cr = resp.reader();
+        let key = cr.string(32767)?;
+        if cr.bool()? {
+            let payload = cr.byte_array(5120)?;
+            if key == RESUME_COOKIE_KEY
+                && let Some(server) =
+                    verify_resume_cookie(&proxy.resume_key, payload, profile.uuid, now_unix_ms())
+                && proxy.cfg().servers.contains_key(&server)
+            {
+                resume_server = Some(server);
+            }
+        }
+    }
+
+    let threshold = cfg.compression_threshold;
+    if threshold >= 0 {
+        let mut w = Writer::new();
+        w.varint(threshold);
+        conn.send(&w.packet(0x03)).await?;
+        conn.set_compression(threshold);
+    }
+
+    let mut w = Writer::new();
+    w.uuid(&profile.uuid)
+        .string(&profile.name)
+        .varint(profile.properties.len() as i32);
+    for prop in &profile.properties {
+        w.string(&prop.name).string(&prop.value);
+        match &prop.signature {
+            Some(s) => w.bool(true).string(s),
+            None => w.bool(false),
+        };
+    }
+    if protocol == p::V1_20_5 || protocol == p::V1_21 {
+        w.bool(false); // strict error handling
+    }
+    if protocol >= p::V26_2 {
+        w.uuid(&proxy.session_id);
+    }
+    conn.send(&w.packet(0x02)).await?;
+
+    loop {
+        let p = conn.read().await?;
+        if p.id == 0x03 {
+            break; // Login Acknowledged: client is now in the configuration state
+        }
+    }
+
+    Ok(Some(ReadyLogin {
         ids,
         profile,
         addr,
         floodgate_data,
-        conn,
+        control_rx,
+        ping,
+        in_play,
+        position,
+        _perms_guard: perms_guard,
+        _online_guard: online_guard,
+        resume_server,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn login(
+    proxy: &Proxy,
+    mut conn: Conn,
+    protocol: i32,
+    addr: SocketAddr,
+    host: String,
+    floodgate_part: Option<String>,
+    port: u16,
+    is_transfer: bool,
+    login_deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+    let mut login_metric = LoginMetricGuard(&proxy.metrics, false);
+    let mut restart_rx = proxy.subscribe_restart();
+    if *restart_rx.borrow() {
+        let _ = login_disconnect(&mut conn, &messages::restarting(), protocol).await;
+        return Ok(());
+    }
+    enum LoginOutcome<'a> {
+        Done(Option<Box<ReadyLogin<'a>>>),
+        Restarted,
+    }
+    let outcome = tokio::select! {
+        biased;
+        res = run_with_deadline(login_deadline, login_inner(
+            proxy,
+            &mut conn,
+            protocol,
+            addr,
+            floodgate_part,
+            is_transfer,
+        )) => LoginOutcome::Done(res?.map(Box::new)),
+        _ = restart_rx.wait_for(|&v| v) => LoginOutcome::Restarted,
+    };
+    let ReadyLogin {
+        ids,
+        profile,
+        addr,
+        floodgate_data,
         control_rx,
         ping,
         in_play,
         position,
         _perms_guard,
         _online_guard,
-    )) = ready
-    else {
-        return Ok(());
+        resume_server,
+    } = match outcome {
+        LoginOutcome::Done(Some(ready)) => *ready,
+        LoginOutcome::Done(None) => return Ok(()),
+        LoginOutcome::Restarted => {
+            let _ = login_disconnect(&mut conn, &messages::restarting(), protocol).await;
+            return Ok(());
+        }
     };
     login_metric.1 = true;
     proxy.metrics.login(true);
@@ -4409,6 +4790,8 @@ async fn login(
         ids,
         player,
         host,
+        port,
+        resume_server,
         client: writer,
         client_rx,
         _client_task: client_task,
@@ -4457,6 +4840,7 @@ async fn login(
         limbo_next_ka: tokio::time::Instant::now(),
         pending_capture: Vec::new(),
         dimension_heights: HashMap::new(),
+        pending_transfer: None,
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -4575,6 +4959,8 @@ struct Session<'a> {
     ids: Ids,
     player: Player,
     host: String,
+    port: u16,
+    resume_server: Option<String>,
     client: PacketWriter,
     client_rx: mpsc::Receiver<Packet>,
     _client_task: TaskGuard,
@@ -4660,6 +5046,8 @@ struct Session<'a> {
     pending_capture: Vec<Packet>,
     /// Dimension kind bytes -> chunk section count extracted from `registry_data`.
     dimension_heights: HashMap<Vec<u8>, usize>,
+    /// Deferred transfer received while switching servers.
+    pending_transfer: Option<(String, u16)>,
 }
 
 #[derive(Default)]
@@ -4766,7 +5154,14 @@ impl Session<'_> {
     async fn run(&mut self) -> Result<()> {
         let cfg = self.proxy.cfg();
         let tries = self.proxy.expand_targets(&cfg.servers_for(&self.host));
-        let preferred = if let Some(first_try) = self.first_candidate(&tries, None) {
+        let resumed = self
+            .resume_server
+            .clone()
+            .filter(|s| cfg.servers.contains_key(s));
+        let proposed = resumed
+            .clone()
+            .or_else(|| self.first_candidate(&tries, None));
+        let preferred = if let Some(first_try) = proposed {
             let resp = self.proxy.plugins().dispatch(
                 &Event::ChooseServer {
                     player: self.player_json(),
@@ -4774,23 +5169,38 @@ impl Session<'_> {
                 },
                 self.proxy,
             );
-            resp.server.filter(|s| self.proxy.is_concrete_target(s))
+            resp.server
+                .filter(|s| self.proxy.is_concrete_target(s))
+                .or(resumed)
         } else {
             None
         };
         let want_limbo = preferred
             .as_deref()
             .is_some_and(|s| self.proxy.is_limbo_name(s));
+        let mut restart_rx = self.proxy.subscribe_restart();
+        let connected = if want_limbo {
+            Some(false)
+        } else if *restart_rx.borrow() {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                res = self.connect_first(&tries, None, preferred.as_deref()) => Some(res?),
+                _ = restart_rx.wait_for(|&v| v) => None,
+            }
+        };
+        let Some(connected) = connected else {
+            self.disconnect(&messages::restarting()).await?;
+            return Ok(());
+        };
         if want_limbo {
             if !self.enter_limbo_from_config(None).await? {
                 self.disconnect(&messages::no_server_available()).await?;
                 return Ok(());
             }
             tracing::info!("{} -> {}", self.player.profile.name, self.current());
-        } else if !self
-            .connect_first(&tries, None, preferred.as_deref())
-            .await?
-        {
+        } else if !connected {
             if self.proxy.limbo_active() && cfg.limbo.join_when_down {
                 if !self.enter_limbo_from_config(None).await? {
                     self.disconnect(&messages::no_server_available()).await?;
@@ -5438,6 +5848,58 @@ impl Session<'_> {
                 }
                 Ok(Flow::Continue)
             }
+            Control::Transfer { host, port } => match self.state {
+                State::Play => {
+                    if let Some(id) = self.ids.play_cb_transfer {
+                        let mut w = Writer::new();
+                        w.string(&host).varint(port as i32);
+                        let _ = self.send_client(&w.packet(id)).await;
+                    }
+                    Ok(Flow::Stop)
+                }
+                State::Config => {
+                    if let Some(id) = self.ids.cfg_cb_transfer {
+                        let mut w = Writer::new();
+                        w.string(&host).varint(port as i32);
+                        let _ = self.send_client(&w.packet(id)).await;
+                    }
+                    Ok(Flow::Stop)
+                }
+                State::Switching => {
+                    self.pending_transfer = Some((host, port));
+                    Ok(Flow::Continue)
+                }
+            },
+            Control::Restart => {
+                if self.state == State::Play
+                    && self.player.protocol >= p::V1_20_5
+                    && let server = self.current()
+                    && !server.is_empty()
+                    && let (Some(cookie_id), Some(transfer_id)) =
+                        (self.ids.play_cb_store_cookie, self.ids.play_cb_transfer)
+                {
+                    let expires = now_unix_ms().saturating_add(RESUME_COOKIE_TTL_MS);
+                    let payload = encode_resume_cookie(
+                        &self.proxy.resume_key,
+                        &server,
+                        self.player.profile.uuid,
+                        expires,
+                    );
+                    let mut cw = Writer::new();
+                    cw.string(RESUME_COOKIE_KEY).byte_array(&payload);
+                    let _ = self.send_client(&cw.packet(cookie_id)).await;
+
+                    let (host, port) =
+                        resolve_transfer_target(&self.host, self.port, &self.proxy.cfg().bind);
+                    let mut tw = Writer::new();
+                    tw.string(&host).varint(port as i32);
+                    let _ = self.send_client(&tw.packet(transfer_id)).await;
+                    Ok(Flow::Stop)
+                } else {
+                    self.disconnect(&messages::restarting()).await?;
+                    Ok(Flow::Stop)
+                }
+            }
         }
     }
 
@@ -5750,6 +6212,14 @@ impl Session<'_> {
                     self.spawned_npcs.clear();
                     self.clear_pos();
                     self.last_right_click = None;
+                    if let Some((host, port)) = self.pending_transfer.take() {
+                        if let Some(id) = self.ids.cfg_cb_transfer {
+                            let mut w = Writer::new();
+                            w.string(&host).varint(port as i32);
+                            let _ = self.send_client(&w.packet(id)).await;
+                        }
+                        return Ok(Flow::Stop);
+                    }
                     if !std::mem::take(&mut self.settings_sent) {
                         self.replay_client_settings().await?;
                     }
@@ -6824,6 +7294,9 @@ impl Session<'_> {
         if self.has_perm("sweep.command.plugin", false) {
             cmds.push("plugin".into());
         }
+        if self.has_perm("sweep.command.restart", false) {
+            cmds.push("restart".into());
+        }
         for cmd in self.proxy.plugins().commands() {
             if cmd
                 .permission
@@ -6854,6 +7327,7 @@ impl Session<'_> {
             Alert,
             Perm,
             PluginAdmin,
+            Restart,
             Plugin(crate::plugins::CommandInfo),
         }
 
@@ -6864,6 +7338,7 @@ impl Session<'_> {
             "alert" => Kind::Alert,
             "perm" => Kind::Perm,
             "plugin" => Kind::PluginAdmin,
+            "restart" => Kind::Restart,
             _ => match self
                 .proxy
                 .plugins()
@@ -6989,6 +7464,28 @@ impl Session<'_> {
                 let lines = admin::plugin_command(self.proxy, &args).await;
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Restart => {
+                if !self.has_perm("sweep.command.restart", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                #[cfg(not(unix))]
+                {
+                    self.message(&messages::command_lines(&[
+                        "restart is only supported on Linux and macOS".into(),
+                    ]))
+                    .await?;
+                }
+                #[cfg(unix)]
+                {
+                    if !self.proxy.request_restart() {
+                        self.message(&messages::command_lines(&[
+                            "restart is already in progress or unavailable".into(),
+                        ]))
+                        .await?;
+                    }
                 }
             }
             Kind::Plugin(cmd) => {
@@ -7152,6 +7649,7 @@ impl Session<'_> {
             }
             "glist" => self.has_perm("sweep.command.glist", false).then(Vec::new),
             "alert" => self.has_perm("sweep.command.alert", false).then(Vec::new),
+            "restart" => self.has_perm("sweep.command.restart", false).then(Vec::new),
             _ => {
                 let cmd = self
                     .proxy

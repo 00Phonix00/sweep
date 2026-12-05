@@ -69,6 +69,9 @@ pub struct Ids {
     // Used by seamless switching: the proxy runs the new server's configuration itself.
     pub cfg_cb_cookie_request: Option<i32>,
     pub cfg_sb_cookie_response: Option<i32>,
+    pub cfg_cb_transfer: Option<i32>,
+    pub login_cb_cookie_request: Option<i32>,
+    pub login_sb_cookie_response: Option<i32>,
     pub cfg_cb_keepalive: i32,
     pub cfg_sb_keepalive: i32,
     pub cfg_cb_ping: i32,
@@ -98,6 +101,8 @@ pub struct Ids {
     pub play_cb_teams: i32,
     pub play_cb_keepalive: i32,
     pub play_sb_keepalive: i32,
+    pub play_cb_store_cookie: Option<i32>,
+    pub play_cb_transfer: Option<i32>,
 
     // Titles, action bar, sounds, and GUI containers (plugin API 1.4).
     pub play_cb_title_text: i32,
@@ -278,6 +283,9 @@ pub fn ids(protocol: i32) -> Option<Ids> {
 
         cfg_cb_cookie_request: (pr >= V1_20_5).then_some(0x00),
         cfg_sb_cookie_response: (pr >= V1_20_5).then_some(0x01),
+        cfg_cb_transfer: (pr >= V1_20_5).then_some(0x0B),
+        login_cb_cookie_request: (pr >= V1_20_5).then_some(0x05),
+        login_sb_cookie_response: (pr >= V1_20_5).then_some(0x04),
         cfg_cb_keepalive: pick(pr, &[(V1_20_2, 0x03), (V1_20_5, 0x04)]),
         cfg_sb_keepalive: pick(pr, &[(V1_20_2, 0x03), (V1_20_5, 0x04)]),
         cfg_cb_ping: pick(pr, &[(V1_20_2, 0x04), (V1_20_5, 0x05)]),
@@ -414,6 +422,29 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x1C),
             ],
         ),
+        play_cb_store_cookie: (pr >= V1_20_5).then(|| {
+            pick(
+                pr,
+                &[
+                    (V1_20_5, 0x6B),
+                    (V1_21_2, 0x72),
+                    (V1_21_5, 0x71),
+                    (V1_21_9, 0x76),
+                    (V26_1, 0x78),
+                ],
+            )
+        }),
+        play_cb_transfer: (pr >= V1_20_5).then(|| {
+            pick(
+                pr,
+                &[
+                    (V1_20_5, 0x73),
+                    (V1_21_2, 0x7A),
+                    (V1_21_9, 0x7F),
+                    (V26_1, 0x81),
+                ],
+            )
+        }),
 
         play_cb_title_text: pick(
             pr,
@@ -983,5 +1014,20 @@ mod tests {
         assert_eq!(v.play_cb_position, 0x48);
         assert_eq!(v.play_cb_update_view_position, 0x5E);
         assert_eq!(v.play_sb_teleport_confirm, 0x00);
+        assert_eq!(v.play_cb_store_cookie, Some(0x78));
+        assert_eq!(v.play_cb_transfer, Some(0x81));
+        assert_eq!(v.login_cb_cookie_request, Some(0x05));
+        assert_eq!(v.login_sb_cookie_response, Some(0x04));
+        assert_eq!(v.cfg_cb_transfer, Some(0x0B));
+        assert_eq!(ids(764).unwrap().play_cb_transfer, None);
+        assert_eq!(ids(765).unwrap().play_cb_store_cookie, None);
+        assert_eq!(ids(766).unwrap().play_cb_transfer, Some(0x73));
+        assert_eq!(ids(766).unwrap().play_cb_store_cookie, Some(0x6B));
+        assert_eq!(ids(768).unwrap().play_cb_transfer, Some(0x7A));
+        assert_eq!(ids(768).unwrap().play_cb_store_cookie, Some(0x72));
+        assert_eq!(ids(770).unwrap().play_cb_transfer, Some(0x7A));
+        assert_eq!(ids(770).unwrap().play_cb_store_cookie, Some(0x71));
+        assert_eq!(ids(773).unwrap().play_cb_transfer, Some(0x7F));
+        assert_eq!(ids(773).unwrap().play_cb_store_cookie, Some(0x76));
     }
 }

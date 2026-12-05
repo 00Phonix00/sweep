@@ -193,6 +193,14 @@ pub fn shutdown() -> Text {
     screen("The proxy is shutting down", &[])
 }
 
+pub fn restarting() -> Text {
+    legacy("&eThe proxy is restarting. Please reconnect in a few seconds.")
+}
+
+pub fn transfers_disabled() -> Text {
+    screen("Transfers are not accepted on this proxy", &[])
+}
+
 pub fn alert(msg: &str) -> Text {
     Text::new()
         .bold("Alert", ACCENT)

@@ -123,6 +123,16 @@ pub struct Ids {
     pub play_sb_attack: Option<i32>,
     pub play_sb_move_pos: i32,
     pub play_sb_move_pos_rot: i32,
+
+    // Integrated limbo.
+    pub play_cb_login: i32,
+    pub play_cb_map_chunk: i32,
+    pub play_cb_unload_chunk: i32,
+    pub play_cb_game_state_change: i32,
+    pub play_cb_abilities: i32,
+    pub play_cb_position: i32,
+    pub play_cb_update_view_position: i32,
+    pub play_sb_teleport_confirm: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -604,6 +614,84 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x1F),
             ],
         ),
+
+        play_cb_login: pick(
+            pr,
+            &[
+                (V1_20_2, 0x29),
+                (V1_20_5, 0x2B),
+                (V1_21_2, 0x2C),
+                (V1_21_5, 0x2B),
+                (V1_21_9, 0x30),
+                (V26_1, 0x31),
+            ],
+        ),
+        play_cb_map_chunk: pick(
+            pr,
+            &[
+                (V1_20_2, 0x25),
+                (V1_20_5, 0x27),
+                (V1_21_2, 0x28),
+                (V1_21_5, 0x27),
+                (V1_21_9, 0x2C),
+                (V26_1, 0x2D),
+            ],
+        ),
+        play_cb_unload_chunk: pick(
+            pr,
+            &[
+                (V1_20_2, 0x1F),
+                (V1_20_5, 0x21),
+                (V1_21_2, 0x22),
+                (V1_21_5, 0x21),
+                (V1_21_9, 0x25),
+            ],
+        ),
+        play_cb_game_state_change: pick(
+            pr,
+            &[
+                (V1_20_2, 0x20),
+                (V1_20_5, 0x22),
+                (V1_21_2, 0x23),
+                (V1_21_5, 0x22),
+                (V1_21_9, 0x26),
+            ],
+        ),
+        play_cb_abilities: pick(
+            pr,
+            &[
+                (V1_20_2, 0x36),
+                (V1_20_5, 0x38),
+                (V1_21_2, 0x3A),
+                (V1_21_5, 0x39),
+                (V1_21_9, 0x3E),
+                (V26_1, 0x40),
+            ],
+        ),
+        play_cb_position: pick(
+            pr,
+            &[
+                (V1_20_2, 0x3E),
+                (V1_20_5, 0x40),
+                (V1_21_2, 0x42),
+                (V1_21_5, 0x41),
+                (V1_21_9, 0x46),
+                (V26_1, 0x48),
+            ],
+        ),
+        play_cb_update_view_position: pick(
+            pr,
+            &[
+                (V1_20_2, 0x50),
+                (V1_20_3, 0x52),
+                (V1_20_5, 0x54),
+                (V1_21_2, 0x58),
+                (V1_21_5, 0x57),
+                (V1_21_9, 0x5C),
+                (V26_1, 0x5E),
+            ],
+        ),
+        play_sb_teleport_confirm: 0x00,
     })
 }
 
@@ -664,6 +752,14 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x16);
         assert_eq!(v.play_sb_move_pos_rot, 0x17);
+        assert_eq!(v.play_cb_login, 0x29);
+        assert_eq!(v.play_cb_map_chunk, 0x25);
+        assert_eq!(v.play_cb_unload_chunk, 0x1F);
+        assert_eq!(v.play_cb_game_state_change, 0x20);
+        assert_eq!(v.play_cb_abilities, 0x36);
+        assert_eq!(v.play_cb_position, 0x3E);
+        assert_eq!(v.play_cb_update_view_position, 0x50);
+        assert_eq!(v.play_sb_teleport_confirm, 0x00);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -838,6 +934,14 @@ mod tests {
         assert_eq!(v.play_sb_attack, Some(0x01));
         assert_eq!(v.play_sb_move_pos, 0x1E);
         assert_eq!(v.play_sb_move_pos_rot, 0x1F);
+        assert_eq!(v.play_cb_login, 0x31);
+        assert_eq!(v.play_cb_map_chunk, 0x2D);
+        assert_eq!(v.play_cb_unload_chunk, 0x25);
+        assert_eq!(v.play_cb_game_state_change, 0x26);
+        assert_eq!(v.play_cb_abilities, 0x40);
+        assert_eq!(v.play_cb_position, 0x48);
+        assert_eq!(v.play_cb_update_view_position, 0x5E);
+        assert_eq!(v.play_sb_teleport_confirm, 0x00);
 
         let v = ids(776).unwrap(); // 26.2
         assert_eq!(v.play_cb_plugin, 0x18);
@@ -871,5 +975,13 @@ mod tests {
         assert_eq!(v.play_sb_attack, Some(0x01));
         assert_eq!(v.play_sb_move_pos, 0x1E);
         assert_eq!(v.play_sb_move_pos_rot, 0x1F);
+        assert_eq!(v.play_cb_login, 0x31);
+        assert_eq!(v.play_cb_map_chunk, 0x2D);
+        assert_eq!(v.play_cb_unload_chunk, 0x25);
+        assert_eq!(v.play_cb_game_state_change, 0x26);
+        assert_eq!(v.play_cb_abilities, 0x40);
+        assert_eq!(v.play_cb_position, 0x48);
+        assert_eq!(v.play_cb_update_view_position, 0x5E);
+        assert_eq!(v.play_sb_teleport_confirm, 0x00);
     }
 }

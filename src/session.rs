@@ -33,6 +33,7 @@ use crate::config::Config;
 use crate::console;
 use crate::hud;
 use crate::items::GuiItem;
+use crate::limbo;
 use crate::limits::Limiter;
 use crate::messages;
 use crate::metrics::{Metrics, Snapshot, SwitchKind};
@@ -96,6 +97,9 @@ pub struct Proxy {
     next_skin_req_id: AtomicU64,
     skin_cache: Mutex<HashMap<String, SkinCacheEntry>>,
     fetch_skins: bool,
+    pub limbo: limbo::CaptureStore,
+    limbo_ka_interval_ms: AtomicU64,
+    limbo_ka_timeout_ms: AtomicU64,
 }
 
 #[derive(Clone, Debug)]
@@ -290,7 +294,7 @@ impl Proxy {
     pub fn new(cfg: Config, config_path: Option<PathBuf>, perms: Arc<Permissions>) -> Result<Self> {
         let limiter = Limiter::new(&cfg.limits);
         let (console_tx, console_rx) = mpsc::unbounded_channel();
-        Ok(Self {
+        let proxy = Self {
             cfg: std::sync::RwLock::new(Arc::new(cfg)),
             config_path,
             keys: KeyPair::generate()?,
@@ -338,7 +342,12 @@ impl Proxy {
             next_skin_req_id: AtomicU64::new(1),
             skin_cache: Mutex::new(HashMap::new()),
             fetch_skins: !cfg!(test),
-        })
+            limbo: limbo::CaptureStore::default(),
+            limbo_ka_interval_ms: AtomicU64::new(limbo::KEEPALIVE_INTERVAL.as_millis() as u64),
+            limbo_ka_timeout_ms: AtomicU64::new(limbo::KEEPALIVE_TIMEOUT.as_millis() as u64),
+        };
+        proxy.limbo.load_from_dir(&proxy.limbo_dir());
+        Ok(proxy)
     }
 
     pub fn set_plugins(&self, plugins: Plugins) {
@@ -350,6 +359,7 @@ impl Proxy {
             }
         }
         *self.plugins.write().unwrap() = Arc::new(plugins);
+        self.probe_all_backends();
     }
 
     pub fn plugins(&self) -> Arc<Plugins> {
@@ -493,6 +503,7 @@ impl Proxy {
         if old_cmds != new_cmds {
             self.broadcast(|| Control::RefreshCommands);
         }
+        self.probe_all_backends();
         tracing::info!("loaded plugin {} {} ({file_name})", info.name, info.version);
         Ok(info)
     }
@@ -543,6 +554,7 @@ impl Proxy {
         if old_cmds != new_cmds {
             self.broadcast(|| Control::RefreshCommands);
         }
+        self.probe_all_backends();
         tracing::info!(
             "reloaded plugin {} {} ({file_name})",
             info.name,
@@ -657,6 +669,77 @@ impl Proxy {
         base.join(&self.cfg().plugins_dir)
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        match self.config_path.as_deref().and_then(Path::parent) {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => {
+                let cfg = self.cfg();
+                let p = Path::new(&cfg.plugins_dir);
+                if p.is_absolute()
+                    && let Some(parent) = p.parent()
+                {
+                    return parent.to_path_buf();
+                }
+                PathBuf::from(".")
+            }
+        }
+    }
+
+    pub fn limbo_dir(&self) -> PathBuf {
+        self.data_dir().join("limbo")
+    }
+
+    pub fn limbo_active(&self) -> bool {
+        self.cfg().limbo.enabled || self.plugins().wants_limbo()
+    }
+
+    pub fn is_limbo_name(&self, name: &str) -> bool {
+        self.limbo_active() && name == self.cfg().limbo.name
+    }
+
+    pub fn is_concrete_target(&self, name: &str) -> bool {
+        self.cfg().servers.contains_key(name) || self.is_limbo_name(name)
+    }
+
+    pub fn has_target(&self, name: &str) -> bool {
+        self.cfg().has_target(name) || self.is_limbo_name(name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limbo_keepalive(&self, interval: Duration, timeout: Duration) {
+        self.limbo_ka_interval_ms
+            .store(interval.as_millis().max(1) as u64, Ordering::Relaxed);
+        self.limbo_ka_timeout_ms
+            .store(timeout.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub fn spawn_probe_backend(&self, name: String, addr: String) {
+        if !self.limbo_active() || !self.cfg().limbo.probe {
+            return;
+        }
+        let Some(proxy) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let cfg = proxy.cfg();
+            let dir = proxy.limbo_dir();
+            limbo::probe_backend(&cfg, &proxy.limbo, &dir, &name, &addr).await;
+        });
+    }
+
+    pub fn probe_all_backends(&self) {
+        if !self.limbo_active() || !self.cfg().limbo.probe {
+            return;
+        }
+        let cfg = self.cfg();
+        for (name, addr) in &cfg.servers {
+            self.spawn_probe_backend(name.clone(), addr.clone());
+        }
+    }
+
     pub fn cfg(&self) -> Arc<Config> {
         self.cfg.read().unwrap().clone()
     }
@@ -674,6 +757,7 @@ impl Proxy {
             *guard = Arc::new(new_cfg);
         }
         tracing::info!("config reloaded");
+        self.probe_all_backends();
         Ok(warnings)
     }
 
@@ -684,6 +768,7 @@ impl Proxy {
     /// Spawns background tasks for plugin timers, global tab list, and queued plugin console commands.
     pub fn spawn_background(self: &Arc<Self>) {
         self.bind_self();
+        self.probe_all_backends();
         let timer_proxy = self.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(50));
@@ -784,6 +869,9 @@ impl Proxy {
 
     pub fn pick_target(&self, name: &str) -> Option<String> {
         let cfg = self.cfg();
+        if self.limbo_active() && name == cfg.limbo.name {
+            return Some(cfg.limbo.name.clone());
+        }
         if cfg.servers.contains_key(name) {
             return Some(name.to_string());
         }
@@ -3035,7 +3123,7 @@ impl Host for Proxy {
                 };
                 let statuses: BTreeMap<String, ping::Status> =
                     self.statuses.lock().unwrap().clone();
-                let list: Vec<Value> = cfg
+                let mut list: Vec<Value> = cfg
                     .servers
                     .iter()
                     .map(|(name, addr)| {
@@ -3052,6 +3140,16 @@ impl Host for Proxy {
                         })
                     })
                     .collect();
+                if self.limbo_active() {
+                    let players = counts.get(&cfg.limbo.name).copied().unwrap_or(0);
+                    list.push(serde_json::json!({
+                        "name": cfg.limbo.name,
+                        "address": "",
+                        "online": true,
+                        "players": players,
+                        "limbo": true,
+                    }));
+                }
                 Value::Array(list)
             }
             "message" => {
@@ -3249,6 +3347,7 @@ impl Host for Proxy {
                     "client" => false,
                     _ => return err_json("invalid 'to' (expected 'server' or 'client')"),
                 };
+                let limbo_name = self.limbo_active().then(|| self.cfg().limbo.name.clone());
                 let parsed_uuid = Uuid::parse_str(player).ok();
                 let players = self.players.lock().unwrap();
                 let found = if let Some(uuid) = parsed_uuid {
@@ -3259,7 +3358,13 @@ impl Host for Proxy {
                         .find(|p| p.name.eq_ignore_ascii_case(player))
                 };
                 let ok = match found {
-                    Some(entry) if to_server && entry.server.is_empty() => false,
+                    Some(entry)
+                        if to_server
+                            && (entry.server.is_empty()
+                                || limbo_name.as_deref() == Some(entry.server.as_str())) =>
+                    {
+                        false
+                    }
                     Some(entry) => entry
                         .control
                         .send(Control::PluginMessage {
@@ -4148,6 +4253,13 @@ async fn login(
         spawned_npcs: HashMap::new(),
         last_right_click: None,
         last_backend_commands: None,
+        in_limbo: None,
+        has_been_in_play: false,
+        limbo_teleport_id: 1,
+        limbo_last_ack: tokio::time::Instant::now(),
+        limbo_next_ka: tokio::time::Instant::now(),
+        pending_capture: Vec::new(),
+        dimension_heights: HashMap::new(),
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -4228,6 +4340,13 @@ fn spawn_reader(mut reader: PacketReader) -> (TaskGuard, mpsc::Receiver<Packet>)
         }
     });
     (TaskGuard(task), rx)
+}
+
+async fn recv_backend(backend: &mut Option<Backend>) -> Option<Packet> {
+    match backend.as_mut() {
+        Some(b) => b.rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 struct Backend {
@@ -4329,6 +4448,21 @@ struct Session<'a> {
     last_right_click: Option<((String, String), Instant)>,
     /// Last unmodified command tree packet received from the current backend in Play.
     last_backend_commands: Option<Vec<u8>>,
+    /// Set to the limbo server name while the session is hosted in the integrated limbo.
+    in_limbo: Option<String>,
+    /// True once the client has reached Play at least once (used to distinguish initial join
+    /// failures from switch failures).
+    has_been_in_play: bool,
+    /// Monotonic teleport id for limbo `position` packets.
+    limbo_teleport_id: i32,
+    /// Last time the client answered (or entered) limbo keep-alive tracking.
+    limbo_last_ack: tokio::time::Instant,
+    /// Next scheduled limbo keep-alive send/timeout check.
+    limbo_next_ka: tokio::time::Instant,
+    /// Config packets accumulated during backend configuration until Play `login` arrives.
+    pending_capture: Vec<Packet>,
+    /// Dimension kind bytes -> chunk section count extracted from `registry_data`.
+    dimension_heights: HashMap<Vec<u8>, usize>,
 }
 
 #[derive(Default)]
@@ -4443,65 +4577,368 @@ impl Session<'_> {
                 },
                 self.proxy,
             );
-            resp.server.filter(|s| cfg.servers.contains_key(s))
+            resp.server.filter(|s| self.proxy.is_concrete_target(s))
         } else {
             None
         };
-        if !self
+        let want_limbo = preferred
+            .as_deref()
+            .is_some_and(|s| self.proxy.is_limbo_name(s));
+        if want_limbo {
+            if !self.enter_limbo_from_config(None).await? {
+                self.disconnect(&messages::no_server_available()).await?;
+                return Ok(());
+            }
+            tracing::info!("{} -> {}", self.player.profile.name, self.current());
+        } else if !self
             .connect_first(&tries, None, preferred.as_deref())
             .await?
         {
-            let msg = messages::no_server(&self.errors);
-            self.disconnect(&msg).await?;
-            return Ok(());
-        }
-        let first = self.current();
-        self.proxy.plugins().dispatch(
-            &Event::Connected {
-                player: self.player_json(),
-                server: first.clone(),
-                previous: None,
-            },
-            self.proxy,
-        );
-        let is_forced = cfg.forced_hosts.get(&self.host).is_some_and(|list| {
-            list.iter().any(|entry| {
-                entry == &first
-                    || balance::members(&cfg.groups, entry).is_some_and(|m| m.contains(&first))
-            })
-        });
-        if is_forced {
-            tracing::info!(
-                "{} -> {} (forced host {})",
-                self.player.profile.name,
-                first,
-                self.host
-            );
+            if self.proxy.limbo_active() && cfg.limbo.join_when_down {
+                if !self.enter_limbo_from_config(None).await? {
+                    self.disconnect(&messages::no_server_available()).await?;
+                    return Ok(());
+                }
+                tracing::info!("{} -> {}", self.player.profile.name, self.current());
+            } else {
+                let msg = messages::no_server(&self.errors);
+                self.disconnect(&msg).await?;
+                return Ok(());
+            }
         } else {
-            tracing::info!("{} -> {}", self.player.profile.name, first);
+            let first = self.current();
+            self.proxy.plugins().dispatch(
+                &Event::Connected {
+                    player: self.player_json(),
+                    server: first.clone(),
+                    previous: None,
+                },
+                self.proxy,
+            );
+            let is_forced = cfg.forced_hosts.get(&self.host).is_some_and(|list| {
+                list.iter().any(|entry| {
+                    entry == &first
+                        || balance::members(&cfg.groups, entry).is_some_and(|m| m.contains(&first))
+                })
+            });
+            if is_forced {
+                tracing::info!(
+                    "{} -> {} (forced host {})",
+                    self.player.profile.name,
+                    first,
+                    self.host
+                );
+            } else {
+                tracing::info!("{} -> {}", self.player.profile.name, first);
+            }
         }
 
         loop {
-            let backend = self
-                .backend
-                .as_mut()
-                .expect("backend present while running");
             let switching = self.state == State::Switching;
+            let in_limbo_play =
+                self.backend.is_none() && self.in_limbo.is_some() && self.state == State::Play;
             let flow = tokio::select! {
                 p = self.client_rx.recv() => match p {
                     Some(p) => self.on_client(p).await?,
                     None => Flow::Stop,
                 },
-                p = backend.rx.recv(), if !switching => match p {
+                p = recv_backend(&mut self.backend), if !switching && self.backend.is_some() => match p {
                     Some(p) => self.on_backend(p).await?,
                     None => self.on_backend_closed().await?,
                 },
                 Some(c) = self.control_rx.recv() => self.on_control(c).await?,
+                _ = tokio::time::sleep_until(self.limbo_next_ka), if in_limbo_play => {
+                    self.on_limbo_keepalive_tick().await?
+                }
             };
             if let Flow::Stop = flow {
                 return Ok(());
             }
         }
+    }
+
+    fn reset_limbo_timers(&mut self) {
+        let now = tokio::time::Instant::now();
+        let interval = Duration::from_millis(
+            self.proxy
+                .limbo_ka_interval_ms
+                .load(Ordering::Relaxed)
+                .max(1),
+        );
+        let timeout = Duration::from_millis(
+            self.proxy
+                .limbo_ka_timeout_ms
+                .load(Ordering::Relaxed)
+                .max(1),
+        );
+        self.limbo_last_ack = now;
+        self.limbo_next_ka = now + interval.min(timeout);
+    }
+
+    async fn on_limbo_keepalive_tick(&mut self) -> Result<Flow> {
+        let now = tokio::time::Instant::now();
+        let interval = Duration::from_millis(
+            self.proxy
+                .limbo_ka_interval_ms
+                .load(Ordering::Relaxed)
+                .max(1),
+        );
+        let timeout = Duration::from_millis(
+            self.proxy
+                .limbo_ka_timeout_ms
+                .load(Ordering::Relaxed)
+                .max(1),
+        );
+        if now.duration_since(self.limbo_last_ack) >= timeout {
+            tracing::info!("{} timed out in limbo", self.player.profile.name);
+            self.disconnect(&messages::timed_out()).await?;
+            return Ok(Flow::Stop);
+        }
+        let id: i64 = rand::random();
+        if self.keepalives.len() >= 8 {
+            self.keepalives.pop_front();
+        }
+        self.keepalives.push_back((id, Instant::now()));
+        self.send_client(&Packet::new(
+            self.ids.play_cb_keepalive,
+            id.to_be_bytes().to_vec(),
+        ))
+        .await?;
+        let deadline = self.limbo_last_ack + timeout;
+        self.limbo_next_ka = (now + interval).min(deadline);
+        Ok(Flow::Continue)
+    }
+
+    fn record_limbo_position(&mut self, cfg: &limbo::LimboConfig) {
+        self.pos = Some((cfg.x, cfg.y, cfg.z, cfg.yaw, cfg.pitch));
+        let world = self.world.dimension.as_ref().map(|d| d.name.clone());
+        *self.position.lock().unwrap() = Some(TrackedPosition {
+            world,
+            x: cfg.x,
+            y: cfg.y,
+            z: cfg.z,
+            yaw: cfg.yaw,
+            pitch: cfg.pitch,
+        });
+    }
+
+    /// Case A: moves an already-in-play player into limbo without a Login/Respawn screen.
+    async fn enter_limbo_from_play(&mut self, previous: Option<String>) -> Result<()> {
+        let cfg = self.proxy.cfg();
+        let limbo_name = cfg.limbo.name.clone();
+        self.backend = None;
+        self.in_limbo = Some(limbo_name.clone());
+        self.track_server();
+        self.can_receive_chat = false;
+        self.awaiting_login = true;
+        self.last_backend_commands = Some(limbo::empty_command_tree());
+        self.pending_swap_metric = false;
+        self.pending_capture.clear();
+        self.keepalives.clear();
+        self.clear_pos();
+        self.last_right_click = None;
+        self.clear_gui_on_switch(true).await?;
+        for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
+            self.send_client(&p).await?;
+        }
+        if let Some(t) = &self.play {
+            let pkts = self
+                .world
+                .clear_world_packets(t.pp, self.entity_map.client)?;
+            for p in pkts {
+                self.send_client(&p).await?;
+            }
+        }
+        for pkt in self.view.after_switch(false) {
+            self.send_client(&pkt).await?;
+        }
+
+        self.proxy.plugins().dispatch(
+            &Event::Connected {
+                player: self.player_json(),
+                server: limbo_name,
+                previous,
+            },
+            self.proxy,
+        );
+
+        let mut sections =
+            limbo::section_count_for(&self.dimension_heights, self.world.dimension.as_ref());
+        if self.dimension_heights.is_empty()
+            && let Some(cap) = self.proxy.limbo.get(self.player.protocol)
+        {
+            sections =
+                limbo::section_count_for(&cap.dimension_heights, self.world.dimension.as_ref());
+        }
+
+        let tp_id = self.limbo_teleport_id;
+        self.limbo_teleport_id = self.limbo_teleport_id.wrapping_add(1).max(1);
+        let (cx, cz) = cfg.limbo.chunk_coords();
+        let cmds = self.proxy_commands();
+        for pkt in limbo::enter_play_packets(
+            &self.ids,
+            self.player.protocol,
+            &cfg.limbo,
+            sections,
+            tp_id,
+            &cmds,
+        ) {
+            self.send_client(&pkt).await?;
+        }
+        self.world.track_chunk(cx, cz);
+        self.record_limbo_position(&cfg.limbo);
+        self.can_receive_chat = true;
+        for text in std::mem::take(&mut self.pending_messages) {
+            self.write_chat(&text).await?;
+        }
+        self.flush_pending_effects().await?;
+        self.reset_limbo_timers();
+        Ok(())
+    }
+
+    /// Case B: replays captured configuration and Play Login for a client in `State::Config`.
+    /// Returns `Ok(false)` if no capture exists for the client's protocol.
+    async fn enter_limbo_from_config(&mut self, previous: Option<String>) -> Result<bool> {
+        let Some(capture) = self.proxy.limbo.get(self.player.protocol) else {
+            return Ok(false);
+        };
+        let cfg = self.proxy.cfg();
+        let limbo_name = cfg.limbo.name.clone();
+        self.backend = None;
+        self.in_limbo = Some(limbo_name.clone());
+        self.track_server();
+        self.can_receive_chat = false;
+        self.awaiting_login = true;
+        self.last_backend_commands = Some(limbo::empty_command_tree());
+        self.pending_swap_metric = false;
+        self.pending_capture.clear();
+        self.keepalives.clear();
+        self.clear_pos();
+        self.spawned_npcs.clear();
+        self.last_right_click = None;
+        self.config_hash = Sha256::new();
+        self.dimension_heights = capture.dimension_heights.clone();
+
+        let ids = self.ids;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        for pk in &capture.config_packets {
+            hash_registry_packet(&ids, &mut self.config_hash, pk);
+            self.send_client(pk).await?;
+            if Some(pk.id) == ids.cfg_cb_known_packs {
+                loop {
+                    let c_pkt = tokio::time::timeout_at(deadline, self.client_rx.recv())
+                        .await
+                        .context("timed out waiting for known packs")?
+                        .context("client disconnected during limbo known packs")?;
+                    if self.handle_limbo_config_client_packet(&c_pkt) {
+                        continue;
+                    }
+                    if Some(c_pkt.id) == ids.cfg_sb_known_packs {
+                        self.known_packs = Some(c_pkt.data);
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.send_client(&Packet::new(ids.cfg_cb_finish, vec![]))
+            .await?;
+        loop {
+            let c_pkt = tokio::time::timeout_at(deadline, self.client_rx.recv())
+                .await
+                .context("timed out waiting for finish configuration ack")?
+                .context("client disconnected during limbo configuration")?;
+            if self.handle_limbo_config_client_packet(&c_pkt) {
+                continue;
+            }
+            if Some(c_pkt.id) == ids.cfg_sb_known_packs {
+                self.known_packs = Some(c_pkt.data);
+            } else if c_pkt.id == ids.cfg_sb_finish_ack {
+                break;
+            }
+        }
+
+        self.state = State::Play;
+        self.has_been_in_play = true;
+        self.client_registries = Some(std::mem::take(&mut self.config_hash).finalize().into());
+        self.in_play.store(true, Ordering::Release);
+        self.proxy.mark_global_dirty();
+        self.proxy.mark_hud_dirty();
+
+        let login_pkt = limbo::rewrite_login_packet(
+            &ids,
+            self.player.protocol,
+            &capture.login_packet,
+            limbo::PROXY_ENTITY_ID,
+            cfg.limbo.gamemode,
+        )?;
+        let login_info = swap::parse_login(&login_pkt.data, self.player.protocol)?;
+        self.entity_map = EntityMap::identity(limbo::PROXY_ENTITY_ID);
+        self.world = WorldTracker::default();
+        self.world.dimension = Some(login_info.dimension.clone());
+        self.send_client(&login_pkt).await?;
+
+        let sections =
+            limbo::section_count_for(&self.dimension_heights, self.world.dimension.as_ref());
+        let tp_id = self.limbo_teleport_id;
+        self.limbo_teleport_id = self.limbo_teleport_id.wrapping_add(1).max(1);
+        let (cx, cz) = cfg.limbo.chunk_coords();
+        let cmds = self.proxy_commands();
+        for pkt in limbo::enter_play_packets(
+            &ids,
+            self.player.protocol,
+            &cfg.limbo,
+            sections,
+            tp_id,
+            &cmds,
+        ) {
+            self.send_client(&pkt).await?;
+        }
+        self.world.track_chunk(cx, cz);
+        self.record_limbo_position(&cfg.limbo);
+
+        for pkt in self.view.after_switch(true) {
+            self.send_client(&pkt).await?;
+        }
+        self.flush_pending_hud().await?;
+        for pkt in self.view.set_all_looks(&self.proxy.looks.all()) {
+            self.send_client(&pkt).await?;
+        }
+        self.can_receive_chat = true;
+        for text in std::mem::take(&mut self.pending_messages) {
+            self.write_chat(&text).await?;
+        }
+
+        self.proxy.plugins().dispatch(
+            &Event::Connected {
+                player: self.player_json(),
+                server: limbo_name,
+                previous,
+            },
+            self.proxy,
+        );
+
+        self.flush_pending_effects().await?;
+        self.reset_limbo_timers();
+        Ok(true)
+    }
+
+    fn handle_limbo_config_client_packet(&mut self, p: &Packet) -> bool {
+        if p.id == self.ids.cfg_sb_client_info {
+            self.client_info = Some(p.data.clone());
+            return true;
+        }
+        if p.id == self.ids.cfg_sb_plugin {
+            let mut r = p.reader();
+            if let Ok(channel) = r.string(32767) {
+                if channel == "minecraft:brand" {
+                    self.brand = Some(p.data.clone());
+                }
+                self.handle_plugin_channel(&channel, r.remaining(), MessageSide::Client);
+            }
+            return true;
+        }
+        p.id == self.ids.cfg_sb_keepalive || p.id == self.ids.cfg_sb_pong
     }
 
     async fn on_control(&mut self, c: Control) -> Result<Flow> {
@@ -4977,6 +5414,7 @@ impl Session<'_> {
                     }
                 } else if p.id == ids.cfg_sb_finish_ack {
                     self.state = State::Play;
+                    self.has_been_in_play = true;
                     self.client_registries =
                         Some(std::mem::take(&mut self.config_hash).finalize().into());
                     self.in_play.store(true, Ordering::Release);
@@ -5036,6 +5474,8 @@ impl Session<'_> {
                     self.in_play.store(false, Ordering::Release);
                     self.proxy.mark_global_dirty();
                     self.config_hash = Sha256::new();
+                    self.pending_capture.clear();
+                    self.dimension_heights.clear();
                     self.world.reset();
                     self.keepalives.clear();
                     self.spawned_npcs.clear();
@@ -5050,6 +5490,7 @@ impl Session<'_> {
                         let (_, sent) = self.keepalives.remove(pos).unwrap();
                         let ms = sent.elapsed().as_millis().min((u32::MAX - 1) as u128) as u32;
                         let prev = self.ping.swap(ms, Ordering::Relaxed);
+                        self.limbo_last_ack = tokio::time::Instant::now();
                         self.proxy.mark_ping_dirty();
                         if prev == u32::MAX {
                             self.proxy.mark_hud_dirty();
@@ -5061,6 +5502,10 @@ impl Session<'_> {
                     || Some(p.id) == ids.play_sb_unsigned_command
                 {
                     if self.try_proxy_command(&p).await? {
+                        return Ok(Flow::Continue);
+                    }
+                    if self.backend.is_none() {
+                        self.message(&messages::unknown_command()).await?;
                         return Ok(Flow::Continue);
                     }
                 } else if p.id == ids.play_sb_suggestions_request && self.try_suggest(&p).await? {
@@ -5233,9 +5678,40 @@ impl Session<'_> {
                         return Ok(Flow::Continue);
                     }
                 }
+                if p.id == self.ids.cfg_cb_registry {
+                    let parsed = limbo::parse_dimension_heights(
+                        self.player.protocol,
+                        std::slice::from_ref(&p),
+                    );
+                    self.dimension_heights.extend(parsed);
+                }
+                if self.proxy.limbo_active() && limbo::is_captured_config_packet(&self.ids, p.id) {
+                    self.pending_capture.push(p.clone());
+                }
                 hash_registry_packet(&self.ids, &mut self.config_hash, &p);
             }
             State::Play => {
+                if p.id == self.ids.play_cb_login {
+                    if self.proxy.limbo_active() && !self.pending_capture.is_empty() {
+                        let cfg_pkts = std::mem::take(&mut self.pending_capture);
+                        let cap =
+                            limbo::Capture::new(self.player.protocol, cfg_pkts, p.data.clone());
+                        self.proxy.limbo.insert(cap.clone());
+                        if let Err(e) = self
+                            .proxy
+                            .limbo
+                            .save_to_dir(&self.proxy.limbo_dir(), &cap)
+                            .await
+                        {
+                            tracing::debug!(
+                                "failed to persist limbo capture for {}: {e:#}",
+                                self.player.protocol
+                            );
+                        }
+                    } else {
+                        self.pending_capture.clear();
+                    }
+                }
                 if p.id == self.ids.play_cb_plugin {
                     let mut r = p.reader();
                     if let Ok(channel) = r.string(32767) {
@@ -5354,7 +5830,19 @@ impl Session<'_> {
             }
             let preferred = kicked_resp
                 .fallback
-                .filter(|s| s != &from && self.proxy.cfg().servers.contains_key(s));
+                .filter(|s| s != &from && self.proxy.is_concrete_target(s));
+
+            if preferred
+                .as_deref()
+                .is_some_and(|s| self.proxy.is_limbo_name(s))
+            {
+                let to = self.proxy.cfg().limbo.name.clone();
+                self.message(&messages::kicked(&from, &reason, self.player.protocol, &to))
+                    .await?;
+                self.enter_limbo_from_play(Some(from)).await?;
+                self.proxy.metrics.switch(SwitchKind::Fallback);
+                return Ok(Flow::Continue);
+            }
 
             if self
                 .connect_first(&tries, Some(&from), preferred.as_deref())
@@ -5372,6 +5860,14 @@ impl Session<'_> {
                     self.proxy,
                 );
                 self.switch_client(true).await?;
+                return Ok(Flow::Continue);
+            }
+            if self.proxy.limbo_active() && self.proxy.cfg().limbo.fallback {
+                let to = self.proxy.cfg().limbo.name.clone();
+                self.message(&messages::kicked(&from, &reason, self.player.protocol, &to))
+                    .await?;
+                self.enter_limbo_from_play(Some(from)).await?;
+                self.proxy.metrics.switch(SwitchKind::Fallback);
                 return Ok(Flow::Continue);
             }
             if let Some(b) = &mut self.backend {
@@ -5397,11 +5893,27 @@ impl Session<'_> {
                 self.write_chat(&text).await?;
             }
             return Ok(Flow::Continue);
-        } else if self.state == State::Config
-            && p.id == self.ids.cfg_cb_disconnect
-            && let Some(b) = &mut self.backend
-        {
-            b.kicked = true;
+        } else if self.state == State::Config && p.id == self.ids.cfg_cb_disconnect {
+            if self.has_been_in_play
+                && self.proxy.limbo_active()
+                && self.proxy.cfg().limbo.fallback
+                && self.proxy.limbo.has(self.player.protocol)
+            {
+                let from = self
+                    .backend
+                    .as_ref()
+                    .map(|b| b.name.clone())
+                    .unwrap_or_default();
+                let to = self.proxy.cfg().limbo.name.clone();
+                self.message(&messages::went_down(&from, &to)).await?;
+                if self.enter_limbo_from_config(Some(from)).await? {
+                    self.proxy.metrics.switch(SwitchKind::Fallback);
+                    return Ok(Flow::Continue);
+                }
+            }
+            if let Some(b) = &mut self.backend {
+                b.kicked = true;
+            }
         }
         let (is_login, is_respawn) = match &self.play {
             Some(t) if self.state == State::Play => {
@@ -5737,6 +6249,30 @@ impl Session<'_> {
                 self.switch_client(true).await?;
                 return Ok(Flow::Continue);
             }
+            if self.proxy.limbo_active() && self.proxy.cfg().limbo.fallback {
+                let to = self.proxy.cfg().limbo.name.clone();
+                self.message(&messages::went_down(&backend.name, &to))
+                    .await?;
+                self.enter_limbo_from_play(Some(backend.name)).await?;
+                self.proxy.metrics.switch(SwitchKind::Fallback);
+                return Ok(Flow::Continue);
+            }
+        } else if self.state == State::Config
+            && self.has_been_in_play
+            && self.proxy.limbo_active()
+            && self.proxy.cfg().limbo.fallback
+            && self.proxy.limbo.has(self.player.protocol)
+        {
+            let to = self.proxy.cfg().limbo.name.clone();
+            self.message(&messages::went_down(&backend.name, &to))
+                .await?;
+            if self
+                .enter_limbo_from_config(Some(backend.name.clone()))
+                .await?
+            {
+                self.proxy.metrics.switch(SwitchKind::Fallback);
+                return Ok(Flow::Continue);
+            }
         }
         self.disconnect(&messages::lost_connection(&backend.name))
             .await?;
@@ -5794,6 +6330,7 @@ impl Session<'_> {
             match self.open_backend(&name).await {
                 Ok(b) => {
                     self.backend = Some(b);
+                    self.in_limbo = None;
                     self.track_server();
                     return Ok(true);
                 }
@@ -5829,6 +6366,7 @@ impl Session<'_> {
         self.can_receive_chat = false;
         self.last_backend_commands = None;
         self.pending_swap_metric = false;
+        self.pending_capture.clear();
         self.keepalives.clear();
         self.clear_pos();
         self.last_right_click = None;
@@ -5892,8 +6430,11 @@ impl Session<'_> {
         let Some(expected) = self.client_registries else {
             return Ok(Seamless::Fallback(vec![]));
         };
+        let capture_active = self.proxy.limbo_active();
         self.replay_client_settings().await?;
         let known_packs = self.known_packs.clone();
+        let mut captured = Vec::new();
+        let mut new_heights = HashMap::new();
         let backend = self.backend.as_mut().expect("backend present");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut hash = Sha256::new();
@@ -5902,6 +6443,8 @@ impl Session<'_> {
             let p = match tokio::time::timeout_at(deadline, backend.rx.recv()).await {
                 Err(_) => {
                     tracing::debug!("seamless: timed out waiting for the backend's configuration");
+                    self.pending_capture = captured;
+                    self.dimension_heights.extend(new_heights);
                     return Ok(Seamless::Fallback(buffered));
                 }
                 Ok(None) => return Ok(Seamless::Done), // gone: the main loop reports it
@@ -5913,6 +6456,9 @@ impl Session<'_> {
             } else if p.id == ids.cfg_cb_ping {
                 let _ = w.write(&Packet::new(ids.cfg_sb_pong, p.data)).await;
             } else if Some(p.id) == ids.cfg_cb_known_packs {
+                if capture_active {
+                    captured.push(p.clone());
+                }
                 let answer = known_packs.clone().unwrap_or_else(|| p.data.clone());
                 let _ = w
                     .write(&Packet::new(ids.cfg_sb_known_packs.unwrap(), answer))
@@ -5928,6 +6474,10 @@ impl Session<'_> {
                     .write(&resp.packet(ids.cfg_sb_cookie_response.unwrap()))
                     .await;
             } else if p.id == ids.cfg_cb_finish {
+                self.pending_capture = captured;
+                if !new_heights.is_empty() {
+                    self.dimension_heights = new_heights;
+                }
                 let got: [u8; 32] = hash.finalize().into();
                 if got == expected {
                     let _ = w.write(&Packet::new(ids.cfg_sb_finish_ack, vec![])).await;
@@ -5953,9 +6503,20 @@ impl Session<'_> {
             {
                 // Needs the player to answer: let the real client handle the configuration.
                 tracing::debug!("seamless: backend sent interactive packet 0x{:02X}", p.id);
+                self.pending_capture = captured;
+                self.dimension_heights.extend(new_heights);
                 buffered.push(p);
                 return Ok(Seamless::Fallback(buffered));
             } else {
+                if p.id == ids.cfg_cb_registry {
+                    new_heights.extend(limbo::parse_dimension_heights(
+                        self.player.protocol,
+                        std::slice::from_ref(&p),
+                    ));
+                }
+                if capture_active && limbo::is_captured_config_packet(&ids, p.id) {
+                    captured.push(p.clone());
+                }
                 hash_registry_packet(&ids, &mut hash, &p);
                 buffered.push(p);
             }
@@ -5964,7 +6525,7 @@ impl Session<'_> {
 
     async fn switch_to(&mut self, target: &str) -> Result<()> {
         let current = self.current();
-        if !self.proxy.cfg().servers.contains_key(target) {
+        if !self.proxy.is_concrete_target(target) {
             return self.message(&messages::unknown_server(target)).await;
         }
         if current == target {
@@ -5987,6 +6548,15 @@ impl Session<'_> {
             return Ok(());
         }
         self.message(&messages::connecting(target)).await?;
+        if self.proxy.is_limbo_name(target) {
+            tracing::info!(
+                "{} switched {current} -> {target}",
+                self.player.profile.name
+            );
+            self.enter_limbo_from_play(Some(current)).await?;
+            self.proxy.metrics.switch(SwitchKind::Seamless);
+            return Ok(());
+        }
         match self.open_backend(target).await {
             Ok(b) => {
                 tracing::info!(
@@ -5994,6 +6564,7 @@ impl Session<'_> {
                     self.player.profile.name
                 );
                 self.backend = Some(b); // drops (disconnects) the old backend
+                self.in_limbo = None;
                 self.track_server();
                 self.proxy.plugins().dispatch(
                     &Event::Connected {
@@ -6120,7 +6691,7 @@ impl Session<'_> {
                 let mut args = rest.split_whitespace();
                 match args.next() {
                     Some(target) => {
-                        if !self.proxy.cfg().has_target(target) {
+                        if !self.proxy.has_target(target) {
                             self.message(&messages::unknown_server(target)).await?;
                             return Ok(true);
                         }
@@ -6144,7 +6715,7 @@ impl Session<'_> {
                     }
                     None => {
                         let cfg = self.proxy.cfg();
-                        let entries: Vec<messages::ServerEntry<'_>> = cfg
+                        let mut entries: Vec<messages::ServerEntry<'_>> = cfg
                             .servers
                             .keys()
                             .filter(|name| self.has_perm(&format!("sweep.server.{name}"), true))
@@ -6154,6 +6725,16 @@ impl Session<'_> {
                                 offline: self.proxy.status(name).is_some_and(|s| s.is_offline()),
                             })
                             .collect();
+                        if self.proxy.limbo_active()
+                            && cfg.limbo.listed
+                            && self.has_perm(&format!("sweep.server.{}", cfg.limbo.name), true)
+                        {
+                            entries.push(messages::ServerEntry {
+                                name: &cfg.limbo.name,
+                                players: self.proxy.server_players(&cfg.limbo.name),
+                                offline: false,
+                            });
+                        }
                         let msg = messages::server_list(&self.current(), &entries);
                         self.message(&msg).await?;
                     }
@@ -6282,6 +6863,13 @@ impl Session<'_> {
                         items.push((group.clone(), all_offline));
                     }
                 }
+                if self.proxy.limbo_active()
+                    && cfg.limbo.listed
+                    && cfg.limbo.name.to_lowercase().starts_with(&prefix)
+                    && self.has_perm(&format!("sweep.server.{}", cfg.limbo.name), true)
+                {
+                    items.push((cfg.limbo.name.clone(), false));
+                }
                 items.sort_by(|a, b| a.0.cmp(&b.0));
                 items
             };
@@ -6334,6 +6922,11 @@ impl Session<'_> {
                             .filter(|s| s.to_ascii_lowercase().starts_with(&prefix))
                             .cloned()
                             .collect();
+                        if self.proxy.limbo_active()
+                            && cfg.limbo.name.to_ascii_lowercase().starts_with(&prefix)
+                        {
+                            targets.push(cfg.limbo.name.clone());
+                        }
                         targets.sort();
                         targets
                     }
@@ -6407,10 +7000,13 @@ impl Session<'_> {
     }
 
     fn current(&self) -> String {
-        self.backend
-            .as_ref()
-            .map(|b| b.name.clone())
-            .unwrap_or_default()
+        if let Some(b) = &self.backend {
+            b.name.clone()
+        } else if let Some(name) = &self.in_limbo {
+            name.clone()
+        } else {
+            String::new()
+        }
     }
 
     fn track_server(&self) {

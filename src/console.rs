@@ -134,7 +134,7 @@ pub fn cmd_send(proxy: &Proxy, rest: &str) -> Vec<String> {
         return vec!["usage: send <player|all> <server>".into()];
     }
     let (target, dest) = (args[0], args[1]);
-    if !proxy.cfg().has_target(dest) {
+    if !proxy.has_target(dest) {
         return vec![format!("unknown server {dest}")];
     }
     if target.eq_ignore_ascii_case("all") {

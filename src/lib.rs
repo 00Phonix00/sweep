@@ -11,6 +11,7 @@ pub mod console;
 pub mod gui;
 pub mod hud;
 pub mod items;
+pub mod limbo;
 pub mod limits;
 #[rustfmt::skip]
 pub mod packets;

@@ -65,6 +65,9 @@ pub struct Config {
     /// Prometheus metrics.
     #[serde(default)]
     pub metrics: crate::metrics::MetricsConfig,
+    /// Integrated proxy limbo.
+    #[serde(default)]
+    pub limbo: crate::limbo::LimboConfig,
     /// The favicon as a data URL, read from `favicon` when loading.
     #[serde(skip)]
     pub favicon_data: Option<String>,
@@ -165,6 +168,21 @@ exempt = []
 [metrics]
 enabled = false
 bind = "127.0.0.1:9225"
+
+# Integrated virtual limbo (no backend needed once a protocol's registries are captured).
+[limbo]
+enabled = false
+name = "limbo"
+gamemode = "spectator"
+x = 0.5
+y = 100.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+fallback = false
+join_when_down = false
+probe = true
+listed = false
 
 # Permissions are stored in LuckPerms' database format. Point this at the same
 # database as LuckPerms on your backends to share ranks across the whole network.
@@ -270,6 +288,29 @@ impl Config {
         }
         if self.forwarding == Forwarding::Modern && self.forwarding_secret.is_empty() {
             bail!("modern forwarding needs a forwarding_secret");
+        }
+        if self.limbo.name.is_empty() {
+            bail!("limbo.name must not be empty");
+        }
+        if self.servers.contains_key(&self.limbo.name) {
+            bail!(
+                "limbo.name '{}' clashes with a configured server",
+                self.limbo.name
+            );
+        }
+        if crate::balance::is_group(&self.groups, &self.limbo.name) {
+            bail!(
+                "limbo.name '{}' clashes with a configured group",
+                self.limbo.name
+            );
+        }
+        if !self.limbo.x.is_finite()
+            || !self.limbo.y.is_finite()
+            || !self.limbo.z.is_finite()
+            || !self.limbo.yaw.is_finite()
+            || !self.limbo.pitch.is_finite()
+        {
+            bail!("limbo coordinates and orientation must be finite numbers");
         }
         Ok(())
     }

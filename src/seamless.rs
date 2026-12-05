@@ -341,34 +341,23 @@ impl WorldTracker {
         *self = Self::default();
     }
 
-    /// Packets that turn the old server's world into an empty one the new server can fill,
-    /// and apply the new server's Login settings. Clears what was tracked.
-    pub fn swap_packets(
-        &mut self,
-        pp: &PlayPackets,
-        protocol: i32,
-        client_id: i32,
-        login: &LoginInfo,
-    ) -> Result<Vec<Packet>> {
-        let (
-            Some(destroy),
-            Some(unload),
-            Some(remove_effect),
-            Some(game_event),
-            Some(status),
-            Some(view),
-            Some(sim),
-        ) = (
+    /// Marks a proxy-generated chunk column as loaded on the client so it will be unloaded
+    /// on the next server switch.
+    pub fn track_chunk(&mut self, x: i32, z: i32) {
+        self.chunks.insert((x, z));
+    }
+
+    /// Packets that clear the current world's entities, chunks, effects, scoreboards, teams,
+    /// and weather without replacing the client's dimension or registries. Clears tracked sets
+    /// while keeping `dimension`.
+    pub fn clear_world_packets(&mut self, pp: &PlayPackets, client_id: i32) -> Result<Vec<Packet>> {
+        let (Some(destroy), Some(unload), Some(remove_effect), Some(game_event)) = (
             pp.cb_entity_destroy,
             pp.cb_unload_chunk,
             pp.cb_remove_entity_effect,
             pp.cb_game_state_change,
-            pp.cb_entity_status,
-            pp.cb_update_view_distance,
-            pp.cb_simulation_distance,
-        )
-        else {
-            bail!("packet table incomplete for protocol {protocol}");
+        ) else {
+            bail!("packet table incomplete");
         };
         let mut out = Vec::new();
 
@@ -405,18 +394,51 @@ impl WorldTracker {
             }
         }
 
-        let event = |kind: u8, value: f32| {
-            let mut w = Writer::new();
-            w.bytes(&[kind]).bytes(&value.to_be_bytes());
-            w.packet(game_event)
+        out.push(game_event_packet(game_event, 2, 0.0)); // stop raining
+        out.push(game_event_packet(game_event, 7, 0.0)); // rain level
+        out.push(game_event_packet(game_event, 8, 0.0)); // thunder level
+
+        let dimension = self.dimension.take();
+        *self = Self {
+            dimension,
+            ..Self::default()
         };
-        out.push(event(2, 0.0)); // stop raining (the new server re-sends rain if needed)
-        out.push(event(7, 0.0)); // rain level
-        out.push(event(8, 0.0)); // thunder level
-        out.push(event(3, login.game_mode as f32)); // game mode
-        out.push(event(11, if login.respawn_screen { 0.0 } else { 1.0 })); // immediate respawn
+        Ok(out)
+    }
+
+    /// Packets that turn the old server's world into an empty one the new server can fill,
+    /// and apply the new server's Login settings. Clears what was tracked.
+    pub fn swap_packets(
+        &mut self,
+        pp: &PlayPackets,
+        protocol: i32,
+        client_id: i32,
+        login: &LoginInfo,
+    ) -> Result<Vec<Packet>> {
+        let (Some(game_event), Some(status), Some(view), Some(sim)) = (
+            pp.cb_game_state_change,
+            pp.cb_entity_status,
+            pp.cb_update_view_distance,
+            pp.cb_simulation_distance,
+        ) else {
+            bail!("packet table incomplete for protocol {protocol}");
+        };
+        let mut out = self
+            .clear_world_packets(pp, client_id)
+            .with_context_protocol(protocol)?;
+
+        out.push(game_event_packet(game_event, 3, login.game_mode as f32)); // game mode
+        out.push(game_event_packet(
+            game_event,
+            11,
+            if login.respawn_screen { 0.0 } else { 1.0 },
+        )); // immediate respawn
         if protocol >= p::V1_20_2 {
-            out.push(event(12, if login.limited_crafting { 1.0 } else { 0.0 }));
+            out.push(game_event_packet(
+                game_event,
+                12,
+                if login.limited_crafting { 1.0 } else { 0.0 },
+            ));
         }
         let mut w = Writer::new();
         w.bytes(&client_id.to_be_bytes())
@@ -429,12 +451,23 @@ impl WorldTracker {
         w.varint(login.simulation_distance);
         out.push(w.packet(sim));
 
-        let dimension = self.dimension.take();
-        *self = Self {
-            dimension,
-            ..Self::default()
-        };
         Ok(out)
+    }
+}
+
+fn game_event_packet(id: i32, kind: u8, value: f32) -> Packet {
+    let mut w = Writer::new();
+    w.bytes(&[kind]).bytes(&value.to_be_bytes());
+    w.packet(id)
+}
+
+trait ProtocolResultExt<T> {
+    fn with_context_protocol(self, protocol: i32) -> Result<T>;
+}
+
+impl<T> ProtocolResultExt<T> for Result<T> {
+    fn with_context_protocol(self, protocol: i32) -> Result<T> {
+        self.map_err(|_| anyhow::anyhow!("packet table incomplete for protocol {protocol}"))
     }
 }
 

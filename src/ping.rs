@@ -94,18 +94,31 @@ pub async fn ping_all(proxy: &Proxy) {
     while let Some(Ok(r)) = set.join_next().await {
         results.push(r);
     }
-    let mut statuses = proxy.statuses.lock().unwrap();
-    // Forget servers removed by a reload.
-    statuses.retain(|name, _| cfg.servers.contains_key(name));
-    for (name, status) in results {
-        let was_offline = statuses.get(&name).map(Status::is_offline);
-        match (&status, was_offline) {
-            (Status::Offline(e), Some(false) | None) => {
-                tracing::warn!("server {name} is offline: {e}")
+    let mut came_online = Vec::new();
+    {
+        let mut statuses = proxy.statuses.lock().unwrap();
+        // Forget servers removed by a reload.
+        statuses.retain(|name, _| cfg.servers.contains_key(name));
+        for (name, status) in results {
+            let was_offline = statuses.get(&name).map(Status::is_offline);
+            match (&status, was_offline) {
+                (Status::Offline(e), Some(false) | None) => {
+                    tracing::warn!("server {name} is offline: {e}")
+                }
+                (Status::Online { .. }, Some(true)) => {
+                    tracing::info!("server {name} is back online");
+                    if let Some(addr) = cfg.servers.get(&name) {
+                        came_online.push((name.clone(), addr.clone()));
+                    }
+                }
+                _ => {}
             }
-            (Status::Online { .. }, Some(true)) => tracing::info!("server {name} is back online"),
-            _ => {}
+            statuses.insert(name, status);
         }
-        statuses.insert(name, status);
+    }
+    if !came_online.is_empty() && proxy.limbo_active() && cfg.limbo.probe {
+        for (name, addr) in came_online {
+            proxy.spawn_probe_backend(name, addr);
+        }
     }
 }

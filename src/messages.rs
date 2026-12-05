@@ -29,6 +29,14 @@ pub fn invalid_username() -> Text {
     screen("Invalid username", &[])
 }
 
+pub fn invalid_floodgate_data() -> Text {
+    screen("Invalid Floodgate data", &[])
+}
+
+pub fn invalid_floodgate_data_length() -> Text {
+    screen("Invalid Floodgate data length", &[])
+}
+
 pub fn auth_failed() -> Text {
     screen(
         "Couldn't verify your account",

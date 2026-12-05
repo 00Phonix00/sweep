@@ -22,6 +22,7 @@ pub struct Player {
     pub profile: Profile,
     pub addr: SocketAddr,
     pub protocol: i32,
+    pub floodgate: Option<crate::floodgate::FloodgateData>,
 }
 
 /// Connects to `addr` and completes the login phase.
@@ -39,9 +40,19 @@ async fn connect_inner(cfg: &Config, addr: &str, player: &Player) -> Result<Conn
     let mut conn = Conn::new(stream);
 
     let (host, port) = addr.rsplit_once(':').context("bad address")?;
-    let host_field = match cfg.forwarding {
-        Forwarding::Legacy => legacy_host(host, player),
-        _ => host.to_owned(),
+    let floodgate_token = if cfg.floodgate.enabled && cfg.floodgate.send_floodgate_data {
+        match (&player.floodgate, &cfg.floodgate.key) {
+            (Some(fg), Some(key)) => Some(fg.encrypt_for_backend(&key.0)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let host_field = match (cfg.forwarding, floodgate_token.as_deref()) {
+        (Forwarding::Legacy, Some(fg)) => legacy_host_with_floodgate(host, Some(fg), player),
+        (Forwarding::Legacy, None) => legacy_host_with_floodgate(host, None, player),
+        (_, Some(fg)) => format!("{host}\0{fg}"),
+        (_, None) => host.to_owned(),
     };
 
     let mut hs = Writer::new();
@@ -103,14 +114,23 @@ fn properties_json(profile: &Profile) -> String {
     serde_json::Value::Array(props).to_string()
 }
 
-/// BungeeCord handshake: `host\0client_ip\0uuid\0properties_json`.
-fn legacy_host(host: &str, player: &Player) -> String {
-    format!(
-        "{host}\0{}\0{}\0{}",
-        player.addr.ip(),
-        player.profile.uuid.simple(),
-        properties_json(&player.profile)
-    )
+/// BungeeCord handshake: `host\0client_ip\0uuid\0properties_json`,
+/// with optional Floodgate data placed right after `host` when `send_floodgate_data` is enabled.
+fn legacy_host_with_floodgate(host: &str, fg: Option<&str>, player: &Player) -> String {
+    match fg {
+        Some(fg) => format!(
+            "{host}\0{fg}\0{}\0{}\0{}",
+            player.addr.ip(),
+            player.profile.uuid.simple(),
+            properties_json(&player.profile)
+        ),
+        None => format!(
+            "{host}\0{}\0{}\0{}",
+            player.addr.ip(),
+            player.profile.uuid.simple(),
+            properties_json(&player.profile)
+        ),
+    }
 }
 
 /// Velocity modern forwarding: HMAC-SHA256(secret, payload) followed by the payload.

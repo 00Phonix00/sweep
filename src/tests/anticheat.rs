@@ -1,0 +1,377 @@
+use std::time::Duration;
+
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+use super::helpers::*;
+use crate::anticheat::AntiCheatConfig;
+use crate::auth;
+use crate::codec::Conn;
+use crate::perms::Node;
+use crate::protocol::{Packet, Writer};
+use crate::versions;
+
+fn move_pos_packet(ids: &versions::Ids, x: f64, y: f64, z: f64, on_ground: bool) -> Packet {
+    let mut w = Writer::new();
+    w.bytes(&x.to_be_bytes())
+        .bytes(&y.to_be_bytes())
+        .bytes(&z.to_be_bytes())
+        .bytes(&[u8::from(on_ground)]);
+    w.packet(ids.play_sb_move_pos)
+}
+
+fn move_pos_rot_packet(
+    ids: &versions::Ids,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> Packet {
+    let mut w = Writer::new();
+    w.bytes(&x.to_be_bytes())
+        .bytes(&y.to_be_bytes())
+        .bytes(&z.to_be_bytes())
+        .bytes(&yaw.to_be_bytes())
+        .bytes(&pitch.to_be_bytes())
+        .bytes(&[u8::from(on_ground)]);
+    w.packet(ids.play_sb_move_pos_rot)
+}
+
+/// Fake backend that optionally sends `play_cb_abilities` with `allow_flying` after Login.
+async fn abilities_backend(allow_flying: bool) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = abilities_backend_conn(s, allow_flying).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn abilities_backend_conn(s: TcpStream, allow_flying: bool) -> anyhow::Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let mut c = Conn::new(s);
+    let _hs = c.read().await?;
+    let _start = c.read().await?;
+
+    let mut w = Writer::new();
+    w.varint(16);
+    c.send(&w.packet(0x03)).await?;
+    c.set_compression(16);
+
+    let mut w = Writer::new();
+    w.varint(7).string("velocity:player_info").bytes(&[4]);
+    c.send(&w.packet(0x04)).await?;
+    let resp = c.read().await?;
+    let mut r = resp.reader();
+    let _ = r.varint()?;
+    let _ = r.bytes(1)?;
+    let (sig, payload) = r.remaining().split_at(32);
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(payload);
+    mac.verify_slice(sig).unwrap();
+
+    c.send(&Packet::new(0x02, vec![])).await?;
+    assert_eq!(c.read().await?.id, 0x03);
+
+    // Config phase
+    let mut w = Writer::new();
+    w.string("sweep:server").bytes(b"lobby");
+    c.send(&w.packet(0x01)).await?;
+    c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+        .await?;
+    loop {
+        let p = c.read().await?;
+        if p.id == 0x00 {
+            break;
+        }
+    }
+    c.send(&Packet::new(0x03, vec![])).await?;
+    loop {
+        if c.read().await?.id == 0x03 {
+            break;
+        }
+    }
+
+    // Play phase: Welcome + Commands (expected by client_configure), then Login + optional Abilities.
+    let ids = versions::ids(PROTO).unwrap();
+    let mut w = Writer::new();
+    w.bytes(
+        &crate::component::Text::new()
+            .push("welcome to lobby", "white")
+            .encode(PROTO),
+    )
+    .bytes(&[0]);
+    c.send(&w.packet(ids.play_cb_system_chat)).await?;
+
+    let mut w = Writer::new();
+    w.varint(2)
+        .bytes(&[0x00])
+        .varint(1)
+        .varint(1)
+        .bytes(&[0x05])
+        .varint(0)
+        .string("spawn")
+        .varint(0);
+    c.send(&w.packet(ids.play_cb_commands)).await?;
+
+    let mut w = Writer::new();
+    w.bytes(&42i32.to_be_bytes())
+        .bool(false)
+        .varint(1)
+        .string("minecraft:overworld")
+        .varint(20)
+        .varint(10)
+        .varint(10)
+        .bool(false)
+        .bool(true)
+        .bool(false)
+        .varint(0)
+        .string("minecraft:overworld")
+        .bytes(&0i64.to_be_bytes())
+        .bytes(&[0u8]); // survival
+    c.send(&w.packet(ids.play_cb_login)).await?;
+
+    if allow_flying {
+        let mut w = Writer::new();
+        w.bytes(&[0x04u8]) // allow_flying
+            .bytes(&0.05f32.to_be_bytes())
+            .bytes(&0.1f32.to_be_bytes());
+        c.send(&w.packet(ids.play_cb_abilities)).await?;
+    }
+
+    // Echo chat back as system chat so the test can verify the connection is still alive.
+    loop {
+        let p = c.read().await?;
+        if p.id == ids.play_sb_chat {
+            let mut r = p.reader();
+            let msg = r.string(256).unwrap_or_default();
+            let mut w = Writer::new();
+            w.string(&format!("echo:{msg}")).bool(false);
+            c.send(&w.packet(ids.play_cb_system_chat)).await?;
+        }
+    }
+}
+
+#[tokio::test]
+async fn anticheat_bad_packets_flags_alerts_staff_and_kicks() {
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let lobby = fake_backend("lobby", ev_tx).await;
+    let ac_cfg = AntiCheatConfig {
+        enabled: true,
+        action: "kick".into(),
+        vl_kick: 5,
+        ..Default::default()
+    };
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            anticheat: ac_cfg,
+            ..Default::default()
+        },
+        &[("lobby", lobby)],
+    )
+    .await;
+
+    let (mut staff, _) = join_as(addr, "Staff", "localhost", None).await;
+    let staff_uuid = auth::offline_uuid("Staff");
+    proxy
+        .perms
+        .set_user_node(staff_uuid, Node::new("sweep.anticheat.alerts"))
+        .await
+        .unwrap();
+    proxy
+        .perms
+        .set_user_node(staff_uuid, Node::new("sweep.anticheat.bypass"))
+        .await
+        .unwrap();
+
+    let (mut cheater, _) = join_as(addr, "Cheater", "localhost", None).await;
+
+    let ids = versions::ids(PROTO).unwrap();
+    // Impossible pitch > 90 triggers bad_packets (VL += 5 >= vl_kick=5) immediately.
+    cheater
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 0.0, 95.0, true))
+        .await
+        .unwrap();
+
+    let kick = read_until(&mut cheater, ids.play_cb_disconnect).await;
+    assert!(
+        contains(&kick.data, "bad_packets"),
+        "expected disconnect reason to contain check name"
+    );
+
+    let alert = read_until(&mut staff, ids.play_cb_system_chat).await;
+    assert!(
+        contains(&alert.data, "Cheater") && contains(&alert.data, "bad_packets"),
+        "expected staff alert mentioning Cheater and bad_packets"
+    );
+
+    let rendered = proxy.metrics.render(proxy.as_ref());
+    assert!(
+        rendered.contains(r#"sweep_anticheat_flags_total{check="bad_packets"} 1"#),
+        "metrics should record bad_packets flag: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn anticheat_bypass_permission_skips_checks() {
+    let lobby = abilities_backend(false).await;
+    let ac_cfg = AntiCheatConfig {
+        enabled: true,
+        action: "kick".into(),
+        vl_kick: 1,
+        ..Default::default()
+    };
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            anticheat: ac_cfg,
+            ..Default::default()
+        },
+        &[("lobby", lobby)],
+    )
+    .await;
+
+    let (mut trusted, _) = join_as(addr, "Trusted", "localhost", None).await;
+    let trusted_uuid = auth::offline_uuid("Trusted");
+    proxy
+        .perms
+        .set_user_node(trusted_uuid, Node::new("sweep.anticheat.bypass"))
+        .await
+        .unwrap();
+
+    let ids = versions::ids(PROTO).unwrap();
+
+    // Send impossible pitch that would immediately kick a non-bypassed player.
+    trusted
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 0.0, 120.0, true))
+        .await
+        .unwrap();
+
+    // Send chat and verify backend still echoes back (player not kicked).
+    let mut w = Writer::new();
+    w.string("still-here");
+    trusted.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    let echo = read_until(&mut trusted, ids.play_cb_system_chat).await;
+    assert!(contains(&echo.data, "echo:still-here"));
+
+    let rendered = proxy.metrics.render(proxy.as_ref());
+    assert!(
+        !rendered.contains("sweep_anticheat_flags_total{check="),
+        "bypassed player should not trigger flags"
+    );
+}
+
+#[tokio::test]
+async fn anticheat_fly_nofall_kicked_and_allow_flying_exempt() {
+    let survival_backend = abilities_backend(false).await;
+    let fly_backend = abilities_backend(true).await;
+
+    let ac_cfg = AntiCheatConfig {
+        enabled: true,
+        action: "kick".into(),
+        vl_kick: 2,
+        ..Default::default()
+    };
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            anticheat: ac_cfg,
+            try_servers: Some(vec!["survival".into()]),
+            ..Default::default()
+        },
+        &[("survival", survival_backend), ("creative", fly_backend)],
+    )
+    .await;
+
+    let ids = versions::ids(PROTO).unwrap();
+    let (mut flyer, _) = join_as(addr, "Flyer", "localhost", None).await;
+    let (mut nofaller, _) = join_as(addr, "NoFaller", "localhost", None).await;
+
+    // Also connect a player to the allow_flying backend via forced-host-less separate proxy?
+    // Simpler: test allow_flying on a second tiny proxy in parallel or same test.
+    let (addr2, _proxy2, _dir2) = start_proxy_with(
+        ProxyOpts {
+            anticheat: AntiCheatConfig {
+                enabled: true,
+                action: "kick".into(),
+                vl_kick: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &[("creative", abilities_backend(true).await)],
+    )
+    .await;
+    let (mut allowed, _) = join_as(addr2, "AllowedFlyer", "localhost", None).await;
+
+    // Wait past the 3-second join grace period.
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+
+    // 1. Flyer hovers in mid-air -> kicked for fly.
+    flyer
+        .send(&move_pos_packet(&ids, 0.0, 64.0, 0.0, true))
+        .await
+        .unwrap();
+    for i in 1..=22 {
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        if flyer
+            .send(&move_pos_packet(&ids, i as f64 * 0.1, 65.0, 0.0, false))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let kick = read_until(&mut flyer, ids.play_cb_disconnect).await;
+    assert!(
+        contains(&kick.data, "fly"),
+        "expected fly kick, got {:?}",
+        kick.data
+    );
+
+    // 2. NoFaller falls steeply while claiming on_ground=true -> kicked for nofall.
+    nofaller
+        .send(&move_pos_packet(&ids, 0.0, 80.0, 0.0, true))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    nofaller
+        .send(&move_pos_packet(&ids, 0.0, 79.0, 0.0, true))
+        .await
+        .unwrap();
+    let kick = read_until(&mut nofaller, ids.play_cb_disconnect).await;
+    assert!(
+        contains(&kick.data, "nofall"),
+        "expected nofall kick, got {:?}",
+        kick.data
+    );
+
+    // 3. Player with allow_flying hovers in mid-air -> NOT kicked.
+    allowed
+        .send(&move_pos_packet(&ids, 0.0, 64.0, 0.0, true))
+        .await
+        .unwrap();
+    for i in 1..=22 {
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        allowed
+            .send(&move_pos_packet(&ids, i as f64 * 0.1, 65.0, 0.0, false))
+            .await
+            .unwrap();
+    }
+    let mut w = Writer::new();
+    w.string("flying-ok");
+    allowed.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    let echo = read_until(&mut allowed, ids.play_cb_system_chat).await;
+    assert!(contains(&echo.data, "echo:flying-ok"));
+
+    let rendered = proxy.metrics.render(proxy.as_ref());
+    assert!(rendered.contains(r#"sweep_anticheat_flags_total{check="fly"}"#));
+    assert!(rendered.contains(r#"sweep_anticheat_flags_total{check="nofall"}"#));
+}

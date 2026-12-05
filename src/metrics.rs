@@ -106,6 +106,7 @@ pub struct Metrics {
     bytes_to_client: AtomicU64,
     bytes_to_backend: AtomicU64,
     rejected: Mutex<BTreeMap<&'static str, u64>>,
+    anticheat_flags: Mutex<BTreeMap<&'static str, u64>>,
     plugin_failures: Mutex<BTreeMap<String, u64>>,
     started: Instant,
 }
@@ -132,6 +133,7 @@ impl Metrics {
             bytes_to_client: AtomicU64::new(0),
             bytes_to_backend: AtomicU64::new(0),
             rejected: Mutex::new(BTreeMap::new()),
+            anticheat_flags: Mutex::new(BTreeMap::new()),
             plugin_failures: Mutex::new(BTreeMap::new()),
             started: Instant::now(),
         }
@@ -193,6 +195,15 @@ impl Metrics {
     pub fn rejected(&self, reason: &'static str) {
         let mut map = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
         *map.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Call when the integrated anti-cheat flags a player for `check`.
+    pub fn anticheat_flag(&self, check: &'static str) {
+        let mut map = self
+            .anticheat_flags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *map.entry(check).or_insert(0) += 1;
     }
 
     /// Call when a plugin traps, times out, or returns an error.
@@ -377,6 +388,26 @@ impl Metrics {
                     out,
                     "sweep_rejected_total{{reason=\"{}\"}} {count}",
                     escape_label(reason)
+                );
+            }
+        }
+
+        write_header(
+            &mut out,
+            "sweep_anticheat_flags_total",
+            "counter",
+            "Total number of anti-cheat flags triggered by check.",
+        );
+        {
+            let map = self
+                .anticheat_flags
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (check, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "sweep_anticheat_flags_total{{check=\"{}\"}} {count}",
+                    escape_label(check)
                 );
             }
         }

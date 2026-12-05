@@ -1435,6 +1435,7 @@ async fn plugin_trap_increments_proxy_plugin_failure_metric() {
         metrics: Default::default(),
         limbo: Default::default(),
         floodgate: Default::default(),
+        anticheat: Default::default(),
     };
     let perms = test_perms(dir.path()).await;
     let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());

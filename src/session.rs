@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::gui;
 
 use crate::admin;
+use crate::anticheat::{self, AntiCheatState};
 use crate::auth::{self, KeyPair, Profile, Property};
 use crate::backend::{self, Player};
 use crate::balance;
@@ -1320,6 +1321,19 @@ impl Proxy {
             }
         }
         count
+    }
+
+    pub fn alert_anticheat(&self, alert_perm: &str, text: Text) {
+        if alert_perm.is_empty() {
+            return;
+        }
+        let players = self.players.lock().unwrap();
+        for (uuid, entry) in players.iter() {
+            let server = (!entry.server.is_empty()).then_some(entry.server.as_str());
+            if self.perms.check(*uuid, alert_perm, server).or(false) {
+                let _ = entry.control.send(Control::Message(text.clone()));
+            }
+        }
     }
 
     pub fn status(&self, server: &str) -> Option<ping::Status> {
@@ -5555,6 +5569,7 @@ async fn login(
         pending_capture: Vec::new(),
         dimension_heights: HashMap::new(),
         pending_transfer: None,
+        anticheat: AntiCheatState::default(),
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -5785,6 +5800,8 @@ struct Session<'a> {
     dimension_heights: HashMap<Vec<u8>, usize>,
     /// Deferred transfer received while switching servers.
     pending_transfer: Option<(String, u16)>,
+    /// Integrated proxy-level anti-cheat state.
+    anticheat: AntiCheatState,
 }
 
 #[derive(Default)]
@@ -6850,6 +6867,110 @@ impl Session<'_> {
 
     // ---------------------------------------------------------------- client -> backend
 
+    fn anticheat_active(&self) -> bool {
+        let cfg = self.proxy.cfg();
+        if !cfg.anticheat.enabled || self.in_limbo.is_some() {
+            return false;
+        }
+        if cfg.anticheat.ignore_bedrock && self.player.floodgate.is_some() {
+            return false;
+        }
+        let bypass = &cfg.anticheat.bypass_permission;
+        if !bypass.is_empty() {
+            let server = self.current();
+            let server_opt = (!server.is_empty()).then_some(server.as_str());
+            if self
+                .proxy
+                .perms
+                .check(self.player.profile.uuid, bypass, server_opt)
+                .or(false)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn check_client_anticheat(&mut self, p: &Packet) -> Result<bool> {
+        let ids = self.ids;
+        let now = Instant::now();
+        if p.id == ids.play_sb_teleport_confirm {
+            self.anticheat.on_teleport_confirm(now);
+            return Ok(false);
+        }
+        let mv = if p.id == ids.play_sb_move_pos {
+            anticheat::parse_move_pos(&p.data, self.player.protocol)
+        } else if p.id == ids.play_sb_move_pos_rot {
+            anticheat::parse_move_pos_rot(&p.data, self.player.protocol)
+        } else if p.id == ids.play_sb_move_rot {
+            anticheat::parse_move_rot(&p.data, self.player.protocol)
+        } else if p.id == ids.play_sb_move_ground {
+            anticheat::parse_move_ground(&p.data, self.player.protocol)
+        } else {
+            return Ok(false);
+        };
+        let Some(mv) = mv else {
+            return Ok(false);
+        };
+        let cfg = self.proxy.cfg();
+        let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) else {
+            return Ok(false);
+        };
+        self.proxy.metrics.anticheat_flag(v.check);
+        tracing::warn!(
+            player = %self.player.profile.name,
+            server = %self.current(),
+            check = v.check,
+            vl = v.vl,
+            detail = %v.detail,
+            "anticheat flag"
+        );
+        let alert = messages::legacy(&format!(
+            "&8[&cAC&8] &e{} &7flagged &c{} &8(VL {}) &7{}",
+            self.player.profile.name, v.check, v.vl, v.detail
+        ));
+        self.proxy
+            .alert_anticheat(&cfg.anticheat.alert_permission, alert);
+        if v.should_kick {
+            let reason = messages::legacy(&cfg.anticheat.kick_reason(v.check));
+            self.disconnect(&reason).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn observe_backend_anticheat(&mut self, p: &Packet) {
+        let ids = self.ids;
+        let now = Instant::now();
+        if p.id == ids.play_cb_login {
+            if let Ok(info) = swap::parse_login(&p.data, self.player.protocol) {
+                self.anticheat.on_login(info.entity_id, info.game_mode, now);
+            } else if let Ok(eid) = p.reader().i32() {
+                self.anticheat.on_login(eid, 0, now);
+            }
+        } else if p.id == ids.play_cb_respawn {
+            let gm = anticheat::parse_cb_respawn_gamemode(&p.data, self.player.protocol);
+            self.anticheat.on_respawn(gm, now);
+        } else if p.id == ids.play_cb_position {
+            if let Some(sp) = anticheat::parse_cb_position(&p.data, self.player.protocol) {
+                self.anticheat.on_server_position(sp, now);
+            }
+        } else if p.id == ids.play_cb_abilities {
+            if let Some(allow) = anticheat::parse_cb_abilities(&p.data) {
+                self.anticheat.on_abilities(allow);
+            }
+        } else if p.id == ids.play_cb_game_state_change {
+            if let Some(gm) = anticheat::parse_cb_game_event_gamemode(&p.data) {
+                self.anticheat.on_gamemode(gm, now);
+            }
+        } else if p.id == ids.play_cb_entity_velocity
+            && let Some(eid) = anticheat::parse_cb_entity_velocity_id(&p.data)
+            && Some(eid) == self.anticheat.entity_id()
+        {
+            self.anticheat.on_velocity(now);
+        }
+    }
+
     fn needs_inspect_client_play(&self, id: i32) -> bool {
         let ids = &self.ids;
         if id == ids.play_sb_container_click
@@ -6866,6 +6987,13 @@ impl Session<'_> {
             || id == ids.play_sb_suggestions_request
             || id == ids.play_sb_chat
             || id == ids.play_sb_plugin
+        {
+            return true;
+        }
+        if self.anticheat_active()
+            && (id == ids.play_sb_move_rot
+                || id == ids.play_sb_move_ground
+                || id == ids.play_sb_teleport_confirm)
         {
             return true;
         }
@@ -6952,6 +7080,9 @@ impl Session<'_> {
                 if p.id == ids.play_sb_move_pos || p.id == ids.play_sb_move_pos_rot {
                     self.record_player_move(&p).await?;
                 }
+                if self.anticheat_active() && self.check_client_anticheat(&p).await? {
+                    return Ok(Flow::Stop);
+                }
                 if let Some(t) = &self.play
                     && let Some(layout) = t.sb.get(p.id)
                 {
@@ -6972,6 +7103,7 @@ impl Session<'_> {
                     self.keepalives.clear();
                     self.spawned_npcs.clear();
                     self.clear_pos();
+                    self.anticheat.on_reset(Instant::now());
                     self.last_right_click = None;
                     // The client left play: it closes its screens itself.
                     self.clear_gui_on_switch(false).await?;
@@ -7073,6 +7205,7 @@ impl Session<'_> {
                     self.world.reset();
                     self.spawned_npcs.clear();
                     self.clear_pos();
+                    self.anticheat.on_reset(Instant::now());
                     self.last_right_click = None;
                     if let Some((host, port)) = self.pending_transfer.take() {
                         if let Some(id) = self.ids.cfg_cb_transfer {
@@ -7229,6 +7362,15 @@ impl Session<'_> {
         {
             return true;
         }
+        if self.anticheat_active()
+            && (id == ids.play_cb_position
+                || id == ids.play_cb_abilities
+                || id == ids.play_cb_game_state_change
+                || id == ids.play_cb_entity_velocity
+                || id == ids.play_cb_respawn)
+        {
+            return true;
+        }
         if let Some(t) = &self.play {
             let pp = t.pp;
             let opt = Some(id);
@@ -7349,6 +7491,9 @@ impl Session<'_> {
                             return Ok(Flow::Continue);
                         }
                     }
+                }
+                if self.anticheat_active() {
+                    self.observe_backend_anticheat(&p);
                 }
                 if self.play_packet_from_backend(&mut p).await? {
                     // A Login turned into a world swap: the client is in the new world now.
@@ -8910,6 +9055,7 @@ mod limbo_reconnect_tests {
             metrics: Default::default(),
             limbo: Default::default(),
             floodgate: Default::default(),
+            anticheat: Default::default(),
             favicon_data: None,
         }
     }

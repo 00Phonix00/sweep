@@ -239,6 +239,7 @@ pub(super) struct ProxyOpts {
     pub(super) limbo: crate::limbo::LimboConfig,
     pub(super) accept_transfers: Option<bool>,
     pub(super) ping_passthrough: crate::config::PingPassthrough,
+    pub(super) anticheat: crate::anticheat::AntiCheatConfig,
 }
 
 pub(super) async fn start_proxy_with(
@@ -287,6 +288,7 @@ pub(super) async fn start_proxy_with(
         metrics: Default::default(),
         limbo: opts.limbo,
         floodgate: Default::default(),
+        anticheat: opts.anticheat,
     };
     cfg.prepare(Path::new(".")).unwrap();
     let perms = test_perms(dir.path()).await;

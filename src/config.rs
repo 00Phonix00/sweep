@@ -6,6 +6,8 @@ use base64::Engine;
 use rand::{Rng, distributions::Alphanumeric};
 use serde::Deserialize;
 
+pub use crate::anticheat::AntiCheatConfig;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PingPassthrough {
@@ -108,6 +110,9 @@ pub struct Config {
     /// Bedrock players via Geyser + Floodgate.
     #[serde(default)]
     pub floodgate: crate::floodgate::FloodgateConfig,
+    /// Integrated proxy-level anti-cheat.
+    #[serde(default)]
+    pub anticheat: AntiCheatConfig,
     /// The favicon as a data URL, read from `favicon` when loading.
     #[serde(skip)]
     pub favicon_data: Option<String>,
@@ -270,6 +275,24 @@ key_file = "key.pem"
 username_prefix = "."
 replace_spaces = true
 send_floodgate_data = false
+
+# Integrated lightweight proxy-level anti-cheat.
+[anticheat]
+enabled = false
+action = "alert"
+kick_message = "&cKicked for unfair advantage (<check>)"
+vl_kick = 15
+vl_decay_secs = 60
+ignore_bedrock = true
+bypass_permission = "sweep.anticheat.bypass"
+alert_permission = "sweep.anticheat.alerts"
+bad_packets = true
+fly = true
+nofall = true
+speed = true
+max_horizontal_speed = 1.25
+timer = true
+max_packets_per_sec = 26
 "#
     )
 }
@@ -494,6 +517,7 @@ impl Config {
         {
             bail!("limbo coordinates and orientation must be finite numbers");
         }
+        self.anticheat.validate()?;
         Ok(())
     }
 

@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod anticheat;
 pub mod auth;
 pub mod backend;
 pub mod balance;

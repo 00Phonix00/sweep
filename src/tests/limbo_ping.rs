@@ -890,6 +890,7 @@ async fn limbo_capture_persisted_and_reloaded() {
         groups: Default::default(),
         metrics: Default::default(),
         floodgate: Default::default(),
+        anticheat: Default::default(),
         limbo: crate::limbo::LimboConfig {
             enabled: true,
             join_when_down: true,

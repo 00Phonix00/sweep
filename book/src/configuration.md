@@ -145,6 +145,24 @@ key_file = "key.pem"
 username_prefix = "."
 replace_spaces = true
 send_floodgate_data = false
+
+# Integrated lightweight proxy-level anti-cheat.
+[anticheat]
+enabled = false
+action = "alert"
+kick_message = "&cKicked for unfair advantage (<check>)"
+vl_kick = 15
+vl_decay_secs = 60
+ignore_bedrock = true
+bypass_permission = "sweep.anticheat.bypass"
+alert_permission = "sweep.anticheat.alerts"
+bad_packets = true
+fly = true
+nofall = true
+speed = true
+max_horizontal_speed = 1.25
+timer = true
+max_packets_per_sec = 26
 ```
 
 ## Top-Level Options
@@ -261,3 +279,25 @@ Configures Bedrock player logins through Geyser with `auth-type: floodgate` (see
 | `username_prefix` | `"."` | Prefix prepended to unlinked Bedrock gamertags. |
 | `replace_spaces` | `true` | Replace spaces with `_` in derived Bedrock usernames. |
 | `send_floodgate_data` | `false` | Re-encrypt and append Floodgate data to backend handshakes (for backends running Floodgate with the same key). |
+
+## `[anticheat]`
+
+Configures Sweep's integrated, lightweight proxy-level anti-cheat. Hot-reloadable with `/reload` or `SIGHUP`. When disabled (or for players holding `bypass_permission`, or Bedrock players when `ignore_bedrock = true`), packets stay on the zero-copy raw passthrough path.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Enable proxy-level anti-cheat checks. |
+| `action` | `"alert"` | Action when a player reaches `vl_kick`: `"alert"` (log and notify staff only) or `"kick"` (disconnect with `kick_message`). |
+| `kick_message` | `"&cKicked for unfair advantage (<check>)"` | Disconnect message used when `action = "kick"`. Supports `&` color codes and `<check>`. |
+| `vl_kick` | `15` | Violation level threshold before kicking when `action = "kick"`. |
+| `vl_decay_secs` | `60` | Seconds between decaying 1 violation level (`0` disables decay). |
+| `ignore_bedrock` | `true` | Skip checks for Bedrock (Floodgate) players to avoid Geyser false positives. |
+| `bypass_permission` | `"sweep.anticheat.bypass"` | Permission node that exempts a player from all anti-cheat checks. |
+| `alert_permission` | `"sweep.anticheat.alerts"` | Permission node required to receive in-game anti-cheat alert messages. |
+| `bad_packets` | `true` | Flag impossible pitch (`\|pitch\| > 90`), `NaN`/infinite values, and out-of-bounds coordinates (`> 3e7`). |
+| `fly` | `true` | Flag sustained airborne hovering or climbing outside creative/spectator mode, flight abilities, or teleport/velocity grace. |
+| `nofall` | `true` | Flag spoofed `on_ground = true` while falling. |
+| `speed` | `true` | Flag horizontal movement exceeding `max_horizontal_speed` blocks/tick outside grace. |
+| `max_horizontal_speed` | `1.25` | Generous horizontal speed limit in blocks per movement packet. |
+| `timer` | `true` | Flag sustained movement packet rates exceeding `max_packets_per_sec` over a 1-second sliding window. |
+| `max_packets_per_sec` | `26` | Maximum allowed movement packets per second. |

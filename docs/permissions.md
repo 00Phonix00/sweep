@@ -58,6 +58,8 @@ Like LuckPerms, meta is stored as ordinary permission nodes in the same tables:
 | `sweep.command.plugin` | Use `/plugin` (`list`, `load`, `reload`, `unload`) | Denied unless granted |
 | `sweep.command.restart` | Use `/restart` (Unix zero-downtime restart) | Denied unless granted |
 | `sweep.bypass.max_players` | Join even when `max_players` is reached | Denied unless granted |
+| `sweep.anticheat.bypass` | Bypass all integrated anti-cheat checks (configurable via `anticheat.bypass_permission`) | Denied unless granted |
+| `sweep.anticheat.alerts` | Receive in-game anti-cheat flag alerts (configurable via `anticheat.alert_permission`) | Denied unless granted |
 
 Plugin commands check the permission declared by the plugin (denied unless granted). The console can run everything without permission checks.
 

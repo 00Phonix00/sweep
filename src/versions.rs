@@ -138,6 +138,12 @@ pub struct Ids {
     pub play_cb_position: i32,
     pub play_cb_update_view_position: i32,
     pub play_sb_teleport_confirm: i32,
+
+    // Integrated anti-cheat.
+    pub play_sb_move_rot: i32,
+    pub play_sb_move_ground: i32,
+    pub play_cb_entity_velocity: i32,
+    pub play_cb_respawn: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -723,6 +729,53 @@ pub fn ids(protocol: i32) -> Option<Ids> {
             ],
         ),
         play_sb_teleport_confirm: 0x00,
+
+        play_sb_move_rot: pick(
+            pr,
+            &[
+                (V1_20_2, 0x18),
+                (V1_20_3, 0x19),
+                (V1_20_5, 0x1C),
+                (V1_21_2, 0x1E),
+                (V1_21_6, 0x1F),
+                (V26_1, 0x20),
+            ],
+        ),
+        play_sb_move_ground: pick(
+            pr,
+            &[
+                (V1_20_2, 0x19),
+                (V1_20_3, 0x1A),
+                (V1_20_5, 0x1D),
+                (V1_21_2, 0x1F),
+                (V1_21_6, 0x20),
+                (V26_1, 0x21),
+            ],
+        ),
+        play_cb_entity_velocity: pick(
+            pr,
+            &[
+                (V1_20_2, 0x56),
+                (V1_20_3, 0x58),
+                (V1_20_5, 0x5A),
+                (V1_21_2, 0x5F),
+                (V1_21_5, 0x5E),
+                (V1_21_9, 0x63),
+                (V26_1, 0x65),
+            ],
+        ),
+        play_cb_respawn: pick(
+            pr,
+            &[
+                (V1_20_2, 0x43),
+                (V1_20_3, 0x45),
+                (V1_20_5, 0x47),
+                (V1_21_2, 0x4C),
+                (V1_21_5, 0x4B),
+                (V1_21_9, 0x50),
+                (V26_1, 0x52),
+            ],
+        ),
     })
 }
 
@@ -791,6 +844,10 @@ mod tests {
         assert_eq!(v.play_cb_position, 0x3E);
         assert_eq!(v.play_cb_update_view_position, 0x50);
         assert_eq!(v.play_sb_teleport_confirm, 0x00);
+        assert_eq!(v.play_sb_move_rot, 0x18);
+        assert_eq!(v.play_sb_move_ground, 0x19);
+        assert_eq!(v.play_cb_entity_velocity, 0x56);
+        assert_eq!(v.play_cb_respawn, 0x43);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -1014,6 +1071,10 @@ mod tests {
         assert_eq!(v.play_cb_position, 0x48);
         assert_eq!(v.play_cb_update_view_position, 0x5E);
         assert_eq!(v.play_sb_teleport_confirm, 0x00);
+        assert_eq!(v.play_sb_move_rot, 0x20);
+        assert_eq!(v.play_sb_move_ground, 0x21);
+        assert_eq!(v.play_cb_entity_velocity, 0x65);
+        assert_eq!(v.play_cb_respawn, 0x52);
         assert_eq!(v.play_cb_store_cookie, Some(0x78));
         assert_eq!(v.play_cb_transfer, Some(0x81));
         assert_eq!(v.login_cb_cookie_request, Some(0x05));

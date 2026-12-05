@@ -234,6 +234,8 @@ async fn full_session() {
         motd: "&aHello".into(),
         max_players: 10,
         online_mode: false,
+        prevent_proxy_connections: false,
+        kick_existing_player: false,
         compression_threshold: 64,
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
@@ -243,6 +245,8 @@ async fn full_session() {
         servers: BTreeMap::from([("a".into(), a), ("b".into(), b)]),
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
+        proxy_protocol_trusted: Vec::new(),
+        proxy_protocol_trusted_cidrs: Vec::new(),
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
@@ -383,8 +387,11 @@ async fn full_session() {
 #[derive(Default)]
 struct ProxyOpts {
     seamless: bool,
+    max_players: Option<i32>,
+    kick_existing_player: bool,
     forced_hosts: BTreeMap<String, Vec<String>>,
     proxy_protocol: bool,
+    proxy_protocol_trusted: Vec<String>,
     try_servers: Option<Vec<String>>,
     groups: crate::balance::GroupsConfig,
     limits: Option<crate::limits::LimitsConfig>,
@@ -405,8 +412,10 @@ async fn start_proxy_with(
     let mut cfg = Config {
         bind: String::new(),
         motd: "test".into(),
-        max_players: 10,
+        max_players: opts.max_players.unwrap_or(10),
         online_mode: false,
+        prevent_proxy_connections: false,
+        kick_existing_player: opts.kick_existing_player,
         compression_threshold: 64,
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
@@ -421,6 +430,8 @@ async fn start_proxy_with(
             .collect(),
         forced_hosts: opts.forced_hosts,
         proxy_protocol: opts.proxy_protocol,
+        proxy_protocol_trusted: opts.proxy_protocol_trusted,
+        proxy_protocol_trusted_cidrs: Vec::new(),
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
@@ -702,6 +713,8 @@ async fn console_commands() {
         motd: "test".into(),
         max_players: 10,
         online_mode: false,
+        prevent_proxy_connections: false,
+        kick_existing_player: false,
         compression_threshold: 64,
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
@@ -711,6 +724,8 @@ async fn console_commands() {
         servers: BTreeMap::from([("a".into(), "127.0.0.1:25566".into())]),
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
+        proxy_protocol_trusted: Vec::new(),
+        proxy_protocol_trusted_cidrs: Vec::new(),
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
@@ -7570,6 +7585,8 @@ async fn limbo_capture_persisted_and_reloaded() {
         motd: "test".into(),
         max_players: 10,
         online_mode: false,
+        prevent_proxy_connections: false,
+        kick_existing_player: false,
         compression_threshold: 64,
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
@@ -7579,6 +7596,8 @@ async fn limbo_capture_persisted_and_reloaded() {
         servers: BTreeMap::from([("a".into(), dead_addr)]),
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
+        proxy_protocol_trusted: Vec::new(),
+        proxy_protocol_trusted_cidrs: Vec::new(),
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
@@ -8944,4 +8963,225 @@ async fn ingame_restart_requires_permission_and_triggers_handler() {
             "restart is only supported on Linux and macOS"
         ));
     }
+}
+
+async fn attempt_login_disconnect(proxy: std::net::SocketAddr, name: &str) -> String {
+    let mut c = Conn::new(TcpStream::connect(proxy).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string(name).uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    let p = tokio::time::timeout(Duration::from_secs(3), c.read())
+        .await
+        .expect("timed out waiting for login disconnect")
+        .expect("expected login disconnect packet");
+    assert_eq!(p.id, 0x00, "expected Login Disconnect (0x00)");
+    p.reader().string(32767).unwrap()
+}
+
+#[tokio::test]
+async fn max_players_enforced_and_bypassed_by_permission() {
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            max_players: Some(1),
+            ..Default::default()
+        },
+        &[("a", a)],
+    )
+    .await;
+
+    let (_c1, srv1) = join_as(addr, "Alice", "localhost", None).await;
+    assert_eq!(srv1, "a");
+    assert_eq!(proxy.online(), 1);
+
+    // Second player is rejected while server is full.
+    let reason = attempt_login_disconnect(addr, "Bob").await;
+    assert!(
+        reason.contains("Server is full"),
+        "unexpected disconnect reason: {reason}"
+    );
+    assert_eq!(proxy.online(), 1);
+
+    // Grant `sweep.bypass.max_players` to Bob; Bob should now be allowed in.
+    let bob_uuid = crate::auth::offline_uuid("Bob");
+    proxy.perms.load_user(bob_uuid, "Bob").await.unwrap();
+    proxy.perms.unload_user(bob_uuid);
+    let out = crate::admin::perm_command(
+        &proxy.perms,
+        &[
+            "user",
+            "Bob",
+            "permission",
+            "set",
+            "sweep.bypass.max_players",
+        ],
+    )
+    .await;
+    assert_eq!(out, vec!["Set sweep.bypass.max_players = true for bob."]);
+
+    let (_c2, srv2) = join_as(addr, "Bob", "localhost", None).await;
+    assert_eq!(srv2, "a");
+    assert_eq!(proxy.online(), 2);
+
+    // `max_players = 0` disables enforcement (unlimited).
+    let (tx0, _ev0) = mpsc::unbounded_channel();
+    let a0 = fake_backend("a", tx0).await;
+    let (addr0, proxy0, _dir0) = start_proxy_with(
+        ProxyOpts {
+            max_players: Some(0),
+            ..Default::default()
+        },
+        &[("a", a0)],
+    )
+    .await;
+    let (_u1, _) = join_as(addr0, "Unlimited1", "localhost", None).await;
+    let (_u2, _) = join_as(addr0, "Unlimited2", "localhost", None).await;
+    assert_eq!(proxy0.online(), 2);
+}
+
+#[tokio::test]
+async fn kick_existing_player_enabled_and_disabled() {
+    // Default (`kick_existing_player = false`): duplicate login is rejected.
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let (_c1, _) = join_as(addr, "Alice", "localhost", None).await;
+    let reason = attempt_login_disconnect(addr, "Alice").await;
+    assert!(
+        reason.contains("already connected"),
+        "unexpected disconnect reason: {reason}"
+    );
+    assert_eq!(proxy.online(), 1);
+
+    // Enabled (`kick_existing_player = true`), also with `max_players = 1` so replacing self
+    // succeeds even at capacity.
+    let (tx2, _ev2) = mpsc::unbounded_channel();
+    let a2 = fake_backend("a", tx2).await;
+    let (addr2, proxy2, _dir2) = start_proxy_with(
+        ProxyOpts {
+            max_players: Some(1),
+            kick_existing_player: true,
+            ..Default::default()
+        },
+        &[("a", a2)],
+    )
+    .await;
+
+    let (mut first, srv1) = join_as(addr2, "Alice", "localhost", None).await;
+    assert_eq!(srv1, "a");
+    assert_eq!(proxy2.online(), 1);
+
+    let (second, srv2) = join_as(addr2, "Alice", "localhost", None).await;
+    assert_eq!(srv2, "a");
+
+    // First session receives Play Disconnect.
+    let ids = crate::versions::ids(PROTO).unwrap();
+    let kick_pkt = tokio::time::timeout(
+        Duration::from_secs(3),
+        expect(&mut first, ids.play_cb_disconnect),
+    )
+    .await
+    .expect("timed out waiting for existing player kick");
+    assert!(
+        contains(&kick_pkt.data, "Logged in from another location"),
+        "expected duplicate login kick message"
+    );
+    drop(first);
+
+    // Wait briefly for the kicked session's cleanup guards to drop and verify the new session
+    // remains registered in `proxy2.players`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(proxy2.online(), 1);
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(proxy2.online(), 0);
+}
+
+#[tokio::test]
+async fn proxy_protocol_trusted_selectively_parses_headers() {
+    // Case 1: proxy_protocol enabled, only 10.0.0.0/8 trusted => 127.0.0.1 connects as raw TCP.
+    let (tx1, mut ev1) = mpsc::unbounded_channel();
+    let a1 = fake_backend("a", tx1).await;
+    let (addr1, _proxy1, _dir1) = start_proxy_with(
+        ProxyOpts {
+            proxy_protocol: true,
+            proxy_protocol_trusted: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        },
+        &[("a", a1)],
+    )
+    .await;
+
+    let (c1, srv1) = join_with(addr1, "localhost", None).await;
+    assert_eq!(srv1, "a");
+    assert_eq!(next_event(&mut ev1).await, "a:forwarded:Tester@127.0.0.1");
+    drop(c1);
+
+    // Case 2: proxy_protocol enabled, 127.0.0.0/8 trusted => 127.0.0.1 MUST send PROXY header.
+    let (tx2, mut ev2) = mpsc::unbounded_channel();
+    let a2 = fake_backend("a", tx2).await;
+    let (addr2, _proxy2, _dir2) = start_proxy_with(
+        ProxyOpts {
+            proxy_protocol: true,
+            proxy_protocol_trusted: vec!["127.0.0.0/8".into()],
+            ..Default::default()
+        },
+        &[("a", a2)],
+    )
+    .await;
+
+    let (c2, srv2) = join_with(
+        addr2,
+        "localhost",
+        Some(b"PROXY TCP4 203.0.113.42 127.0.0.1 44444 25565\r\n"),
+    )
+    .await;
+    assert_eq!(srv2, "a");
+    assert_eq!(next_event(&mut ev2).await, "a:forwarded:Tester@203.0.113.42");
+    assert_eq!(next_event(&mut ev2).await, "a:client_info:[1, 2, 3]");
+    drop(c2);
+    assert_eq!(next_event(&mut ev2).await, "a:closed");
+
+    // Plain TCP from a trusted IP without PROXY header is rejected.
+    let mut raw = Conn::new(TcpStream::connect(addr2).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    let _ = raw.send(&w.packet(0x00)).await;
+    let res = tokio::time::timeout(Duration::from_secs(6), raw.read())
+        .await
+        .expect("proxy did not close unheadered connection from trusted IP");
+    assert!(res.is_err());
+}
+
+#[tokio::test]
+async fn wildcard_forced_hosts_route_clients() {
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let b = fake_backend("b", tx.clone()).await;
+    let c = fake_backend("c", tx).await;
+    let (addr, _proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            forced_hosts: BTreeMap::from([
+                ("*.Example.com".into(), vec!["b".into()]),
+                ("vip.example.com".into(), vec!["c".into()]),
+            ]),
+            ..Default::default()
+        },
+        &[("a", a), ("b", b), ("c", c)],
+    )
+    .await;
+
+    let (_c1, srv1) = join_as(addr, "SubUser", "play.example.com", None).await;
+    assert_eq!(srv1, "b");
+
+    let (_c2, srv2) = join_as(addr, "VipUser", "VIP.Example.COM.", None).await;
+    assert_eq!(srv2, "c");
+
+    let (_c3, srv3) = join_as(addr, "ApexUser", "example.com", None).await;
+    assert_eq!(srv3, "a");
 }

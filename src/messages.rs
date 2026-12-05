@@ -51,6 +51,20 @@ pub fn already_connected() -> Text {
     )
 }
 
+pub fn logged_in_elsewhere() -> Text {
+    screen(
+        "Logged in from another location",
+        &["This account logged in from another session.".into()],
+    )
+}
+
+pub fn server_full() -> Text {
+    screen(
+        "Server is full",
+        &["The network has reached its maximum player capacity.".into()],
+    )
+}
+
 pub fn no_server(errors: &[String]) -> Text {
     screen("Couldn't connect you to a server", errors)
 }

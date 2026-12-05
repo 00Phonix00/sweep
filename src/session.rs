@@ -160,6 +160,7 @@ struct PlayerEntry {
 }
 
 struct JoiningEntry {
+    session_seq: u64,
     name: String,
     ip: String,
     protocol: i32,
@@ -3896,31 +3897,53 @@ impl Drop for LoginHoldGuard<'_> {
 }
 
 /// Removes the player from the joining map when login finishes or aborts.
-struct JoiningGuard<'a>(&'a Proxy, Uuid, bool);
+struct JoiningGuard<'a>(&'a Proxy, Uuid, u64, bool);
 
 impl JoiningGuard<'_> {
     fn disarm(&mut self) {
-        if self.2 {
-            self.2 = false;
-            self.0.joining.lock().unwrap().remove(&self.1);
+        if self.3 {
+            self.3 = false;
+            let mut joining = self.0.joining.lock().unwrap();
+            if joining.get(&self.1).is_some_and(|j| j.session_seq == self.2) {
+                joining.remove(&self.1);
+            }
         }
     }
 }
 
 impl Drop for JoiningGuard<'_> {
     fn drop(&mut self) {
-        if self.2 {
-            self.0.joining.lock().unwrap().remove(&self.1);
+        if self.3 {
+            let mut joining = self.0.joining.lock().unwrap();
+            if joining.get(&self.1).is_some_and(|j| j.session_seq == self.2) {
+                joining.remove(&self.1);
+            }
         }
     }
 }
 
 /// Unloads the user's cached permissions when the session ends.
-struct PermsGuard<'a>(&'a Proxy, Uuid);
+struct PermsGuard<'a>(&'a Proxy, Uuid, u64);
 
 impl Drop for PermsGuard<'_> {
     fn drop(&mut self) {
-        self.0.perms.unload_user(self.1);
+        let other_active = self
+            .0
+            .players
+            .lock()
+            .unwrap()
+            .get(&self.1)
+            .is_some_and(|p| p.session_seq != self.2)
+            || self
+                .0
+                .joining
+                .lock()
+                .unwrap()
+                .get(&self.1)
+                .is_some_and(|j| j.session_seq != self.2);
+        if !other_active {
+            self.0.perms.unload_user(self.1);
+        }
     }
 }
 
@@ -3929,8 +3952,16 @@ struct OnlineGuard<'a>(&'a Proxy, Uuid, u64);
 
 impl Drop for OnlineGuard<'_> {
     fn drop(&mut self) {
-        self.0.players.lock().unwrap().remove(&self.1);
-        if self.0.looks.set(self.1, tab::Look::default()) {
+        let removed_current = {
+            let mut players = self.0.players.lock().unwrap();
+            if players.get(&self.1).is_some_and(|p| p.session_seq == self.2) {
+                players.remove(&self.1);
+                true
+            } else {
+                false
+            }
+        };
+        if removed_current && self.0.looks.set(self.1, tab::Look::default()) {
             let controls: Vec<mpsc::UnboundedSender<Control>> = self
                 .0
                 .players
@@ -4139,7 +4170,7 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
     if *restart_rx.borrow() {
         return Ok(());
     }
-    if proxy.cfg().proxy_protocol {
+    if proxy.cfg().expects_proxy_protocol(addr.ip()) {
         match timeout(
             Duration::from_secs(5),
             proxy_protocol::read_header(&mut stream),
@@ -4370,8 +4401,8 @@ struct ReadyLogin<'a> {
     ping: Arc<AtomicU32>,
     in_play: Arc<AtomicBool>,
     position: Arc<Mutex<Option<TrackedPosition>>>,
-    _perms_guard: PermsGuard<'a>,
     _online_guard: OnlineGuard<'a>,
+    _perms_guard: PermsGuard<'a>,
     resume_server: Option<String>,
 }
 
@@ -4459,7 +4490,8 @@ async fn login_inner<'a>(
             properties,
         }
     } else if cfg.online_mode {
-        match authenticate(proxy, conn, &name, protocol).await {
+        let client_ip = cfg.prevent_proxy_connections.then_some(addr.ip());
+        match authenticate(proxy, conn, &name, protocol, client_ip).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::info!("{name} ({addr}) failed to authenticate: {e:#}");
@@ -4477,8 +4509,9 @@ async fn login_inner<'a>(
     };
 
     let ip = addr.ip().to_string();
+    let session_seq = proxy.next_session_seq.fetch_add(1, Ordering::Relaxed);
     let already_online = {
-        if proxy.players.lock().unwrap().contains_key(&profile.uuid) {
+        if !cfg.kick_existing_player && proxy.players.lock().unwrap().contains_key(&profile.uuid) {
             true
         } else {
             use std::collections::hash_map::Entry;
@@ -4487,6 +4520,7 @@ async fn login_inner<'a>(
                 Entry::Occupied(_) => true,
                 Entry::Vacant(v) => {
                     v.insert(JoiningEntry {
+                        session_seq,
                         name: profile.name.clone(),
                         ip: ip.clone(),
                         protocol,
@@ -4502,7 +4536,7 @@ async fn login_inner<'a>(
         login_disconnect(conn, &messages::already_connected(), protocol).await?;
         return Ok(None);
     }
-    let mut joining_guard = JoiningGuard(proxy, profile.uuid, true);
+    let mut joining_guard = JoiningGuard(proxy, profile.uuid, session_seq, true);
 
     if let Err(e) = proxy.perms.load_user(profile.uuid, &profile.name).await {
         tracing::error!("failed to load permissions for {}: {e:#}", profile.name);
@@ -4510,7 +4544,25 @@ async fn login_inner<'a>(
         login_disconnect(conn, &messages::permissions_load_failed(), protocol).await?;
         return Ok(None);
     }
-    let perms_guard = PermsGuard(proxy, profile.uuid);
+    let perms_guard = PermsGuard(proxy, profile.uuid, session_seq);
+
+    let bypass_max_players = proxy
+        .perms
+        .check(profile.uuid, "sweep.bypass.max_players", None)
+        .or(false);
+    if cfg.max_players > 0 && !bypass_max_players {
+        let is_full = {
+            let players = proxy.players.lock().unwrap();
+            let replacing_self = cfg.kick_existing_player && players.contains_key(&profile.uuid);
+            let effective_online = players.len().saturating_sub(usize::from(replacing_self));
+            effective_online >= cfg.max_players as usize
+        };
+        if is_full {
+            proxy.metrics.rejected("server_full");
+            login_disconnect(conn, &messages::server_full(), protocol).await?;
+            return Ok(None);
+        }
+    }
 
     let login_player = proxy.make_player_json(
         profile.uuid,
@@ -4599,36 +4651,65 @@ async fn login_inner<'a>(
     let in_play = Arc::new(AtomicBool::new(false));
     let position = Arc::new(Mutex::new(None));
     let properties = Arc::new(profile.properties.clone());
-    let session_seq = proxy.next_session_seq.fetch_add(1, Ordering::Relaxed);
-    let conflict = {
-        use std::collections::hash_map::Entry;
+    enum InsertOutcome {
+        Inserted(Option<mpsc::UnboundedSender<Control>>),
+        AlreadyConnected,
+        ServerFull,
+    }
+    let insert_outcome = {
+        let cfg = proxy.cfg();
         let mut players = proxy.players.lock().unwrap();
-        match players.entry(profile.uuid) {
-            Entry::Occupied(_) => true,
-            Entry::Vacant(v) => {
-                v.insert(PlayerEntry {
-                    name: profile.name.clone(),
-                    ip,
-                    addr,
-                    protocol,
-                    server: String::new(),
-                    properties,
-                    ping: ping.clone(),
-                    in_play: in_play.clone(),
-                    position: position.clone(),
-                    session_seq,
-                    control: control_tx,
-                    open_gui: None,
-                    bedrock: floodgate_data.clone(),
-                });
-                false
+        let existing = players.contains_key(&profile.uuid);
+        if existing && !cfg.kick_existing_player {
+            InsertOutcome::AlreadyConnected
+        } else {
+            let effective_online = players.len().saturating_sub(usize::from(existing));
+            if cfg.max_players > 0
+                && !bypass_max_players
+                && effective_online >= cfg.max_players as usize
+            {
+                InsertOutcome::ServerFull
+            } else {
+                let old_control = players
+                    .insert(
+                        profile.uuid,
+                        PlayerEntry {
+                            name: profile.name.clone(),
+                            ip,
+                            addr,
+                            protocol,
+                            server: String::new(),
+                            properties,
+                            ping: ping.clone(),
+                            in_play: in_play.clone(),
+                            position: position.clone(),
+                            session_seq,
+                            control: control_tx,
+                            open_gui: None,
+                            bedrock: floodgate_data.clone(),
+                        },
+                    )
+                    .map(|old| old.control);
+                InsertOutcome::Inserted(old_control)
             }
         }
     };
-    if conflict {
-        proxy.metrics.rejected("already_connected");
-        login_disconnect(conn, &messages::already_connected(), protocol).await?;
-        return Ok(None);
+    match insert_outcome {
+        InsertOutcome::Inserted(old_control) => {
+            if let Some(tx) = old_control {
+                let _ = tx.send(Control::Kick(messages::logged_in_elsewhere()));
+            }
+        }
+        InsertOutcome::AlreadyConnected => {
+            proxy.metrics.rejected("already_connected");
+            login_disconnect(conn, &messages::already_connected(), protocol).await?;
+            return Ok(None);
+        }
+        InsertOutcome::ServerFull => {
+            proxy.metrics.rejected("server_full");
+            login_disconnect(conn, &messages::server_full(), protocol).await?;
+            return Ok(None);
+        }
     }
     let online_guard = OnlineGuard(proxy, profile.uuid, session_seq);
     joining_guard.disarm();
@@ -4861,6 +4942,7 @@ async fn authenticate(
     conn: &mut Conn,
     name: &str,
     protocol: i32,
+    client_ip: Option<std::net::IpAddr>,
 ) -> Result<Profile> {
     let mut token = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut token);
@@ -4887,7 +4969,7 @@ async fn authenticate(
     conn.enable_encryption(&secret);
 
     let hash = auth::server_hash(&secret, &proxy.keys.public_der);
-    let profile = auth::has_joined(&proxy.http, name, &hash).await?;
+    let profile = auth::has_joined(&proxy.http, name, &hash, client_ip).await?;
     Ok(profile)
 }
 
@@ -5222,7 +5304,7 @@ impl Session<'_> {
                 },
                 self.proxy,
             );
-            let is_forced = cfg.forced_hosts.get(&self.host).is_some_and(|list| {
+            let is_forced = cfg.forced_host_servers(&self.host).is_some_and(|list| {
                 list.iter().any(|entry| {
                     entry == &first
                         || balance::members(&cfg.groups, entry).is_some_and(|m| m.contains(&first))

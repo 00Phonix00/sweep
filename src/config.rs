@@ -24,6 +24,12 @@ pub struct Config {
     pub motd: String,
     pub max_players: i32,
     pub online_mode: bool,
+    /// Pass the player's IP to Mojang's session server (`&ip=...`) to block VPNs/proxies.
+    #[serde(default)]
+    pub prevent_proxy_connections: bool,
+    /// Kick the existing online session on duplicate login instead of rejecting the new connection.
+    #[serde(default)]
+    pub kick_existing_player: bool,
     pub compression_threshold: i32,
     pub forwarding: Forwarding,
     #[serde(default)]
@@ -41,9 +47,16 @@ pub struct Config {
     /// Joining address (lowercase) -> servers to try first.
     #[serde(default)]
     pub forced_hosts: BTreeMap<String, Vec<String>>,
-    /// Expect a PROXY protocol (v1/v2) header on every connection.
+    /// Expect a PROXY protocol (v1/v2) header on every connection (or only from `proxy_protocol_trusted`).
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// IPs or CIDR ranges trusted to send PROXY protocol headers when `proxy_protocol = true`.
+    /// When empty, every connection is expected to send a PROXY protocol header.
+    #[serde(default)]
+    pub proxy_protocol_trusted: Vec<String>,
+    /// Parsed `proxy_protocol_trusted` entries, populated during `prepare`.
+    #[serde(skip)]
+    pub proxy_protocol_trusted_cidrs: Vec<crate::limits::Cidr>,
     /// Permissions storage (LuckPerms-compatible).
     #[serde(default)]
     pub permissions: crate::perms::PermissionsConfig,
@@ -101,10 +114,16 @@ bind = "0.0.0.0:25565"
 
 # Server list message. "&" color codes are supported.
 motd = "&3A Sweep proxy"
+# Maximum number of concurrent players (0 or negative disables enforcement).
+# Players with `sweep.bypass.max_players` can join even when full.
 max_players = 500
 
 # Authenticate players with Mojang. Keep this on unless you know what you are doing.
 online_mode = true
+# Ask Mojang's session server to reject players whose IP does not match their login IP.
+prevent_proxy_connections = false
+# When true, a duplicate login kicks the existing online session instead of rejecting the new one.
+kick_existing_player = false
 
 # Packets at least this many bytes are compressed. -1 disables compression.
 compression_threshold = 256
@@ -123,9 +142,12 @@ forwarding_secret = "{secret}"
 seamless_switch = true
 
 # Read the real player IP from a PROXY protocol header (v1 or v2), as sent by
-# TCPShield, HAProxy, nginx or cloud load balancers. Only enable this when every
-# connection comes through such a proxy: otherwise anyone could fake their IP.
+# TCPShield, HAProxy, nginx or cloud load balancers. When `proxy_protocol_trusted`
+# is empty, every connection must send a PROXY header; when non-empty, only
+# connections from matching IPs/CIDRs are parsed for PROXY headers while others
+# (e.g. local Geyser) connect as plain TCP.
 proxy_protocol = false
+proxy_protocol_trusted = []
 
 # Answer the BungeeCord plugin messaging channel, used by server selector and hub
 # plugins on the backends (Connect, PlayerCount, GetServers, ...).
@@ -152,9 +174,11 @@ lobby = "127.0.0.1:30066"
 survival = "127.0.0.1:30067"
 
 # Send players straight to a server depending on the address they joined with.
+# Wildcard subdomains like "*.example.com" are supported (exact matches win).
 # If those servers are down, players go to the `try` list instead.
 [forced_hosts]
 # "survival.example.com" = ["survival"]
+# "*.example.com" = ["lobby"]
 
 # Server groups: a group name works anywhere a server name does (try, forced_hosts,
 # /server), and Sweep picks one of its servers that is online.
@@ -280,6 +304,15 @@ impl Config {
 
     fn prepare_common(&mut self, dir: &Path) -> Result<()> {
         self.validate()?;
+        self.proxy_protocol_trusted_cidrs = self
+            .proxy_protocol_trusted
+            .iter()
+            .map(|entry| {
+                crate::limits::Cidr::parse(entry).map_err(|err| {
+                    anyhow::anyhow!("invalid proxy_protocol_trusted entry '{entry}': {err}")
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.forced_hosts = std::mem::take(&mut self.forced_hosts)
             .into_iter()
             .map(|(host, servers)| (normalize_host(&host), servers))
@@ -299,9 +332,53 @@ impl Config {
         Ok(())
     }
 
+    /// Returns `true` if a connection from `peer_ip` should be parsed for a PROXY protocol header.
+    pub fn expects_proxy_protocol(&self, peer_ip: std::net::IpAddr) -> bool {
+        if !self.proxy_protocol {
+            return false;
+        }
+        if self.proxy_protocol_trusted.is_empty() {
+            return true;
+        }
+        if !self.proxy_protocol_trusted_cidrs.is_empty() {
+            return self
+                .proxy_protocol_trusted_cidrs
+                .iter()
+                .any(|cidr| cidr.matches(peer_ip));
+        }
+        self.proxy_protocol_trusted
+            .iter()
+            .filter_map(|entry| crate::limits::Cidr::parse(entry).ok())
+            .any(|cidr| cidr.matches(peer_ip))
+    }
+
+    /// Matching forced-host server list for `host` (exact match takes precedence over
+    /// wildcard subdomains like `*.example.com`, case-insensitive).
+    pub fn forced_host_servers(&self, host: &str) -> Option<&[String]> {
+        let normalized = normalize_host(host);
+        if let Some(servers) = self.forced_hosts.get(&normalized) {
+            return Some(servers.as_slice());
+        }
+        let mut rest = normalized.as_str();
+        while let Some((label, parent)) = rest.split_once('.') {
+            if label.is_empty() || parent.is_empty() {
+                break;
+            }
+            let pattern = format!("*.{parent}");
+            if let Some(servers) = self.forced_hosts.get(&pattern) {
+                return Some(servers.as_slice());
+            }
+            rest = parent;
+        }
+        None
+    }
+
     /// Servers to try for a player who joined with `host`: its forced hosts, then `try`.
     pub fn servers_for(&self, host: &str) -> Vec<String> {
-        let mut list = self.forced_hosts.get(host).cloned().unwrap_or_default();
+        let mut list = self
+            .forced_host_servers(host)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default();
         for name in &self.try_servers {
             if !list.contains(name) {
                 list.push(name.clone());
@@ -345,6 +422,11 @@ impl Config {
                 if !self.has_target(name) {
                     bail!("forced host '{host}' lists unknown server '{name}'");
                 }
+            }
+        }
+        for entry in &self.proxy_protocol_trusted {
+            if let Err(err) = crate::limits::Cidr::parse(entry) {
+                bail!("invalid proxy_protocol_trusted entry '{entry}': {err}");
             }
         }
         if self.forwarding == Forwarding::Modern && self.forwarding_secret.is_empty() {
@@ -400,6 +482,9 @@ mod tests {
         assert_eq!(cfg.servers.len(), 2);
         assert!(cfg.forced_hosts.is_empty());
         assert!(!cfg.proxy_protocol);
+        assert!(cfg.proxy_protocol_trusted.is_empty());
+        assert!(!cfg.prevent_proxy_connections);
+        assert!(!cfg.kick_existing_player);
         assert!(cfg.accept_transfers);
     }
 
@@ -427,6 +512,73 @@ mod tests {
         );
         assert_eq!(cfg.servers_for("other.example.com"), ["lobby"]);
         cfg.forced_hosts.insert("x".into(), vec!["nope".into()]);
+        assert!(cfg.prepare(Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn wildcard_forced_hosts_matching() {
+        let mut cfg: Config = toml::from_str(&template()).unwrap();
+        cfg.servers
+            .insert("vip".into(), "127.0.0.1:30068".into());
+        cfg.servers
+            .insert("eu".into(), "127.0.0.1:30069".into());
+        cfg.forced_hosts
+            .insert("*.Example.COM.".into(), vec!["survival".into()]);
+        cfg.forced_hosts
+            .insert("*.eu.example.com".into(), vec!["eu".into()]);
+        cfg.forced_hosts
+            .insert("VIP.example.com".into(), vec!["vip".into()]);
+        cfg.prepare(Path::new(".")).unwrap();
+
+        // Exact match takes precedence over wildcard (case-insensitive).
+        assert_eq!(cfg.servers_for("vip.example.com"), ["vip", "lobby"]);
+        assert_eq!(cfg.servers_for("VIP.EXAMPLE.COM."), ["vip", "lobby"]);
+
+        // Single-level and multi-level subdomains match wildcard.
+        assert_eq!(cfg.servers_for("play.example.com"), ["survival", "lobby"]);
+        assert_eq!(cfg.servers_for("PLAY.EXAMPLE.COM"), ["survival", "lobby"]);
+        assert_eq!(
+            cfg.servers_for("a.b.example.com"),
+            ["survival", "lobby"]
+        );
+
+        // More specific wildcard wins over broader wildcard.
+        assert_eq!(cfg.servers_for("s1.eu.example.com"), ["eu", "lobby"]);
+
+        // Apex domain, suffix-only, and empty label do not match `*.example.com`.
+        assert_eq!(cfg.servers_for("example.com"), ["lobby"]);
+        assert_eq!(cfg.servers_for("notexample.com"), ["lobby"]);
+        assert_eq!(cfg.servers_for(".example.com"), ["lobby"]);
+    }
+
+    #[test]
+    fn proxy_protocol_trusted_matching_and_validation() {
+        let mut cfg: Config = toml::from_str(&template()).unwrap();
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let trusted_ip: std::net::IpAddr = "10.20.30.40".parse().unwrap();
+        let mapped_trusted: std::net::IpAddr = "::ffff:10.20.30.40".parse().unwrap();
+        let v6_trusted: std::net::IpAddr = "2001:db8::42".parse().unwrap();
+
+        // Disabled globally.
+        assert!(!cfg.expects_proxy_protocol(loopback));
+        assert!(!cfg.expects_proxy_protocol(trusted_ip));
+
+        // Enabled with empty trusted list => all peers expected to send PROXY header.
+        cfg.proxy_protocol = true;
+        cfg.prepare(Path::new(".")).unwrap();
+        assert!(cfg.expects_proxy_protocol(loopback));
+        assert!(cfg.expects_proxy_protocol(trusted_ip));
+
+        // Enabled with trusted CIDRs => only matching peers parsed for PROXY header.
+        cfg.proxy_protocol_trusted = vec!["10.0.0.0/8".into(), "2001:db8::/32".into()];
+        cfg.prepare(Path::new(".")).unwrap();
+        assert!(!cfg.expects_proxy_protocol(loopback));
+        assert!(cfg.expects_proxy_protocol(trusted_ip));
+        assert!(cfg.expects_proxy_protocol(mapped_trusted));
+        assert!(cfg.expects_proxy_protocol(v6_trusted));
+
+        // Invalid CIDR entry fails config validation.
+        cfg.proxy_protocol_trusted = vec!["not-a-cidr/99".into()];
         assert!(cfg.prepare(Path::new(".")).is_err());
     }
 }

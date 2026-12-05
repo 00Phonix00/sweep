@@ -8,7 +8,9 @@ pub mod commands;
 pub mod component;
 pub mod config;
 pub mod console;
+pub mod gui;
 pub mod hud;
+pub mod items;
 pub mod limits;
 #[rustfmt::skip]
 pub mod packets;

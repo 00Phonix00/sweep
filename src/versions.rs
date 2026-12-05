@@ -97,6 +97,19 @@ pub struct Ids {
     pub play_cb_reset_score: Option<i32>,
     pub play_cb_keepalive: i32,
     pub play_sb_keepalive: i32,
+
+    // Titles, action bar, sounds, and GUI containers (plugin API 1.4).
+    pub play_cb_title_text: i32,
+    pub play_cb_title_subtitle: i32,
+    pub play_cb_title_times: i32,
+    pub play_cb_action_bar: i32,
+    pub play_cb_entity_sound: i32,
+    pub play_cb_stop_sound: i32,
+    pub play_cb_open_screen: i32,
+    pub play_cb_container_content: i32,
+    pub play_cb_container_close: i32,
+    pub play_sb_container_click: i32,
+    pub play_sb_container_close: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -366,6 +379,112 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x1C),
             ],
         ),
+
+        play_cb_title_text: pick(
+            pr,
+            &[
+                (V1_20_2, 0x61),
+                (V1_20_3, 0x63),
+                (V1_20_5, 0x65),
+                (V1_21_2, 0x6C),
+                (V1_21_5, 0x6B),
+                (V1_21_9, 0x70),
+                (V26_1, 0x72),
+            ],
+        ),
+        play_cb_title_subtitle: pick(
+            pr,
+            &[
+                (V1_20_2, 0x5F),
+                (V1_20_3, 0x61),
+                (V1_20_5, 0x63),
+                (V1_21_2, 0x6A),
+                (V1_21_5, 0x69),
+                (V1_21_9, 0x6E),
+                (V26_1, 0x70),
+            ],
+        ),
+        play_cb_title_times: pick(
+            pr,
+            &[
+                (V1_20_2, 0x62),
+                (V1_20_3, 0x64),
+                (V1_20_5, 0x66),
+                (V1_21_2, 0x6D),
+                (V1_21_5, 0x6C),
+                (V1_21_9, 0x71),
+                (V26_1, 0x73),
+            ],
+        ),
+        play_cb_action_bar: pick(
+            pr,
+            &[
+                (V1_20_2, 0x48),
+                (V1_20_3, 0x4A),
+                (V1_20_5, 0x4C),
+                (V1_21_2, 0x51),
+                (V1_21_5, 0x50),
+                (V1_21_9, 0x55),
+                (V26_1, 0x57),
+            ],
+        ),
+        play_cb_entity_sound: pick(
+            pr,
+            &[
+                (V1_20_2, 0x63),
+                (V1_20_3, 0x65),
+                (V1_20_5, 0x67),
+                (V1_21_2, 0x6E),
+                (V1_21_5, 0x6D),
+                (V1_21_9, 0x72),
+                (V26_1, 0x74),
+            ],
+        ),
+        play_cb_stop_sound: pick(
+            pr,
+            &[
+                (V1_20_2, 0x66),
+                (V1_20_3, 0x68),
+                (V1_20_5, 0x6A),
+                (V1_21_2, 0x71),
+                (V1_21_5, 0x70),
+                (V1_21_9, 0x75),
+                (V26_1, 0x77),
+            ],
+        ),
+        play_cb_open_screen: pick(
+            pr,
+            &[
+                (V1_20_2, 0x31),
+                (V1_20_5, 0x33),
+                (V1_21_2, 0x35),
+                (V1_21_5, 0x34),
+                (V1_21_9, 0x39),
+                (V26_1, 0x3B),
+            ],
+        ),
+        play_cb_container_content: pick(pr, &[(V1_20_2, 0x13), (V1_21_5, 0x12)]),
+        play_cb_container_close: pick(pr, &[(V1_20_2, 0x12), (V1_21_5, 0x11)]),
+        play_sb_container_click: pick(
+            pr,
+            &[
+                (V1_20_2, 0x0D),
+                (V1_20_5, 0x0E),
+                (V1_21_2, 0x10),
+                (V1_21_6, 0x11),
+                (V26_1, 0x12),
+            ],
+        ),
+        play_sb_container_close: pick(
+            pr,
+            &[
+                (V1_20_2, 0x0E),
+                (V1_20_5, 0x0F),
+                (V1_21_2, 0x11),
+                (V1_21_6, 0x12),
+                (V26_1, 0x13),
+            ],
+        ),
     })
 }
 
@@ -403,6 +522,17 @@ mod tests {
         assert_eq!(v.play_cb_reset_score, None);
         assert_eq!(v.play_cb_keepalive, 0x24);
         assert_eq!(v.play_sb_keepalive, 0x14);
+        assert_eq!(v.play_cb_title_text, 0x61);
+        assert_eq!(v.play_cb_title_subtitle, 0x5F);
+        assert_eq!(v.play_cb_title_times, 0x62);
+        assert_eq!(v.play_cb_action_bar, 0x48);
+        assert_eq!(v.play_cb_entity_sound, 0x63);
+        assert_eq!(v.play_cb_stop_sound, 0x66);
+        assert_eq!(v.play_cb_open_screen, 0x31);
+        assert_eq!(v.play_cb_container_content, 0x13);
+        assert_eq!(v.play_cb_container_close, 0x12);
+        assert_eq!(v.play_sb_container_click, 0x0D);
+        assert_eq!(v.play_sb_container_close, 0x0E);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -432,6 +562,69 @@ mod tests {
         assert_eq!(v.play_cb_reset_score, Some(0x4D));
         assert_eq!(v.play_cb_keepalive, 0x2B);
         assert_eq!(v.play_sb_keepalive, 0x1B);
+        assert_eq!(v.play_cb_title_text, 0x70);
+        assert_eq!(v.play_cb_title_subtitle, 0x6E);
+        assert_eq!(v.play_cb_title_times, 0x71);
+        assert_eq!(v.play_cb_action_bar, 0x55);
+        assert_eq!(v.play_cb_entity_sound, 0x72);
+        assert_eq!(v.play_cb_stop_sound, 0x75);
+        assert_eq!(v.play_cb_open_screen, 0x39);
+        assert_eq!(v.play_cb_container_content, 0x12);
+        assert_eq!(v.play_cb_container_close, 0x11);
+        assert_eq!(v.play_sb_container_click, 0x11);
+        assert_eq!(v.play_sb_container_close, 0x12);
+
+        let v = ids(766).unwrap(); // 1.20.5-1.20.6
+        assert_eq!(v.play_cb_title_text, 0x65);
+        assert_eq!(v.play_cb_title_subtitle, 0x63);
+        assert_eq!(v.play_cb_title_times, 0x66);
+        assert_eq!(v.play_cb_action_bar, 0x4C);
+        assert_eq!(v.play_cb_entity_sound, 0x67);
+        assert_eq!(v.play_cb_stop_sound, 0x6A);
+        assert_eq!(v.play_cb_open_screen, 0x33);
+        assert_eq!(v.play_cb_container_content, 0x13);
+        assert_eq!(v.play_cb_container_close, 0x12);
+        assert_eq!(v.play_sb_container_click, 0x0E);
+        assert_eq!(v.play_sb_container_close, 0x0F);
+
+        let v = ids(768).unwrap(); // 1.21.2-1.21.3
+        assert_eq!(v.play_cb_title_text, 0x6C);
+        assert_eq!(v.play_cb_title_subtitle, 0x6A);
+        assert_eq!(v.play_cb_title_times, 0x6D);
+        assert_eq!(v.play_cb_action_bar, 0x51);
+        assert_eq!(v.play_cb_entity_sound, 0x6E);
+        assert_eq!(v.play_cb_stop_sound, 0x71);
+        assert_eq!(v.play_cb_open_screen, 0x35);
+        assert_eq!(v.play_cb_container_content, 0x13);
+        assert_eq!(v.play_cb_container_close, 0x12);
+        assert_eq!(v.play_sb_container_click, 0x10);
+        assert_eq!(v.play_sb_container_close, 0x11);
+
+        let v = ids(770).unwrap(); // 1.21.5
+        assert_eq!(v.play_cb_title_text, 0x6B);
+        assert_eq!(v.play_cb_title_subtitle, 0x69);
+        assert_eq!(v.play_cb_title_times, 0x6C);
+        assert_eq!(v.play_cb_action_bar, 0x50);
+        assert_eq!(v.play_cb_entity_sound, 0x6D);
+        assert_eq!(v.play_cb_stop_sound, 0x70);
+        assert_eq!(v.play_cb_open_screen, 0x34);
+        assert_eq!(v.play_cb_container_content, 0x12);
+        assert_eq!(v.play_cb_container_close, 0x11);
+        assert_eq!(v.play_sb_container_click, 0x10);
+        assert_eq!(v.play_sb_container_close, 0x11);
+
+        let v = ids(771).unwrap(); // 1.21.6
+        assert_eq!(v.play_cb_title_text, 0x6B);
+        assert_eq!(v.play_cb_title_subtitle, 0x69);
+        assert_eq!(v.play_cb_title_times, 0x6C);
+        assert_eq!(v.play_cb_action_bar, 0x50);
+        assert_eq!(v.play_cb_entity_sound, 0x6D);
+        assert_eq!(v.play_cb_stop_sound, 0x70);
+        assert_eq!(v.play_cb_open_screen, 0x34);
+        assert_eq!(v.play_cb_container_content, 0x12);
+        assert_eq!(v.play_cb_container_close, 0x11);
+        assert_eq!(v.play_sb_container_click, 0x11);
+        assert_eq!(v.play_sb_container_close, 0x12);
 
         let v = ids(776).unwrap(); // 26.2
         assert_eq!(v.play_cb_plugin, 0x18);
@@ -443,5 +636,16 @@ mod tests {
         assert_eq!(v.play_cb_reset_score, Some(0x4F));
         assert_eq!(v.play_cb_keepalive, 0x2C);
         assert_eq!(v.play_sb_keepalive, 0x1C);
+        assert_eq!(v.play_cb_title_text, 0x72);
+        assert_eq!(v.play_cb_title_subtitle, 0x70);
+        assert_eq!(v.play_cb_title_times, 0x73);
+        assert_eq!(v.play_cb_action_bar, 0x57);
+        assert_eq!(v.play_cb_entity_sound, 0x74);
+        assert_eq!(v.play_cb_stop_sound, 0x77);
+        assert_eq!(v.play_cb_open_screen, 0x3B);
+        assert_eq!(v.play_cb_container_content, 0x12);
+        assert_eq!(v.play_cb_container_close, 0x11);
+        assert_eq!(v.play_sb_container_click, 0x12);
+        assert_eq!(v.play_sb_container_close, 0x13);
     }
 }

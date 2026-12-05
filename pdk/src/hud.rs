@@ -49,7 +49,7 @@ struct UpdatesRequest<'a, T> {
     updates: &'a [T],
 }
 
-fn parse_updated(val: Value) -> Result<usize, Error> {
+pub(crate) fn parse_updated(val: Value) -> Result<usize, Error> {
     check_host_error(&val)?;
     if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         return Err(Error::UnexpectedResponse(
@@ -65,7 +65,7 @@ fn parse_updated(val: Value) -> Result<usize, Error> {
     usize::try_from(updated).map_err(|_| Error::UnexpectedResponse("`updated` count fits in usize"))
 }
 
-fn is_false(b: &bool) -> bool {
+pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 

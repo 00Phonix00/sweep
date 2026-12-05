@@ -2841,7 +2841,7 @@ async fn plugins_1_3_http_inflight_limit_and_decrement() {
     use crate::plugins::Host;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
     let (release_tx, release_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
@@ -3170,5 +3170,886 @@ async fn plugins_1_3_login_hold_deny_allow_timeout_and_disconnect() {
     assert!(
         cleaned,
         "pending login hold was not cleaned up on disconnect"
+    );
+}
+
+async fn fake_backend_proto(
+    name: &'static str,
+    proto: i32,
+    events: mpsc::UnboundedSender<String>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let events = events.clone();
+            tokio::spawn(async move {
+                let _ = backend_conn_proto(name, proto, s, events).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn backend_conn_proto(
+    name: &str,
+    proto: i32,
+    s: TcpStream,
+    ev: mpsc::UnboundedSender<String>,
+) -> anyhow::Result<()> {
+    let ids = crate::versions::ids(proto).unwrap();
+    let mut c = Conn::new(s);
+    let hs = c.read().await?;
+    let mut r = hs.reader();
+    assert_eq!(r.varint()?, proto);
+    let _start = c.read().await?;
+
+    let mut w = Writer::new();
+    w.varint(16);
+    c.send(&w.packet(0x03)).await?;
+    c.set_compression(16);
+
+    let mut w = Writer::new();
+    w.varint(7).string("velocity:player_info").bytes(&[4]);
+    c.send(&w.packet(0x04)).await?;
+    let resp = c.read().await?;
+    assert_eq!(resp.id, 0x02);
+
+    c.send(&Packet::new(0x02, vec![])).await?; // login success
+    assert_eq!(c.read().await?.id, 0x03); // login acknowledged
+
+    // Configuration phase
+    let mut w = Writer::new();
+    w.string("sweep:server").bytes(name.as_bytes());
+    c.send(&w.packet(ids.cfg_cb_plugin)).await?;
+    c.send(&Packet::new(
+        ids.cfg_cb_registry,
+        b"vanilla-registry".to_vec(),
+    ))
+    .await?;
+    loop {
+        let p = c.read().await?;
+        if p.id == ids.cfg_sb_client_info {
+            break;
+        }
+    }
+    c.send(&Packet::new(ids.cfg_cb_finish, vec![])).await?;
+    loop {
+        let p = c.read().await?;
+        if p.id == ids.cfg_sb_finish_ack {
+            break;
+        }
+    }
+
+    // Play phase
+    let mut w = Writer::new();
+    w.bytes(
+        &crate::component::Text::new()
+            .push(format!("welcome to {name}"), "white")
+            .encode(proto),
+    )
+    .bytes(&[0]);
+    c.send(&w.packet(ids.play_cb_system_chat)).await?;
+    let mut w = Writer::new();
+    w.varint(2)
+        .bytes(&[0x00])
+        .varint(1)
+        .varint(1)
+        .bytes(&[0x05])
+        .varint(0)
+        .string("spawn")
+        .varint(0);
+    c.send(&w.packet(ids.play_cb_commands)).await?;
+
+    loop {
+        let Some(p) = c.reader.read().await? else {
+            ev.send(format!("{name}:closed"))?;
+            return Ok(());
+        };
+        if p.id == ids.play_sb_container_click {
+            let click = crate::gui::parse_sb_click(&p.data, proto)?;
+            ev.send(format!(
+                "{name}:sb_click:win={}:state={}:slot={}:btn={}:mode={}",
+                click.window_id, click.state_id, click.slot, click.button, click.mode
+            ))?;
+        } else if p.id == ids.play_sb_container_close {
+            let wid = crate::gui::read_window_id(&mut p.reader(), proto)?;
+            ev.send(format!("{name}:sb_close:win={wid}"))?;
+        } else if Some(p.id) == ids.play_sb_unsigned_command {
+            let cmd = p.reader().string(256)?;
+            ev.send(format!("{name}:command:{cmd}"))?;
+            if cmd == "open_backend_gui" {
+                let mut w = Writer::new();
+                w.varint(5).varint(2).bytes(
+                    &crate::component::Text::new()
+                        .push("Backend Chest", "white")
+                        .encode(proto),
+                );
+                c.send(&w.packet(ids.play_cb_open_screen)).await?;
+            } else if cmd == "close_backend_gui" {
+                let pkt = crate::gui::encode_cb_container_close(&ids, proto, 5);
+                c.send(&pkt).await?;
+            }
+        }
+    }
+}
+
+async fn join_proto(proxy: std::net::SocketAddr, name: &str, proto: i32) -> Conn {
+    let ids = crate::versions::ids(proto).unwrap();
+    let stream = TcpStream::connect(proxy).await.unwrap();
+    let mut c = Conn::new(stream);
+    let mut w = Writer::new();
+    w.varint(proto).string("localhost").u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string(name).uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    expect(&mut c, 0x03).await;
+    c.set_compression(64);
+    expect(&mut c, 0x02).await;
+    c.send(&Packet::new(0x03, vec![])).await.unwrap();
+    c.send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+        .await
+        .unwrap();
+
+    expect(&mut c, ids.cfg_cb_plugin).await;
+    expect(&mut c, ids.cfg_cb_registry).await;
+    expect(&mut c, ids.cfg_cb_finish).await;
+    c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+    expect(&mut c, ids.play_cb_system_chat).await;
+    expect(&mut c, ids.play_cb_commands).await;
+    c
+}
+
+fn wat_gui_recorder_plugin(name: &str) -> Vec<u8> {
+    let manifest = format!(
+        r#"{{"abi":1,"name":"{name}","version":"1.4.0","events":["gui_click","gui_close"]}}"#
+    );
+    let click_pfx = r#"{"op":"data_set","key":"last_click","value":""#;
+    let close_pfx = r#"{"op":"data_set","key":"last_close","value":""#;
+    let sfx = r#""}"#;
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 4)
+            (global $heap (mut i32) (i32.const 8192))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 1024) "{ck_pfx_esc}")
+            (data (i32.const 1152) "{cl_pfx_esc}")
+            (data (i32.const 1280) "{sfx_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func $wrap_and_call (param $pfx i32) (param $pfx_len i32) (param $src i32) (param $len i32)
+                (local $out i32)
+                (local $i i32)
+                (local $ch i32)
+                (local.set $out (global.get $heap))
+                (global.set $heap (i32.add (local.get $out) (i32.add (local.get $len) (i32.add (local.get $pfx_len) (i32.const {sfx_len})))))
+                (memory.copy (local.get $out) (local.get $pfx) (local.get $pfx_len))
+                (local.set $i (i32.const 0))
+                (block $done
+                    (loop $loop
+                        (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+                        (local.set $ch (i32.load8_u (i32.add (local.get $src) (local.get $i))))
+                        (if (i32.eq (local.get $ch) (i32.const 34))
+                            (then (local.set $ch (i32.const 39)))
+                        )
+                        (i32.store8
+                            (i32.add (local.get $out) (i32.add (local.get $pfx_len) (local.get $i)))
+                            (local.get $ch)
+                        )
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $loop)
+                    )
+                )
+                (memory.copy
+                    (i32.add (local.get $out) (i32.add (local.get $pfx_len) (local.get $len)))
+                    (i32.const 1280)
+                    (i32.const {sfx_len})
+                )
+                (drop (call $host_call
+                    (local.get $out)
+                    (i32.add (local.get $len) (i32.add (local.get $pfx_len) (i32.const {sfx_len})))
+                ))
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                ;; {{"event":"gui_click",...}} has 'i' (105) at offset 16; gui_close has 'o' (111).
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 16))) (i32.const 105))
+                    (then (call $wrap_and_call (i32.const 1024) (i32.const {ck_pfx_len}) (local.get $ptr) (local.get $len)))
+                    (else (call $wrap_and_call (i32.const 1152) (i32.const {cl_pfx_len}) (local.get $ptr) (local.get $len)))
+                )
+                (i64.const 0)
+            )
+        )
+        "#,
+        m_esc = wat_escape(&manifest),
+        m_len = manifest.len(),
+        ck_pfx_esc = wat_escape(click_pfx),
+        ck_pfx_len = click_pfx.len(),
+        cl_pfx_esc = wat_escape(close_pfx),
+        cl_pfx_len = close_pfx.len(),
+        sfx_esc = wat_escape(sfx),
+        sfx_len = sfx.len(),
+    );
+    wat::parse_str(&src).expect("valid gui recorder wat")
+}
+
+#[tokio::test]
+async fn plugins_1_4_title_actionbar_sound_and_stop_sound_764_and_774() {
+    use crate::plugins::Host;
+
+    for proto in [764, 774] {
+        let ids = crate::versions::ids(proto).unwrap();
+        let (ev_tx, _ev) = mpsc::unbounded_channel();
+        let a = fake_backend_proto("a", proto, ev_tx).await;
+        let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+        let mut c = join_proto(addr, "Alice", proto).await;
+
+        // 1) Title + subtitle + custom timings + placeholder
+        let res = proxy.call(
+            "tplug",
+            &serde_json::json!({
+                "op": "title",
+                "player": "*",
+                "title": "&aHi %player%",
+                "subtitle": "&7Online: %online%",
+                "fade_in": 5,
+                "stay": 40,
+                "fade_out": 15,
+            }),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+
+        let times = expect(&mut c, ids.play_cb_title_times).await;
+        let mut r = times.reader();
+        assert_eq!(r.i32().unwrap(), 5);
+        assert_eq!(r.i32().unwrap(), 40);
+        assert_eq!(r.i32().unwrap(), 15);
+
+        let sub = expect(&mut c, ids.play_cb_title_subtitle).await;
+        assert!(contains(&sub.data, "Online: 1"));
+
+        let txt = expect(&mut c, ids.play_cb_title_text).await;
+        assert!(contains(&txt.data, "Hi Alice"));
+
+        // 2) Subtitle only -> default timings 10/70/20 + subtitle + empty title text
+        let res = proxy.call(
+            "tplug",
+            &serde_json::json!({
+                "op": "title",
+                "player": "Alice",
+                "subtitle": "&eSubOnly",
+            }),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+
+        let times2 = expect(&mut c, ids.play_cb_title_times).await;
+        let mut r = times2.reader();
+        assert_eq!(r.i32().unwrap(), 10);
+        assert_eq!(r.i32().unwrap(), 70);
+        assert_eq!(r.i32().unwrap(), 20);
+        let sub2 = expect(&mut c, ids.play_cb_title_subtitle).await;
+        assert!(contains(&sub2.data, "SubOnly"));
+        let txt2 = expect(&mut c, ids.play_cb_title_text).await;
+        assert!(!contains(&txt2.data, "SubOnly"));
+
+        // 3) Clear title
+        let res = proxy.call(
+            "tplug",
+            &serde_json::json!({"op": "title", "player": "Alice", "clear": true}),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+        let clr = expect(&mut c, ids.play_cb_title_clear).await;
+        assert_eq!(clr.data, vec![1]);
+
+        // 4) Actionbar with placeholder
+        let res = proxy.call(
+            "tplug",
+            &serde_json::json!({"op": "actionbar", "player": "Alice", "text": "&bBar %player%"}),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+        let ab = expect(&mut c, ids.play_cb_action_bar).await;
+        assert!(contains(&ab.data, "Bar Alice"));
+
+        // 5) Entity sound ("ui" maps to master=0 below 771, ui=10 from 771; pitch clamped to 2.0)
+        let res = proxy.call(
+            "tplug",
+            &serde_json::json!({
+                "op": "sound",
+                "player": "Alice",
+                "sound": "ui.button.click",
+                "category": "ui",
+                "volume": 0.75,
+                "pitch": 5.0,
+            }),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+        let snd = expect(&mut c, ids.play_cb_entity_sound).await;
+        let mut r = snd.reader();
+        assert_eq!(r.varint().unwrap(), 0);
+        assert_eq!(r.string(256).unwrap(), "minecraft:ui.button.click");
+        assert!(!r.bool().unwrap());
+        let expected_cat = if proto < 771 { 0 } else { 10 };
+        assert_eq!(r.varint().unwrap(), expected_cat);
+        assert_eq!(r.varint().unwrap(), 0); // entity_map.client
+        let vol = f32::from_be_bytes(r.bytes(4).unwrap().try_into().unwrap());
+        let pitch = f32::from_be_bytes(r.bytes(4).unwrap().try_into().unwrap());
+        assert!((vol - 0.75).abs() < 1e-6);
+        assert!((pitch - 2.0).abs() < 1e-6);
+        let _seed = r.i64().unwrap();
+        assert_eq!(r.remaining().len(), 0);
+
+        // 6) Stop sound (both category and sound -> flags = 3)
+        let res = proxy.call(
+            "tplug",
+            &serde_json::json!({
+                "op": "stop_sound",
+                "player": "*",
+                "category": "ui",
+                "sound": "ui.button.click",
+            }),
+        );
+        assert_eq!(res, serde_json::json!({"ok": true, "updated": 1}));
+        let stop = expect(&mut c, ids.play_cb_stop_sound).await;
+        let mut r = stop.reader();
+        assert_eq!(r.bytes(1).unwrap()[0], 3);
+        assert_eq!(r.varint().unwrap(), expected_cat);
+        assert_eq!(r.string(256).unwrap(), "minecraft:ui.button.click");
+        assert_eq!(r.remaining().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn plugins_1_4_gui_open_set_click_resync_close_and_replaced() {
+    use crate::plugins::Host;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx.clone()).await;
+    let b = fake_backend_proto("b", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "01_owner.wasm",
+            &wat_gui_recorder_plugin("owner"),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "02_bystander.wasm",
+            &wat_gui_recorder_plugin("bystander"),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let mut c = join_proto(addr, "Tester", proto).await;
+
+    // 1) Unknown item returns error
+    let bad = proxy.call(
+        "owner",
+        &serde_json::json!({
+            "op": "gui_open",
+            "player": "Tester",
+            "id": "main",
+            "title": "&8Menu",
+            "rows": 3,
+            "items": [{"slot": 0, "item": "not_a_real_item"}],
+        }),
+    );
+    assert_eq!(
+        bad,
+        serde_json::json!({"error": "unknown item 'not_a_real_item'"})
+    );
+
+    // 2) gui_open sends Open Screen + Container Content
+    let ok = proxy.call(
+        "owner",
+        &serde_json::json!({
+            "op": "gui_open",
+            "player": "Tester",
+            "id": "main",
+            "title": "&8Shop (%player%)",
+            "rows": 3,
+            "items": [{
+                "slot": 13,
+                "item": "minecraft:diamond",
+                "count": 2,
+                "name": "&bBuy",
+                "lore": ["&7Click me"],
+                "glow": true,
+            }],
+        }),
+    );
+    assert_eq!(ok, serde_json::json!({"ok": true}));
+
+    let open = expect(&mut c, ids.play_cb_open_screen).await;
+    let mut r = open.reader();
+    assert_eq!(r.varint().unwrap(), 127);
+    assert_eq!(r.varint().unwrap(), 2); // rows - 1 = 2 (generic_9x3)
+    assert!(contains(&open.data, "Shop (Tester)"));
+
+    let content = expect(&mut c, ids.play_cb_container_content).await;
+    let mut r = content.reader();
+    assert_eq!(crate::gui::read_window_id(&mut r, proto).unwrap(), 127);
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.varint().unwrap(), 27);
+
+    // 3) Bystander cannot gui_set or gui_close owner's menu
+    assert_eq!(
+        proxy.call(
+            "bystander",
+            &serde_json::json!({
+                "op": "gui_set",
+                "player": "Tester",
+                "id": "main",
+                "items": [{"slot": 0, "item": "stone"}],
+            }),
+        ),
+        serde_json::json!({"ok": false})
+    );
+
+    // 4) Owner gui_set updates in place and bumps state_id
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({
+                "op": "gui_set",
+                "player": "Tester",
+                "id": "main",
+                "items": [{"slot": 0, "item": "stone"}, {"slot": 13, "item": null}],
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    let content2 = expect(&mut c, ids.play_cb_container_content).await;
+    let mut r = content2.reader();
+    assert_eq!(crate::gui::read_window_id(&mut r, proto).unwrap(), 127);
+    assert_eq!(r.varint().unwrap(), 2);
+    assert_eq!(r.varint().unwrap(), 27);
+
+    // 5) Left click on slot 0 -> NOT forwarded to backend, owner gets gui_click, bystander gets nothing, content resent
+    let mut w = Writer::new();
+    crate::gui::write_window_id(&mut w, proto, 127);
+    w.varint(2)
+        .bytes(&0i16.to_be_bytes())
+        .bytes(&[0u8])
+        .varint(0)
+        .varint(0)
+        .bytes(&crate::items::encode_empty_carried_hashed(proto));
+    c.send(&w.packet(ids.play_sb_container_click))
+        .await
+        .unwrap();
+
+    let resend = expect(&mut c, ids.play_cb_container_content).await;
+    let mut r = resend.reader();
+    assert_eq!(crate::gui::read_window_id(&mut r, proto).unwrap(), 127);
+    assert_eq!(r.varint().unwrap(), 3);
+
+    let click_raw = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_get", "key": "last_click"}),
+    );
+    let click_ev: serde_json::Value =
+        serde_json::from_str(&click_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(click_ev["event"], "gui_click");
+    assert_eq!(click_ev["id"], "main");
+    assert_eq!(click_ev["slot"], 0);
+    assert_eq!(click_ev["click"], "left");
+    assert!(click_ev.get("key").is_none());
+    assert!(
+        proxy
+            .call(
+                "bystander",
+                &serde_json::json!({"op": "data_get", "key": "last_click"}),
+            )
+            .is_null()
+    );
+    // No packet was sent to backend for the plain left click.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), ev.recv())
+            .await
+            .is_err()
+    );
+
+    // 6) Shift right click -> owner gets shift_right, content resent, AND backend gets resync click
+    let mut w = Writer::new();
+    crate::gui::write_window_id(&mut w, proto, 127);
+    w.varint(3)
+        .bytes(&5i16.to_be_bytes())
+        .bytes(&[1u8])
+        .varint(1)
+        .varint(0)
+        .bytes(&crate::items::encode_empty_carried_hashed(proto));
+    c.send(&w.packet(ids.play_sb_container_click))
+        .await
+        .unwrap();
+
+    let resend2 = expect(&mut c, ids.play_cb_container_content).await;
+    let mut r = resend2.reader();
+    assert_eq!(crate::gui::read_window_id(&mut r, proto).unwrap(), 127);
+    assert_eq!(r.varint().unwrap(), 4);
+
+    assert_eq!(
+        next_event(&mut ev).await,
+        "a:sb_click:win=0:state=-1:slot=-999:btn=0:mode=0"
+    );
+    let click2_raw = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_get", "key": "last_click"}),
+    );
+    let click2_ev: serde_json::Value =
+        serde_json::from_str(&click2_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(click2_ev["slot"], 5);
+    assert_eq!(click2_ev["click"], "shift_right");
+
+    // 7) Close by player -> emits gui_close "player" (not forwarded to backend)
+    c.send(&crate::gui::encode_sb_container_close(&ids, proto, 127))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let close_raw = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_get", "key": "last_close"}),
+    );
+    let close_ev: serde_json::Value =
+        serde_json::from_str(&close_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(close_ev["event"], "gui_close");
+    assert_eq!(close_ev["id"], "main");
+    assert_eq!(close_ev["reason"], "player");
+    assert!(ev.try_recv().is_err());
+
+    // 8) Reopen menu, then backend sends open_screen -> emits gui_close "replaced"
+    proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_set", "key": "last_close", "value": null}),
+    );
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Tester",
+                "id": "main",
+                "title": "&8Again",
+                "rows": 2,
+                "items": [],
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c, ids.play_cb_open_screen).await;
+    expect(&mut c, ids.play_cb_container_content).await;
+
+    let mut w = Writer::new();
+    w.string("open_backend_gui");
+    c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:command:open_backend_gui");
+    let backend_open = expect(&mut c, ids.play_cb_open_screen).await;
+    assert_eq!(backend_open.reader().varint().unwrap(), 5);
+
+    let replaced_raw = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_get", "key": "last_close"}),
+    );
+    let replaced_ev: serde_json::Value =
+        serde_json::from_str(&replaced_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(replaced_ev["reason"], "replaced");
+
+    // 9) Opening proxy GUI while backend window 5 is open sends sb_close(5) to backend,
+    //    and plugin gui_close sends cb_close(127) to client without gui_close event.
+    proxy.call(
+        "owner",
+        &serde_json::json!({"op": "data_set", "key": "last_close", "value": null}),
+    );
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Tester",
+                "id": "main",
+                "title": "&8Third",
+                "rows": 1,
+                "items": [],
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(next_event(&mut ev).await, "a:sb_close:win=5");
+    expect(&mut c, ids.play_cb_open_screen).await;
+    expect(&mut c, ids.play_cb_container_content).await;
+
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({"op": "gui_close", "player": "Tester", "id": "main"}),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    let cb_close = expect(&mut c, ids.play_cb_container_close).await;
+    assert_eq!(
+        crate::gui::read_window_id(&mut cb_close.reader(), proto).unwrap(),
+        127
+    );
+    assert!(
+        proxy
+            .call(
+                "owner",
+                &serde_json::json!({"op": "data_get", "key": "last_close"}),
+            )
+            .is_null()
+    );
+
+    // 10) Server switch emits gui_close "switch"
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Tester",
+                "id": "main",
+                "title": "&8SwitchMenu",
+                "rows": 1,
+                "items": [],
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c, ids.play_cb_open_screen).await;
+    expect(&mut c, ids.play_cb_container_content).await;
+
+    let mut w = Writer::new();
+    w.string("server b");
+    c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    expect(&mut c, ids.play_cb_system_chat).await; // "Connecting to b..."
+    let switch_raw = wait_for_data(&proxy, "owner", "last_close").await;
+    let switch_ev: serde_json::Value =
+        serde_json::from_str(&switch_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(switch_ev["reason"], "switch");
+}
+
+#[tokio::test]
+async fn plugins_1_4_gui_unsupported_protocol_776() {
+    use crate::plugins::Host;
+
+    let proto = 776;
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    let _c = join_proto(addr, "Tester", proto).await;
+
+    let res = proxy.call(
+        "owner",
+        &serde_json::json!({
+            "op": "gui_open",
+            "player": "Tester",
+            "id": "main",
+            "title": "&8Menu",
+            "rows": 3,
+            "items": [{"slot": 0, "item": "stone"}],
+        }),
+    );
+    assert_eq!(
+        res,
+        serde_json::json!({"error": "GUI menus are not supported for this client version"})
+    );
+}
+
+#[tokio::test]
+async fn plugins_1_4_gui_764_replace_plugin_and_player_inv_click() {
+    use crate::plugins::Host;
+
+    let proto = 764;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "01_alpha.wasm",
+            &wat_gui_recorder_plugin("alpha"),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    plugins
+        .load_bytes(
+            "02_beta.wasm",
+            &wat_gui_recorder_plugin("beta"),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    // Offline player returns ok: false
+    assert_eq!(
+        proxy.call(
+            "alpha",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Nobody",
+                "id": "m",
+                "title": "t",
+                "rows": 1,
+                "items": [],
+            }),
+        ),
+        serde_json::json!({"ok": false})
+    );
+
+    let mut c = join_proto(addr, "Steve", proto).await;
+
+    // Open menu as alpha on protocol 764 (u8 window id for container_content / click / close)
+    assert_eq!(
+        proxy.call(
+            "alpha",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Steve",
+                "id": "m1",
+                "title": "&aAlpha",
+                "rows": 1,
+                "items": [{"slot": 0, "item": "stone"}],
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c, ids.play_cb_open_screen).await;
+    expect(&mut c, ids.play_cb_container_content).await;
+
+    // Number key click (mode 2, button 3) -> gui_click with key=3 + resync
+    let mut w = Writer::new();
+    crate::gui::write_window_id(&mut w, proto, 127);
+    w.varint(1)
+        .bytes(&0i16.to_be_bytes())
+        .bytes(&[3u8])
+        .varint(2)
+        .varint(0)
+        .bytes(&crate::items::encode_empty_carried_hashed(proto));
+    c.send(&w.packet(ids.play_sb_container_click))
+        .await
+        .unwrap();
+    expect(&mut c, ids.play_cb_container_content).await;
+    assert_eq!(
+        next_event(&mut ev).await,
+        "a:sb_click:win=0:state=-1:slot=-999:btn=0:mode=0"
+    );
+    let ck_raw = proxy.call(
+        "alpha",
+        &serde_json::json!({"op": "data_get", "key": "last_click"}),
+    );
+    let ck_ev: serde_json::Value =
+        serde_json::from_str(&ck_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ck_ev["click"], "number_key");
+    assert_eq!(ck_ev["key"], 3);
+
+    // Click on player inventory part (slot 15 >= 1*9, mode 0) -> NO gui_click, content resent, resync sent
+    proxy.call(
+        "alpha",
+        &serde_json::json!({"op": "data_set", "key": "last_click", "value": null}),
+    );
+    let mut w = Writer::new();
+    crate::gui::write_window_id(&mut w, proto, 127);
+    w.varint(2)
+        .bytes(&15i16.to_be_bytes())
+        .bytes(&[0u8])
+        .varint(0)
+        .varint(0)
+        .bytes(&crate::items::encode_empty_carried_hashed(proto));
+    c.send(&w.packet(ids.play_sb_container_click))
+        .await
+        .unwrap();
+    expect(&mut c, ids.play_cb_container_content).await;
+    assert_eq!(
+        next_event(&mut ev).await,
+        "a:sb_click:win=0:state=-1:slot=-999:btn=0:mode=0"
+    );
+    assert!(
+        proxy
+            .call(
+                "alpha",
+                &serde_json::json!({"op": "data_get", "key": "last_click"})
+            )
+            .is_null()
+    );
+
+    // Beta opens a menu -> replaces Alpha's menu and emits gui_close "replaced" to Alpha
+    assert_eq!(
+        proxy.call(
+            "beta",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Steve",
+                "id": "m2",
+                "title": "&bBeta",
+                "rows": 1,
+                "items": [],
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c, ids.play_cb_open_screen).await;
+    expect(&mut c, ids.play_cb_container_content).await;
+
+    let cl_raw = wait_for_data(&proxy, "alpha", "last_close").await;
+    let cl_ev: serde_json::Value =
+        serde_json::from_str(&cl_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(cl_ev["id"], "m1");
+    assert_eq!(cl_ev["reason"], "replaced");
+
+    // Close beta's menu, then send stale click on window 127 -> dropped (never forwarded)
+    assert_eq!(
+        proxy.call(
+            "beta",
+            &serde_json::json!({"op": "gui_close", "player": "Steve", "id": "m2"}),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c, ids.play_cb_container_close).await;
+
+    let mut w = Writer::new();
+    crate::gui::write_window_id(&mut w, proto, 127);
+    w.varint(1)
+        .bytes(&0i16.to_be_bytes())
+        .bytes(&[0u8])
+        .varint(0)
+        .varint(0)
+        .bytes(&crate::items::encode_empty_carried_hashed(proto));
+    c.send(&w.packet(ids.play_sb_container_click))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), ev.recv())
+            .await
+            .is_err()
     );
 }

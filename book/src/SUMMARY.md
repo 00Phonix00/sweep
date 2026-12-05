@@ -12,5 +12,6 @@
   - [Example Plugins](./plugins-examples.md)
   - [Tab Plugin](./plugins-tab.md)
   - [Anti-VPN Plugin](./plugins-antivpn.md)
+  - [Selector Plugin](./plugins-selector.md)
 - [Operations](./operations.md)
 - [FAQ and Limitations](./faq.md)

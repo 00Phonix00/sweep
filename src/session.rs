@@ -19,6 +19,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
+use crate::gui;
+
 use crate::admin;
 use crate::auth::{self, KeyPair, Profile, Property};
 use crate::backend::{self, Player};
@@ -30,6 +32,7 @@ use crate::component::Text;
 use crate::config::Config;
 use crate::console;
 use crate::hud;
+use crate::items::GuiItem;
 use crate::limits::Limiter;
 use crate::messages;
 use crate::metrics::{Metrics, Snapshot, SwitchKind};
@@ -83,6 +86,7 @@ pub struct Proxy {
     hud_interval_ms: AtomicU64,
     last_hud_render: Mutex<Option<Instant>>,
     next_session_seq: AtomicU64,
+    next_gui_seq: AtomicU64,
 }
 
 struct TimerEntry {
@@ -101,6 +105,7 @@ struct PlayerEntry {
     in_play: Arc<AtomicBool>,
     session_seq: u64,
     control: mpsc::UnboundedSender<Control>,
+    open_gui: Option<gui::OpenGuiMeta>,
 }
 
 struct JoiningEntry {
@@ -120,6 +125,62 @@ const MAX_HTTP_TIMEOUT_MS: u64 = 30_000;
 const MAX_HTTP_INFLIGHT_PER_PLUGIN: usize = 32;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const MAX_LOGIN_HOLD_MS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundCategory {
+    Master,
+    Music,
+    Record,
+    Weather,
+    Block,
+    Hostile,
+    Neutral,
+    Player,
+    Ambient,
+    Voice,
+    Ui,
+}
+
+impl SoundCategory {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "master" => Some(Self::Master),
+            "music" => Some(Self::Music),
+            "record" => Some(Self::Record),
+            "weather" => Some(Self::Weather),
+            "block" => Some(Self::Block),
+            "hostile" => Some(Self::Hostile),
+            "neutral" => Some(Self::Neutral),
+            "player" => Some(Self::Player),
+            "ambient" => Some(Self::Ambient),
+            "voice" => Some(Self::Voice),
+            "ui" => Some(Self::Ui),
+            _ => None,
+        }
+    }
+
+    fn wire_id(self, protocol: i32) -> i32 {
+        match self {
+            Self::Master => 0,
+            Self::Music => 1,
+            Self::Record => 2,
+            Self::Weather => 3,
+            Self::Block => 4,
+            Self::Hostile => 5,
+            Self::Neutral => 6,
+            Self::Player => 7,
+            Self::Ambient => 8,
+            Self::Voice => 9,
+            Self::Ui => {
+                if protocol < p::V1_21_6 {
+                    0
+                } else {
+                    10
+                }
+            }
+        }
+    }
+}
 
 /// Orders the console gives a player's session.
 pub enum Control {
@@ -142,6 +203,38 @@ pub enum Control {
         bar: Option<tab::Bar>,
     },
     Sidebar(Option<(Text, Vec<Text>)>),
+    Title {
+        title: Option<Text>,
+        subtitle: Option<Text>,
+        times: Option<(i32, i32, i32)>,
+    },
+    TitleClear,
+    ActionBar(Text),
+    Sound {
+        sound: String,
+        category: SoundCategory,
+        volume: f32,
+        pitch: f32,
+    },
+    StopSound {
+        sound: Option<String>,
+        category: Option<SoundCategory>,
+    },
+    GuiOpen {
+        seq: u64,
+        plugin: String,
+        id: String,
+        title: Text,
+        rows: u8,
+        items: Vec<Option<GuiItem>>,
+    },
+    GuiSet {
+        seq: u64,
+        updates: Vec<(usize, Option<GuiItem>)>,
+    },
+    GuiClose {
+        seq: u64,
+    },
 }
 
 impl Proxy {
@@ -187,6 +280,7 @@ impl Proxy {
             hud_interval_ms: AtomicU64::new(hud::DEFAULT_REFRESH_MS),
             last_hud_render: Mutex::new(None),
             next_session_seq: AtomicU64::new(1),
+            next_gui_seq: AtomicU64::new(1),
         })
     }
 
@@ -571,39 +665,7 @@ impl Proxy {
             return;
         }
 
-        struct Snap {
-            uuid: Uuid,
-            session_seq: u64,
-            name: String,
-            server: String,
-            ping: Option<u32>,
-            in_play: bool,
-            control: mpsc::UnboundedSender<Control>,
-        }
-
-        let (online_count, server_counts, snaps): (usize, HashMap<String, usize>, Vec<Snap>) = {
-            let players = self.players.lock().unwrap();
-            let mut counts: HashMap<String, usize> = HashMap::new();
-            let mut list = Vec::with_capacity(players.len());
-            for (&uuid, p) in players.iter() {
-                if !p.server.is_empty() {
-                    *counts.entry(p.server.clone()).or_insert(0) += 1;
-                }
-                list.push(Snap {
-                    uuid,
-                    session_seq: p.session_seq,
-                    name: p.name.clone(),
-                    server: p.server.clone(),
-                    ping: match p.ping.load(Ordering::Relaxed) {
-                        u32::MAX => None,
-                        v => Some(v),
-                    },
-                    in_play: p.in_play.load(Ordering::Acquire),
-                    control: p.control.clone(),
-                });
-            }
-            (players.len(), counts, list)
-        };
+        let (online_count, server_counts, snaps) = self.snapshot_players();
 
         struct PlayMeta {
             uuid_str: String,
@@ -616,28 +678,13 @@ impl Proxy {
             if !s.in_play {
                 continue;
             }
-            let srv = (!s.server.is_empty()).then_some(s.server.as_str());
-            let meta = self
-                .perms
-                .meta(s.uuid, srv)
-                .unwrap_or_else(|| crate::perms::Meta {
-                    group: crate::perms::DEFAULT_GROUP.to_string(),
-                    prefix: None,
-                    suffix: None,
-                    weight: 0,
-                });
+            let (uuid_str, meta) = self.resolve_player_meta(s);
             in_play_indices.push(idx);
-            play_metas.push(PlayMeta {
-                uuid_str: s.uuid.to_string(),
-                meta,
-            });
+            play_metas.push(PlayMeta { uuid_str, meta });
         }
 
         let max_players = self.cfg().max_players.max(0) as usize;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = current_now_ms();
 
         let changes: Vec<(usize, hud::RenderedActions)> = {
             let server_online: HashMap<&str, usize> = server_counts
@@ -652,16 +699,7 @@ impl Proxy {
                     hud::PlayerRenderInput {
                         uuid: s.uuid,
                         session_seq: s.session_seq,
-                        ctx: hud::PlayerContext {
-                            name: &s.name,
-                            uuid: &pm.uuid_str,
-                            server: &s.server,
-                            ping: s.ping,
-                            prefix: pm.meta.prefix.as_deref().unwrap_or(""),
-                            suffix: pm.meta.suffix.as_deref().unwrap_or(""),
-                            group: &pm.meta.group,
-                            weight: pm.meta.weight,
-                        },
+                        ctx: Self::player_context(s, &pm.uuid_str, &pm.meta),
                     }
                 })
                 .collect();
@@ -704,6 +742,149 @@ impl Proxy {
 
         for (tx, msg) in sends {
             let _ = tx.send(msg);
+        }
+    }
+
+    fn snapshot_players(&self) -> (usize, HashMap<String, usize>, Vec<PlayerSnap>) {
+        let players = self.players.lock().unwrap();
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut list = Vec::with_capacity(players.len());
+        for (&uuid, p) in players.iter() {
+            if !p.server.is_empty() {
+                *counts.entry(p.server.clone()).or_insert(0) += 1;
+            }
+            list.push(PlayerSnap {
+                uuid,
+                session_seq: p.session_seq,
+                name: p.name.clone(),
+                server: p.server.clone(),
+                protocol: p.protocol,
+                ping: match p.ping.load(Ordering::Relaxed) {
+                    u32::MAX => None,
+                    v => Some(v),
+                },
+                in_play: p.in_play.load(Ordering::Acquire),
+                control: p.control.clone(),
+            });
+        }
+        (players.len(), counts, list)
+    }
+
+    fn resolve_player_meta(&self, s: &PlayerSnap) -> (String, crate::perms::Meta) {
+        let srv = (!s.server.is_empty()).then_some(s.server.as_str());
+        let meta = self
+            .perms
+            .meta(s.uuid, srv)
+            .unwrap_or_else(|| crate::perms::Meta {
+                group: crate::perms::DEFAULT_GROUP.to_string(),
+                prefix: None,
+                suffix: None,
+                weight: 0,
+            });
+        (s.uuid.to_string(), meta)
+    }
+
+    fn player_context<'a>(
+        s: &'a PlayerSnap,
+        uuid_str: &'a str,
+        meta: &'a crate::perms::Meta,
+    ) -> hud::PlayerContext<'a> {
+        hud::PlayerContext {
+            name: &s.name,
+            uuid: uuid_str,
+            server: &s.server,
+            ping: s.ping,
+            prefix: meta.prefix.as_deref().unwrap_or(""),
+            suffix: meta.suffix.as_deref().unwrap_or(""),
+            group: &meta.group,
+            weight: meta.weight,
+        }
+    }
+
+    fn render_for_targets(
+        &self,
+        target: &str,
+        mut build: impl FnMut(&hud::PlayerContext<'_>, &hud::TickContext<'_>) -> Control,
+    ) -> usize {
+        let (online_count, server_counts, snaps) = self.snapshot_players();
+        let parsed_uuid = if target == "*" {
+            None
+        } else {
+            Uuid::parse_str(target).ok()
+        };
+        let matching: Vec<&PlayerSnap> = snaps
+            .iter()
+            .filter(|s| {
+                // "*" reaches players in play; a named player may still be joining or
+                // switching, and their session queues titles until they are in play.
+                if target == "*" {
+                    s.in_play
+                } else {
+                    match parsed_uuid {
+                        Some(u) => s.uuid == u,
+                        None => s.name.eq_ignore_ascii_case(target),
+                    }
+                }
+            })
+            .collect();
+        if matching.is_empty() {
+            return 0;
+        }
+
+        let metas: Vec<(String, crate::perms::Meta)> = matching
+            .iter()
+            .map(|s| self.resolve_player_meta(s))
+            .collect();
+        let max_players = self.cfg().max_players.max(0) as usize;
+        let now_ms = current_now_ms();
+        let server_online: HashMap<&str, usize> = server_counts
+            .iter()
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+
+        let controls: Vec<Control> = {
+            let hud = self.hud.lock().unwrap();
+            let tick = hud::TickContext::new(
+                online_count,
+                max_players,
+                server_online,
+                now_ms,
+                &hud.settings,
+            );
+            matching
+                .iter()
+                .zip(metas.iter())
+                .map(|(s, (uuid_str, meta))| {
+                    let pctx = Self::player_context(s, uuid_str, meta);
+                    build(&pctx, &tick)
+                })
+                .collect()
+        };
+
+        let mut sent = 0usize;
+        for (s, ctrl) in matching.into_iter().zip(controls) {
+            if s.control.send(ctrl).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    fn send_play_control(&self, target: &str, mut make: impl FnMut() -> Control) -> usize {
+        let players = self.players.lock().unwrap();
+        if target == "*" {
+            let mut count = 0usize;
+            for p in players.values() {
+                if p.in_play.load(Ordering::Acquire) && p.control.send(make()).is_ok() {
+                    count += 1;
+                }
+            }
+            return count;
+        }
+        let found = find_player_entry(&players, target);
+        match found {
+            Some(p) if p.control.send(make()).is_ok() => 1,
+            _ => 0,
         }
     }
 
@@ -1247,6 +1428,385 @@ impl Proxy {
         }
         serde_json::json!({"ok": true})
     }
+
+    fn op_title(&self, request: &Value) -> Value {
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let clear = match request.get("clear") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return err_json("invalid 'clear'"),
+        };
+        if clear {
+            let updated = self.send_play_control(player, || Control::TitleClear);
+            return serde_json::json!({"ok": true, "updated": updated});
+        }
+
+        let title_tpl = match parse_opt_str(request, "title") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let subtitle_tpl = match parse_opt_str(request, "subtitle") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let fade_in = match parse_opt_ticks(request, "fade_in") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let stay = match parse_opt_ticks(request, "stay") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+        let fade_out = match parse_opt_ticks(request, "fade_out") {
+            Ok(v) => v,
+            Err(msg) => return err_json(&msg),
+        };
+
+        if title_tpl.is_none()
+            && subtitle_tpl.is_none()
+            && fade_in.is_none()
+            && stay.is_none()
+            && fade_out.is_none()
+        {
+            return err_json("title op requires 'title', 'subtitle', 'clear', or timings");
+        }
+
+        let has_text = title_tpl.is_some() || subtitle_tpl.is_some();
+        let times = Some((
+            fade_in.unwrap_or(10),
+            stay.unwrap_or(70),
+            fade_out.unwrap_or(20),
+        ));
+
+        let updated = self.render_for_targets(player, |pctx, tick| {
+            let title = if has_text {
+                Some(match title_tpl {
+                    Some(tpl) => hud::render_text(tpl, pctx, tick),
+                    None => Text::new(),
+                })
+            } else {
+                None
+            };
+            let subtitle = subtitle_tpl.map(|tpl| hud::render_text(tpl, pctx, tick));
+            Control::Title {
+                title,
+                subtitle,
+                times,
+            }
+        });
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
+    fn op_actionbar(&self, request: &Value) -> Value {
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let Some(text_tpl) = request.get("text").and_then(Value::as_str) else {
+            return err_json("missing or invalid 'text'");
+        };
+        let updated = self.render_for_targets(player, |pctx, tick| {
+            Control::ActionBar(hud::render_text(text_tpl, pctx, tick))
+        });
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
+    fn op_sound(&self, request: &Value) -> Value {
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let Some(raw_sound) = request.get("sound").and_then(Value::as_str) else {
+            return err_json("missing or invalid 'sound'");
+        };
+        let sound = match normalize_sound(raw_sound) {
+            Ok(s) => s,
+            Err(msg) => return err_json(msg),
+        };
+        let category = match request.get("category") {
+            None | Some(Value::Null) => SoundCategory::Master,
+            Some(Value::String(s)) => match SoundCategory::parse(s) {
+                Some(c) => c,
+                None => return err_json("invalid 'category'"),
+            },
+            Some(_) => return err_json("invalid 'category'"),
+        };
+        let volume = match request.get("volume") {
+            None | Some(Value::Null) => 1.0f32,
+            Some(v) => match v
+                .as_f64()
+                .filter(|n| n.is_finite() && (0.0..=10.0).contains(n))
+            {
+                Some(n) => n as f32,
+                None => return err_json("invalid 'volume' (must be 0.0..=10.0)"),
+            },
+        };
+        let pitch = match request.get("pitch") {
+            None | Some(Value::Null) => 1.0f32,
+            Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+                Some(n) => (n as f32).clamp(0.5, 2.0),
+                None => return err_json("invalid 'pitch'"),
+            },
+        };
+
+        let updated = self.send_play_control(player, || Control::Sound {
+            sound: sound.clone(),
+            category,
+            volume,
+            pitch,
+        });
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
+    fn op_stop_sound(&self, request: &Value) -> Value {
+        let Some(player) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let sound = match request.get("sound") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match normalize_sound(s) {
+                Ok(norm) => Some(norm),
+                Err(msg) => return err_json(msg),
+            },
+            Some(_) => return err_json("invalid 'sound'"),
+        };
+        let category = match request.get("category") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => match SoundCategory::parse(s) {
+                Some(c) => Some(c),
+                None => return err_json("invalid 'category'"),
+            },
+            Some(_) => return err_json("invalid 'category'"),
+        };
+
+        let updated = self.send_play_control(player, || Control::StopSound {
+            sound: sound.clone(),
+            category,
+        });
+        serde_json::json!({"ok": true, "updated": updated})
+    }
+
+    fn op_gui_open(&self, plugin: &str, request: &Value) -> Value {
+        let parsed = match gui::parse_gui_open(request) {
+            Ok(p) => p,
+            Err(msg) => return err_json(&msg),
+        };
+        let (online_count, server_counts, snaps) = self.snapshot_players();
+        let parsed_uuid = Uuid::parse_str(&parsed.player).ok();
+        let Some(snap) = snaps.iter().find(|s| match parsed_uuid {
+            Some(u) => s.uuid == u,
+            None => s.name.eq_ignore_ascii_case(&parsed.player),
+        }) else {
+            return serde_json::json!({"ok": false});
+        };
+        if !snap.in_play {
+            return serde_json::json!({"ok": false});
+        }
+
+        let slots = match gui::build_menu_slots(snap.protocol, parsed.rows, parsed.items) {
+            Ok(s) => s,
+            Err(msg) => return err_json(&msg),
+        };
+
+        let (uuid_str, meta) = self.resolve_player_meta(snap);
+        let max_players = self.cfg().max_players.max(0) as usize;
+        let now_ms = current_now_ms();
+        let server_online: HashMap<&str, usize> = server_counts
+            .iter()
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        let title = {
+            let hud = self.hud.lock().unwrap();
+            let tick = hud::TickContext::new(
+                online_count,
+                max_players,
+                server_online,
+                now_ms,
+                &hud.settings,
+            );
+            let pctx = Self::player_context(snap, &uuid_str, &meta);
+            hud::render_text(&parsed.title, &pctx, &tick)
+        };
+
+        let seq = self.next_gui_seq.fetch_add(1, Ordering::Relaxed);
+        let mut players = self.players.lock().unwrap();
+        let Some(entry) = players.get_mut(&snap.uuid) else {
+            return serde_json::json!({"ok": false});
+        };
+        if entry.session_seq != snap.session_seq || !entry.in_play.load(Ordering::Acquire) {
+            return serde_json::json!({"ok": false});
+        }
+        let ctrl = Control::GuiOpen {
+            seq,
+            plugin: plugin.to_string(),
+            id: parsed.id.clone(),
+            title,
+            rows: parsed.rows,
+            items: slots,
+        };
+        if entry.control.send(ctrl).is_err() {
+            return serde_json::json!({"ok": false});
+        }
+        entry.open_gui = Some(gui::OpenGuiMeta {
+            seq,
+            plugin: plugin.to_string(),
+            id: parsed.id,
+            rows: parsed.rows,
+        });
+        serde_json::json!({"ok": true})
+    }
+
+    fn op_gui_set(&self, plugin: &str, request: &Value) -> Value {
+        let parsed = match gui::parse_gui_set(request) {
+            Ok(p) => p,
+            Err(msg) => return err_json(&msg),
+        };
+        let players = self.players.lock().unwrap();
+        let Some(entry) = find_player_entry(&players, &parsed.player) else {
+            return serde_json::json!({"ok": false});
+        };
+        if !entry.in_play.load(Ordering::Acquire) {
+            return serde_json::json!({"ok": false});
+        }
+        let Some(meta) = &entry.open_gui else {
+            return serde_json::json!({"ok": false});
+        };
+        if meta.plugin != plugin || meta.id != parsed.id {
+            return serde_json::json!({"ok": false});
+        }
+        if let Err(msg) = gui::validate_slot_updates(entry.protocol, meta.rows, &parsed.items) {
+            return err_json(&msg);
+        }
+        let ok = entry
+            .control
+            .send(Control::GuiSet {
+                seq: meta.seq,
+                updates: parsed.items,
+            })
+            .is_ok();
+        serde_json::json!({"ok": ok})
+    }
+
+    fn op_gui_close(&self, plugin: &str, request: &Value) -> Value {
+        let parsed = match gui::parse_gui_close(request) {
+            Ok(p) => p,
+            Err(msg) => return err_json(&msg),
+        };
+        let mut players = self.players.lock().unwrap();
+        let Some(entry) = find_player_entry_mut(&mut players, &parsed.player) else {
+            return serde_json::json!({"ok": false});
+        };
+        if !entry.in_play.load(Ordering::Acquire) {
+            return serde_json::json!({"ok": false});
+        }
+        let Some(meta) = &entry.open_gui else {
+            return serde_json::json!({"ok": false});
+        };
+        if meta.plugin != plugin || meta.id != parsed.id {
+            return serde_json::json!({"ok": false});
+        }
+        let seq = meta.seq;
+        entry.open_gui = None;
+        let ok = entry.control.send(Control::GuiClose { seq }).is_ok();
+        serde_json::json!({"ok": ok})
+    }
+}
+
+struct PlayerSnap {
+    uuid: Uuid,
+    session_seq: u64,
+    name: String,
+    server: String,
+    protocol: i32,
+    ping: Option<u32>,
+    in_play: bool,
+    control: mpsc::UnboundedSender<Control>,
+}
+
+fn current_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn find_player_entry<'a>(
+    players: &'a HashMap<Uuid, PlayerEntry>,
+    target: &str,
+) -> Option<&'a PlayerEntry> {
+    if let Ok(uuid) = Uuid::parse_str(target) {
+        players.get(&uuid)
+    } else {
+        players
+            .values()
+            .find(|p| p.name.eq_ignore_ascii_case(target))
+    }
+}
+
+fn find_player_entry_mut<'a>(
+    players: &'a mut HashMap<Uuid, PlayerEntry>,
+    target: &str,
+) -> Option<&'a mut PlayerEntry> {
+    if let Ok(uuid) = Uuid::parse_str(target) {
+        players.get_mut(&uuid)
+    } else {
+        players
+            .values_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(target))
+    }
+}
+
+fn parse_opt_str<'a>(
+    request: &'a Value,
+    field: &str,
+) -> std::result::Result<Option<&'a str>, String> {
+    match request.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("invalid '{field}'")),
+    }
+}
+
+fn parse_opt_ticks(request: &Value, field: &str) -> std::result::Result<Option<i32>, String> {
+    match request.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|&n| n >= 0)
+            .map(Some)
+            .ok_or_else(|| format!("invalid '{field}' (must be non-negative integer)")),
+    }
+}
+
+fn normalize_sound(s: &str) -> std::result::Result<String, &'static str> {
+    if s.is_empty() {
+        return Err("missing or empty 'sound'");
+    }
+    if let Some((ns, path)) = s.split_once(':') {
+        if ns.is_empty() || path.is_empty() {
+            return Err("invalid 'sound'");
+        }
+        Ok(s.to_string())
+    } else {
+        Ok(format!("minecraft:{s}"))
+    }
 }
 
 fn shares_group(groups: &[Vec<String>], a: &str, b: &str) -> bool {
@@ -1604,6 +2164,13 @@ impl Host for Proxy {
             "bossbar" => self.op_bossbar(plugin, request),
             "sidebar" => self.op_sidebar(request),
             "hud_settings" => self.op_hud_settings(request),
+            "title" => self.op_title(request),
+            "actionbar" => self.op_actionbar(request),
+            "sound" => self.op_sound(request),
+            "stop_sound" => self.op_stop_sound(request),
+            "gui_open" => self.op_gui_open(plugin, request),
+            "gui_set" => self.op_gui_set(plugin, request),
+            "gui_close" => self.op_gui_close(plugin, request),
             "http" => self.op_http(plugin, request),
             "login_decision" => self.op_login_decision(plugin, request),
             "console" => {
@@ -2132,6 +2699,7 @@ async fn login(
                         in_play: in_play.clone(),
                         session_seq,
                         control: control_tx,
+                        open_gui: None,
                     });
                     false
                 }
@@ -2252,6 +2820,10 @@ async fn login(
         in_play,
         keepalives: VecDeque::new(),
         pending_hud: PendingHud::default(),
+        pending_effects: Vec::new(),
+        awaiting_login: true,
+        open_menu: None,
+        backend_window: None,
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -2413,6 +2985,16 @@ struct Session<'a> {
     keepalives: VecDeque<(i64, Instant)>,
     /// HUD updates received while in Config or Switching, applied once back in Play.
     pending_hud: PendingHud,
+    /// Title / action bar packets kept until the client has the backend's Login packet
+    /// (capped at MAX_PENDING_EFFECTS).
+    pending_effects: Vec<Packet>,
+    /// True from the start of a configuration phase until the backend's first play packet
+    /// (its Login) reaches the client.
+    awaiting_login: bool,
+    /// Currently open proxy-hosted GUI menu, if any.
+    open_menu: Option<gui::OpenMenu>,
+    /// Currently open backend container window id (if known), used to close/resync safely.
+    backend_window: Option<i32>,
 }
 
 #[derive(Default)]
@@ -2423,6 +3005,9 @@ struct PendingHud {
     global: Option<Vec<Arc<tab::Entry>>>,
     looks: HashMap<Uuid, tab::Look>,
 }
+
+/// Most title/action-bar packets kept for a player who is not in play yet.
+const MAX_PENDING_EFFECTS: usize = 16;
 
 struct PlayTables {
     pp: &'static PlayPackets,
@@ -2687,7 +3272,262 @@ impl Session<'_> {
                 }
                 Ok(Flow::Continue)
             }
+            Control::Title {
+                title,
+                subtitle,
+                times,
+            } => {
+                let mut pkts = Vec::new();
+                if let Some((fade_in, stay, fade_out)) = times {
+                    let mut w = Writer::new();
+                    w.bytes(&fade_in.to_be_bytes())
+                        .bytes(&stay.to_be_bytes())
+                        .bytes(&fade_out.to_be_bytes());
+                    pkts.push(w.packet(self.ids.play_cb_title_times));
+                }
+                if let Some(sub) = subtitle {
+                    pkts.push(Packet::new(
+                        self.ids.play_cb_title_subtitle,
+                        sub.encode(self.player.protocol),
+                    ));
+                }
+                if let Some(t) = title {
+                    pkts.push(Packet::new(
+                        self.ids.play_cb_title_text,
+                        t.encode(self.player.protocol),
+                    ));
+                }
+                self.send_or_queue_effects(pkts).await?;
+                Ok(Flow::Continue)
+            }
+            Control::TitleClear => {
+                let mut w = Writer::new();
+                w.bool(true);
+                let pkt = w.packet(self.ids.play_cb_title_clear);
+                self.send_or_queue_effects(vec![pkt]).await?;
+                Ok(Flow::Continue)
+            }
+            Control::ActionBar(text) => {
+                let pkt = Packet::new(
+                    self.ids.play_cb_action_bar,
+                    text.encode(self.player.protocol),
+                );
+                self.send_or_queue_effects(vec![pkt]).await?;
+                Ok(Flow::Continue)
+            }
+            Control::Sound {
+                sound,
+                category,
+                volume,
+                pitch,
+            } => {
+                if self.state == State::Play {
+                    let seed = rand::random::<i64>();
+                    let mut w = Writer::new();
+                    w.varint(0)
+                        .string(&sound)
+                        .bool(false)
+                        .varint(category.wire_id(self.player.protocol))
+                        .varint(self.entity_map.client)
+                        .bytes(&volume.to_be_bytes())
+                        .bytes(&pitch.to_be_bytes())
+                        .bytes(&seed.to_be_bytes());
+                    self.send_client(&w.packet(self.ids.play_cb_entity_sound))
+                        .await?;
+                }
+                Ok(Flow::Continue)
+            }
+            Control::StopSound { sound, category } => {
+                if self.state == State::Play {
+                    let flags = match (&category, &sound) {
+                        (None, None) => 0u8,
+                        (Some(_), None) => 1u8,
+                        (None, Some(_)) => 2u8,
+                        (Some(_), Some(_)) => 3u8,
+                    };
+                    let mut w = Writer::new();
+                    w.bytes(&[flags]);
+                    if let Some(cat) = category {
+                        w.varint(cat.wire_id(self.player.protocol));
+                    }
+                    if let Some(snd) = sound {
+                        w.string(&snd);
+                    }
+                    self.send_client(&w.packet(self.ids.play_cb_stop_sound))
+                        .await?;
+                }
+                Ok(Flow::Continue)
+            }
+            Control::GuiOpen {
+                seq,
+                plugin,
+                id,
+                title,
+                rows,
+                items,
+            } => {
+                if self.state != State::Play {
+                    self.clear_proxy_open_gui(seq);
+                    return Ok(Flow::Continue);
+                }
+                if let Some(wid) = self.backend_window.take() {
+                    let pkt = gui::encode_sb_container_close(&self.ids, self.player.protocol, wid);
+                    self.send_backend(&pkt).await?;
+                }
+                let prev = self.open_menu.take();
+                let mut menu = gui::OpenMenu::new(seq, plugin.clone(), id.clone(), rows, items);
+                let content_pkt = menu.next_content_packet(&self.ids, self.player.protocol);
+                self.open_menu = Some(menu);
+                if let Some(old) = prev
+                    && (old.plugin != plugin || old.id != id)
+                {
+                    self.proxy.plugins().dispatch_to(
+                        &old.plugin,
+                        &Event::GuiClose {
+                            player: self.player_json(),
+                            id: old.id,
+                            reason: "replaced".to_string(),
+                        },
+                        self.proxy,
+                    );
+                }
+                let open_pkt =
+                    gui::encode_open_screen(&self.ids, self.player.protocol, rows, &title);
+                self.send_client(&open_pkt).await?;
+                if let Ok(pkt) = content_pkt {
+                    self.send_client(&pkt).await?;
+                }
+                Ok(Flow::Continue)
+            }
+            Control::GuiSet { seq, updates } => {
+                if self.state == State::Play {
+                    let pkt = if let Some(menu) = self.open_menu.as_mut()
+                        && menu.seq == seq
+                    {
+                        menu.apply_updates(updates);
+                        menu.next_content_packet(&self.ids, self.player.protocol)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some(pkt) = pkt {
+                        self.send_client(&pkt).await?;
+                    }
+                }
+                Ok(Flow::Continue)
+            }
+            Control::GuiClose { seq } => {
+                if self.state == State::Play
+                    && self.open_menu.as_ref().is_some_and(|m| m.seq == seq)
+                {
+                    self.open_menu = None;
+                    let pkt = gui::encode_cb_container_close(
+                        &self.ids,
+                        self.player.protocol,
+                        gui::PROXY_WINDOW_ID,
+                    );
+                    self.send_client(&pkt).await?;
+                }
+                Ok(Flow::Continue)
+            }
         }
+    }
+
+    fn clear_proxy_open_gui(&self, seq: u64) {
+        let mut players = self.proxy.players.lock().unwrap();
+        if let Some(entry) = players.get_mut(&self.player.profile.uuid)
+            && entry.open_gui.as_ref().is_some_and(|g| g.seq == seq)
+        {
+            entry.open_gui = None;
+        }
+    }
+
+    fn clear_gui_on_switch(&mut self) {
+        self.backend_window = None;
+        if let Some(menu) = self.open_menu.take() {
+            self.clear_proxy_open_gui(menu.seq);
+            self.proxy.plugins().dispatch_to(
+                &menu.plugin,
+                &Event::GuiClose {
+                    player: self.player_json(),
+                    id: menu.id,
+                    reason: "switch".to_string(),
+                },
+                self.proxy,
+            );
+        }
+    }
+
+    fn handle_player_gui_close(&mut self) {
+        if let Some(menu) = self.open_menu.take() {
+            self.clear_proxy_open_gui(menu.seq);
+            self.proxy.plugins().dispatch_to(
+                &menu.plugin,
+                &Event::GuiClose {
+                    player: self.player_json(),
+                    id: menu.id,
+                    reason: "player".to_string(),
+                },
+                self.proxy,
+            );
+        }
+    }
+
+    async fn handle_gui_click(&mut self, click: gui::ParsedClick) -> Result<()> {
+        let Some(menu) = self.open_menu.as_mut() else {
+            return Ok(());
+        };
+        let rows = menu.rows;
+        let max_slots = i16::from(rows) * 9;
+        let plugin = menu.plugin.clone();
+        let id = menu.id.clone();
+        let content_pkt = menu
+            .next_content_packet(&self.ids, self.player.protocol)
+            .ok();
+
+        let click_event = if click.slot >= 0 && click.slot < max_slots && click.mode != 5 {
+            gui::map_click(click.mode, click.button).map(|(name, key)| Event::GuiClick {
+                player: self.player_json(),
+                id,
+                slot: i32::from(click.slot),
+                click: name.to_string(),
+                key,
+            })
+        } else {
+            None
+        };
+
+        let needs_resync = self.backend_window.is_none()
+            && gui::click_may_touch_player_inventory(rows, click.slot, click.mode);
+
+        if let Some(ev) = click_event {
+            self.proxy.plugins().dispatch_to(&plugin, &ev, self.proxy);
+        }
+
+        if let Some(pkt) = content_pkt {
+            self.send_client(&pkt).await?;
+        }
+        if needs_resync {
+            let resync = gui::encode_backend_resync_click(&self.ids, self.player.protocol);
+            self.send_backend(&resync).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends title / action bar packets now in play, or keeps them for when the player
+    /// gets there (a plugin often sends them from `connected`, before the client is in play).
+    async fn send_or_queue_effects(&mut self, pkts: Vec<Packet>) -> Result<()> {
+        if self.state == State::Play && !self.awaiting_login {
+            for pkt in &pkts {
+                self.send_client(pkt).await?;
+            }
+        } else {
+            let effects = &mut self.pending_effects;
+            effects.extend(pkts);
+            let excess = effects.len().saturating_sub(MAX_PENDING_EFFECTS);
+            effects.drain(..excess);
+        }
+        Ok(())
     }
 
     async fn flush_pending_hud(&mut self) -> Result<()> {
@@ -2758,6 +3598,27 @@ impl Session<'_> {
                 }
             }
             State::Play => {
+                if p.id == ids.play_sb_container_click {
+                    if let Ok(click) = gui::parse_sb_click(&p.data, self.player.protocol) {
+                        if click.window_id == gui::PROXY_WINDOW_ID {
+                            self.handle_gui_click(click).await?;
+                            return Ok(Flow::Continue);
+                        }
+                    } else if let Ok(wid) =
+                        gui::read_window_id(&mut p.reader(), self.player.protocol)
+                        && wid == gui::PROXY_WINDOW_ID
+                    {
+                        return Ok(Flow::Continue);
+                    }
+                } else if p.id == ids.play_sb_container_close
+                    && let Ok(wid) = gui::read_window_id(&mut p.reader(), self.player.protocol)
+                {
+                    if wid == gui::PROXY_WINDOW_ID {
+                        self.handle_player_gui_close();
+                        return Ok(Flow::Continue);
+                    }
+                    self.backend_window = None;
+                }
                 if let Some(t) = &self.play
                     && let Some(layout) = t.sb.get(p.id)
                 {
@@ -2768,11 +3629,13 @@ impl Session<'_> {
                 }
                 if p.id == ids.play_sb_config_ack {
                     self.state = State::Config;
+                    self.awaiting_login = true;
                     self.in_play.store(false, Ordering::Release);
                     self.proxy.mark_global_dirty();
                     self.config_hash = Sha256::new();
                     self.world.reset();
                     self.keepalives.clear();
+                    self.clear_gui_on_switch();
                 } else if p.id == ids.play_sb_keepalive {
                     if let Ok(id) = p.reader().i64()
                         && let Some(pos) = self.keepalives.iter().position(|(k, _)| *k == id)
@@ -2817,6 +3680,7 @@ impl Session<'_> {
             State::Switching => {
                 if p.id == ids.play_sb_config_ack {
                     self.state = State::Config;
+                    self.awaiting_login = true;
                     self.config_hash = Sha256::new();
                     self.world.reset();
                     if !std::mem::take(&mut self.settings_sent) {
@@ -2979,7 +3843,28 @@ impl Session<'_> {
                     }
                 }
                 if self.play_packet_from_backend(&mut p).await? {
+                    // A Login turned into a world swap: the client is in the new world now.
+                    self.flush_pending_effects().await?;
                     return Ok(Flow::Continue);
+                }
+                if p.id == self.ids.play_cb_open_screen {
+                    if let Ok(wid) = p.reader().varint() {
+                        self.backend_window = Some(wid);
+                    }
+                    if let Some(menu) = self.open_menu.take() {
+                        self.clear_proxy_open_gui(menu.seq);
+                        self.proxy.plugins().dispatch_to(
+                            &menu.plugin,
+                            &Event::GuiClose {
+                                player: self.player_json(),
+                                id: menu.id,
+                                reason: "replaced".to_string(),
+                            },
+                            self.proxy,
+                        );
+                    }
+                } else if p.id == self.ids.play_cb_container_close {
+                    self.backend_window = None;
                 }
                 if p.id == self.ids.play_cb_keepalive
                     && let Ok(id) = p.reader().i64()
@@ -3093,7 +3978,19 @@ impl Session<'_> {
             b.kicked = true;
         }
         self.send_client(&p).await?;
+        // The first play packet after configuration is the backend's Login.
+        if self.awaiting_login && self.state == State::Play {
+            self.flush_pending_effects().await?;
+        }
         Ok(Flow::Continue)
+    }
+
+    async fn flush_pending_effects(&mut self) -> Result<()> {
+        self.awaiting_login = false;
+        for pkt in std::mem::take(&mut self.pending_effects) {
+            self.send_client(&pkt).await?;
+        }
+        Ok(())
     }
 
     /// Entity id rewriting and world tracking for a clientbound play packet.
@@ -3265,6 +4162,7 @@ impl Session<'_> {
         self.can_receive_chat = false;
         self.pending_swap_metric = false;
         self.keepalives.clear();
+        self.clear_gui_on_switch();
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
             self.send_client(&p).await?;
         }

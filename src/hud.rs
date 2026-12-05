@@ -386,6 +386,13 @@ pub fn expand(template: &str, player: &PlayerContext<'_>, tick: &TickContext<'_>
     out
 }
 
+/// Renders one template string for one player into a legacy-formatted [`Text`].
+pub fn render_text(template: &str, player: &PlayerContext<'_>, tick: &TickContext<'_>) -> Text {
+    let mut out = String::with_capacity(template.len() + 16);
+    expand_into(template, player, tick, &mut out);
+    messages::legacy(&out)
+}
+
 fn expand_inner(
     template: &str,
     player: &PlayerContext<'_>,
@@ -1958,5 +1965,8 @@ mod tests {
         let a1_after = state.render_player(u1, 1, &p1, &tick, &mut buf);
         assert!(a1_after.header_footer.is_some());
         assert_eq!(state.rendered[&u1].header.as_deref(), Some("Hi Alice"));
+
+        let rendered = render_text("&aHi %player% (%online%)", &p1, &tick);
+        assert_eq!(rendered, messages::legacy("&aHi Alice (2)"));
     }
 }

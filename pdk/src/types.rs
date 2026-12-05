@@ -65,6 +65,8 @@ pub enum EventKind {
     PluginMessage,
     Timer,
     HttpResponse,
+    GuiClick,
+    GuiClose,
 }
 
 impl EventKind {
@@ -83,6 +85,8 @@ impl EventKind {
             EventKind::PluginMessage => "plugin_message",
             EventKind::Timer => "timer",
             EventKind::HttpResponse => "http_response",
+            EventKind::GuiClick => "gui_click",
+            EventKind::GuiClose => "gui_close",
         }
     }
 }
@@ -227,6 +231,22 @@ impl Manifest {
     }
 }
 
+/// Click type reported in [`Event::GuiClick`] (added in 1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickType {
+    Left,
+    Right,
+    ShiftLeft,
+    ShiftRight,
+    Middle,
+    NumberKey,
+    OffhandSwap,
+    Double,
+    Drop,
+    DropAll,
+}
+
 /// Events dispatched from Sweep into `sweep_event`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -292,6 +312,21 @@ pub enum Event {
         body: String,
         #[serde(default)]
         error: Option<String>,
+    },
+    /// Player clicked a slot in a plugin-owned GUI menu (added in 1.4).
+    GuiClick {
+        player: Player,
+        id: String,
+        slot: u8,
+        click: ClickType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<u8>,
+    },
+    /// A plugin-owned GUI menu was closed (added in 1.4).
+    GuiClose {
+        player: Player,
+        id: String,
+        reason: String,
     },
 }
 

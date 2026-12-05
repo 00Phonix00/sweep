@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.3) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.4) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -35,6 +35,7 @@ pub mod base64;
 pub mod host;
 pub mod hud;
 pub mod types;
+pub mod ui;
 
 pub use abi::{
     ABI_VERSION, Error, LogLevel, host_call, log, pack_ptr, sweep_alloc, sweep_free, unpack_ptr,
@@ -51,7 +52,13 @@ pub use hud::{
     TabUpdate, bossbar, hud_settings, sidebar, tab, tab_global,
 };
 pub use serde_json;
-pub use types::{Command, Event, EventKind, Manifest, MessageSide, Player, Response, ServerInfo};
+pub use types::{
+    ClickType, Command, Event, EventKind, Manifest, MessageSide, Player, Response, ServerInfo,
+};
+pub use ui::{
+    Menu, MenuItem, Sound, SoundCategory, Title, actionbar, clear_title, gui_close, gui_open,
+    gui_set, sound, stop_sound, title,
+};
 
 /// Trait implemented by Sweep plugins using [`plugin!`].
 pub trait Plugin {
@@ -260,6 +267,27 @@ mod tests {
                 "body": "",
                 "error": "timed out"
             }),
+            json!({
+                "event": "gui_click",
+                "player": player_json,
+                "id": "main",
+                "slot": 13,
+                "click": "left"
+            }),
+            json!({
+                "event": "gui_click",
+                "player": player_json,
+                "id": "main",
+                "slot": 4,
+                "click": "number_key",
+                "key": 2
+            }),
+            json!({
+                "event": "gui_close",
+                "player": player_json,
+                "id": "main",
+                "reason": "player"
+            }),
         ];
 
         for case in cases {
@@ -466,5 +494,88 @@ mod tests {
                 error: Some("connection refused".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn manifest_v1_4_gui_events_and_click_types() {
+        let manifest =
+            Manifest::new("selector", "0.1.0").events([EventKind::GuiClick, EventKind::GuiClose]);
+        assert_eq!(
+            serde_json::to_value(&manifest).expect("serialize v1.4 manifest"),
+            json!({
+                "abi": 1,
+                "name": "selector",
+                "version": "0.1.0",
+                "events": ["gui_click", "gui_close"],
+                "commands": []
+            })
+        );
+
+        let player_json = json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": "lobby",
+            "protocol": 774
+        });
+
+        let click_cases = [
+            ("left", ClickType::Left, None),
+            ("right", ClickType::Right, None),
+            ("shift_left", ClickType::ShiftLeft, None),
+            ("shift_right", ClickType::ShiftRight, None),
+            ("middle", ClickType::Middle, None),
+            ("number_key", ClickType::NumberKey, Some(5u8)),
+            ("offhand_swap", ClickType::OffhandSwap, None),
+            ("double", ClickType::Double, None),
+            ("drop", ClickType::Drop, None),
+            ("drop_all", ClickType::DropAll, None),
+        ];
+
+        for (wire, expected_click, expected_key) in click_cases {
+            let mut ev_json = json!({
+                "event": "gui_click",
+                "player": player_json,
+                "id": "servers",
+                "slot": 11,
+                "click": wire,
+            });
+            if let Some(k) = expected_key {
+                ev_json["key"] = json!(k);
+            }
+            let parsed: Event = serde_json::from_value(ev_json).expect("deserialize gui_click");
+            match parsed {
+                Event::GuiClick {
+                    player,
+                    id,
+                    slot,
+                    click,
+                    key,
+                } => {
+                    assert_eq!(player.name, "Notch");
+                    assert_eq!(id, "servers");
+                    assert_eq!(slot, 11);
+                    assert_eq!(click, expected_click);
+                    assert_eq!(key, expected_key);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let close_ev: Event = serde_json::from_value(json!({
+            "event": "gui_close",
+            "player": player_json,
+            "id": "servers",
+            "reason": "replaced"
+        }))
+        .expect("deserialize gui_close");
+        match close_ev {
+            Event::GuiClose { player, id, reason } => {
+                assert_eq!(player.name, "Notch");
+                assert_eq!(id, "servers");
+                assert_eq!(reason, "replaced");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

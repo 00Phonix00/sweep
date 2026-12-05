@@ -1,6 +1,6 @@
 # Example Plugins
 
-The `plugin-examples/` directory contains five working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm`, `plugin-tab.wasm` and `plugin-antivpn.wasm`) are also attached to GitHub Releases.
+The `plugin-examples/` directory contains six working plugins built with `sweep-pdk`. Prebuilt `.wasm` files (`plugin-welcome.wasm`, `plugin-maintenance.wasm`, `plugin-announcer.wasm`, `plugin-tab.wasm`, `plugin-antivpn.wasm` and `plugin-selector.wasm`) are also attached to GitHub Releases.
 
 ## Welcome (`plugin-examples/welcome`)
 
@@ -48,6 +48,16 @@ Blocks VPNs, proxies, datacenter/hosting IPs, and optionally restricted countrie
 - Skips local/private/CGNAT IPs, whitelisted players or CIDRs, and players with `antivpn.bypass`, decides cached IPs immediately, and holds uncached logins while querying the configured provider asynchronously.
 - Registers `/antivpn` (permission `antivpn.admin`) with `check`, `whitelist add|remove`, `reload`, and `stats`, and notifies online staff with `antivpn.alerts`.
 - See [Anti-VPN Plugin](./plugins-antivpn.md) for configuration, privacy notes, commands, and permissions.
+
+## Selector (`plugin-examples/selector`)
+
+Provides a `/servers` (`/menu`) GUI server selector, live player counts and status refresh, click sounds, and configurable welcome titles and action bars from `plugins/selector.toml` (plugin API 1.4).
+
+- Subscribes to `Connected`, `Disconnect`, `Command`, `TabComplete`, `Timer`, `GuiClick`, and `GuiClose`.
+- Opens a chest menu configured in `plugins/selector.toml` (defaults: `lobby` on slot 11 and `survival` on slot 15), highlights the player's current server with glow and `&aYou are here` lore, plays `ui.button.click` when switching or `entity.villager.no` when already there, and refreshes open menus every 2 seconds via `gui_set`.
+- Shows a configurable welcome title (`&b{server}` / `&7Welcome!`) and action bar when players connect.
+- Registers `/servers` and `/menu` with no permission required by default (`permission = ""`), plus `/servers reload` (`selector.admin`).
+- See [Selector Plugin](./plugins-selector.md) for configuration and command details.
 
 ## Building the Examples
 

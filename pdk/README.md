@@ -1,6 +1,6 @@
 # sweep-pdk
 
-Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.3, see `../docs/plugins.md`).
+Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.4, see `../docs/plugins.md`).
 
 ## Setup
 
@@ -124,6 +124,12 @@ fn on_player_connected(player: &str, server: &str) {
 
 - **Asynchronous HTTP requests:** allow target host names in your manifest with `.http(["proxycheck.io", "ip-api.com"])`, subscribe to `EventKind::HttpResponse`, and start requests with `sweep_pdk::http(&HttpRequest::get(url).header(...).timeout_ms(5000))` (or `HttpRequest::post(url).body(...)`). Sweep returns a request `id` immediately and delivers the result later as `Event::HttpResponse { id, status, body, error }`.
 - **Login holds:** return `Some(Response::hold(4000))` (up to 10000 ms) from `Event::Login` to pause the login while an async check runs, then finish with `sweep_pdk::login_decision(&player.uuid, None)` to allow or `sweep_pdk::login_decision(&player.uuid, Some("&cDenied"))` to refuse.
+
+## API 1.4 features
+
+- **Titles and action bar:** show titles/subtitles with tick timings via `sweep_pdk::title(player, Title::new().title("&aHi").subtitle("&7sub").times(10, 70, 20))`, clear with `sweep_pdk::clear_title(player)`, or send hotbar text with `sweep_pdk::actionbar(player, "&eHello")` (supports `"*"`, `&` codes, and HUD placeholders).
+- **Sounds:** play sounds at a player with `sweep_pdk::sound(player, Sound::new("ui.button.click").category(SoundCategory::Ui).volume(1.0).pitch(1.0))` and stop them with `sweep_pdk::stop_sound(player, None, None)` (also supports `"*"`).
+- **GUI menus:** build chest menus with `Menu::new("main", "&8Menu", 3).item(13, MenuItem::new("diamond").name("&bShop").lore(["&7x"]).glow(true).count(2))`, open with `sweep_pdk::gui_open(player, &menu)`, update slots in place with `sweep_pdk::gui_set(player, "main", &[(13, None)])`, and close with `sweep_pdk::gui_close(player, "main")`. Subscribe to `EventKind::GuiClick` and `EventKind::GuiClose`.
 
 ## Building and Installing
 

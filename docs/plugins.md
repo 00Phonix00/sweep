@@ -8,8 +8,8 @@ the operations below, and each call has a time and memory limit.
 Any language that compiles to `wasm32-unknown-unknown` works. For Rust there is a small
 kit, `sweep-pdk` (in `pdk/`), that hides the details on this page.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.3**).
-All features marked **added in 1.1**, **1.2** or **1.3** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.4**).
+All features marked **added in 1.1**, **1.2**, **1.3** or **1.4** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -117,8 +117,10 @@ file names and the **first** one that sets a field wins.
 | `plugin_message` *(added in 1.1)* | `player`, `channel`, `data` (base64 string), `from` (`"server"` or `"client"`) | none |
 | `timer` *(added in 1.1)* | `id` | none |
 | `http_response` *(added in 1.3)* | `id`, `status` (number, `0` on error), `body` (string), `error` (string or `null`) | none |
+| `gui_click` *(added in 1.4)* | `player`, `id`, `slot`, `click` (`"left"`, `"right"`, `"shift_left"`, `"shift_right"`, `"middle"`, `"number_key"`, `"offhand_swap"`, `"double"`, `"drop"`, `"drop_all"`), `key` (`0`–`8`, present only for `"number_key"`) | none |
+| `gui_close` *(added in 1.4)* | `player`, `id`, `reason` (`"player"`, `"replaced"`, or `"switch"`) | none |
 
-Notes on 1.1 events:
+Notes on events:
 
 - `chat` is **observe-only**: cancelling or modifying signed chat on the proxy breaks the
   client's signed chat chain (introduced in Minecraft 1.19) and causes kicks. Plugins that
@@ -132,6 +134,10 @@ Notes on 1.1 events:
 - `timer` is sent only to the single plugin that scheduled `id` (via `Plugins::dispatch_to`),
   provided that plugin is enabled and lists `"timer"` in `events`. Timers are tracked by
   the host, not the wasm runtime.
+- `gui_click` and `gui_close` *(added in 1.4)* are sent only to the plugin that owns the
+  open menu, provided it lists `"gui_click"` / `"gui_close"` in `events`. `gui_close` is
+  not sent on disconnect (`disconnect` covers it) or when the plugin itself calls
+  `gui_close`.
 
 ## Operations (`host_call` request)
 
@@ -161,6 +167,13 @@ Every request has an `"op"` field.
 | `{"op": "hud_settings", ...}` *(added in 1.2)* | `{"ok": true}`. See below. |
 | `{"op": "http", "url": "https://...", "method": "GET", "headers": {"k": "v"}, "body": "...", "timeout_ms": 5000}` *(added in 1.3)* | `{"id": 7}`, then an `http_response` event with that `id`. See [HTTP](#http-added-in-13). |
 | `{"op": "login_decision", "player": "<uuid or name>", "deny": "message"}` *(added in 1.3)* | `{"ok": true}` (`false` if that player has no login held by this plugin). `"deny": null` (or absent) lets them in. |
+| `{"op": "title", "player": "Notch", "title": "&aHi", "subtitle": "&7sub", "fade_in": 10, "stay": 70, "fade_out": 20}` or `"clear": true` *(added in 1.4)* | `{"ok": true, "updated": N}` (`"*"` supported). See [Titles, sounds and menus](#titles-sounds-and-menus-added-in-14). |
+| `{"op": "actionbar", "player": "Notch", "text": "&eHello"}` *(added in 1.4)* | `{"ok": true, "updated": N}` (`"*"` supported). See below. |
+| `{"op": "sound", "player": "Notch", "sound": "ui.button.click", "category": "master", "volume": 1.0, "pitch": 1.0}` *(added in 1.4)* | `{"ok": true, "updated": N}` (`"*"` supported). See below. |
+| `{"op": "stop_sound", "player": "Notch", "sound": "...", "category": "..."}` *(added in 1.4)* | `{"ok": true, "updated": N}` (`"*"` supported; `sound` and `category` are optional). See below. |
+| `{"op": "gui_open", "player": "Notch", "id": "main", "title": "&8Menu", "rows": 3, "items": [...]}` *(added in 1.4)* | `{"ok": true}` (`false` if offline; `{"error": "..."}` on invalid input, unknown item, `"*"`, or unsupported client version). See below. |
+| `{"op": "gui_set", "player": "Notch", "id": "main", "items": [...]}` *(added in 1.4)* | `{"ok": true}` (`false` if the player has no open menu with `id` owned by this plugin). See below. |
+| `{"op": "gui_close", "player": "Notch", "id": "main"}` *(added in 1.4)* | `{"ok": true}` (`false` if the player has no open menu with `id` owned by this plugin). See below. |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -300,6 +313,105 @@ a group containing every server. A server in no group only shows the backend's o
 
 Only one plugin should use each of these features: when two plugins set the same thing, the
 last call wins.
+
+## Titles, sounds and menus *(added in 1.4)*
+
+These operations send one-shot titles, action bar text, sounds, and chest-style GUI menus.
+(Boss bars already exist since API 1.2 via the [`bossbar`](#bossbar) operation.)
+
+`title`, `actionbar`, `sound`, and `stop_sound` accept either a specific player (name or
+UUID) or `"*"` to reach every player currently in play, and return
+`{"ok": true, "updated": N}` where `N` is the number of players reached (`0` or `1` for a
+single player). `title`, `subtitle`, `actionbar` `text` and the GUI `title` support `&`
+color codes and the HUD placeholders above (`%player%`, `%server%`, `%online%`, `%ping%`,
+...), rendered **once per target player at send time** with the same renderer the HUD uses.
+GUI item `name` and `lore` lines support `&` color codes only.
+
+A title or action bar sent to a named player who is still joining or changing servers (for
+example from the `connected` event) is kept and shown as soon as they are in the new world.
+Sounds sent at that moment are dropped. `"*"` only reaches players already in play.
+
+### `title` and `actionbar`
+
+```json
+{"op": "title", "player": "Notch", "title": "&aHi", "subtitle": "&7sub", "fade_in": 10, "stay": 70, "fade_out": 20}
+{"op": "title", "player": "*", "clear": true}
+{"op": "actionbar", "player": "*", "text": "&eHello, %player%!"}
+```
+
+- `title`, `subtitle`, `fade_in`, `stay`, and `fade_out` are all optional. Times are in
+  **ticks** (20 ticks = 1 second); whenever `title` or `subtitle` is given, any omitted
+  timing field defaults to `10` / `70` / `20`.
+- When only `subtitle` is provided, Sweep still sends an empty title (`""`) because
+  Minecraft clients only display a subtitle when a title packet arrives.
+- `{"op": "title", "player": "...", "clear": true}` clears and resets any active title.
+- `actionbar` shows `text` above the hotbar.
+
+### `sound` and `stop_sound`
+
+```json
+{"op": "sound", "player": "Notch", "sound": "ui.button.click", "category": "master", "volume": 1.0, "pitch": 1.0}
+{"op": "stop_sound", "player": "Notch", "sound": "ui.button.click", "category": "ui"}
+```
+
+- `sound` is required; the `minecraft:` namespace is optional (`"ui.button.click"` means
+  `"minecraft:ui.button.click"`). The sound plays at the player's own position.
+- Optional fields: `category` (default `"master"`), `volume` (`0.0`–`10.0`, default `1.0`),
+  and `pitch` (`0.5`–`2.0` clamped, default `1.0`).
+- Valid categories: `master`, `music`, `record`, `weather`, `block`, `hostile`, `neutral`,
+  `player`, `ambient`, `voice`, and `ui` (`"ui"` maps to `master` on clients below
+  Minecraft 1.21.6 / protocol 771).
+- `stop_sound` stops playing sounds for the target(s). Both `sound` and `category` are
+  optional: omit both to stop all sounds, pass `category` only to stop that category, pass
+  `sound` only to stop that sound in any category, or pass both to stop that specific
+  sound in that category.
+
+### GUI menus (`gui_open`, `gui_set`, `gui_close`)
+
+```json
+{"op": "gui_open", "player": "Notch", "id": "main", "title": "&8Menu", "rows": 3, "items": [
+  {"slot": 13, "item": "minecraft:diamond", "count": 1, "name": "&bShop", "lore": ["&7Click me"], "glow": true}
+]}
+{"op": "gui_set", "player": "Notch", "id": "main", "items": [
+  {"slot": 13, "item": "emerald", "name": "&aReady"},
+  {"slot": 4, "item": null}
+]}
+{"op": "gui_close", "player": "Notch", "id": "main"}
+```
+
+- Menu operations always target **one specific player** (`"*"` returns an error) and return
+  `{"ok": true}` or `{"ok": false}` (if the player is offline, or for `gui_set` /
+  `gui_close` if the player has no open menu with that `id` owned by this plugin).
+- `id`: the plugin's own menu identifier (string, up to 64 characters).
+- `rows`: `1`–`6` (a 9-column chest container with slots `0` through `rows * 9 - 1`).
+- Item fields: `slot` (`0..rows * 9 - 1`), `item` (with or without `"minecraft:"`; unknown
+  item names return `{"error": "unknown item '...'"}`), optional `count` (`1`–`99`, default
+  `1`), optional `name`, optional `lore` (array of strings), and optional `glow` (boolean,
+  adds an enchantment glint). Both `name` and `lore` are rendered **non-italic** by
+  default.
+- `gui_set` updates only the listed slots of an open menu in place without reopening the
+  window; `{"slot": N, "item": null}` clears a slot.
+- `gui_close` closes the open menu owned by this plugin (no `gui_close` event is emitted).
+- Opening a menu replaces any backend window or plugin GUI currently open for that player;
+  if another plugin owned the previous GUI, that plugin receives `gui_close` with reason
+  `"replaced"`.
+- **Client version support:** Minecraft 26.2 (protocol 776) does not currently have an item
+  table in Sweep, so `gui_open` returns
+  `{"error": "GUI menus are not supported for this client version"}` for 26.2 clients.
+- **Clicks and events:**
+  - Only the plugin that owns the open menu receives `gui_click` and `gui_close` events
+    for it.
+  - Clicks **never move items**: Sweep intercepts clicks on proxy menus, never forwards them
+    to the backend, and resends the menu contents (and resyncs the player inventory when
+    needed) to undo client-side item prediction.
+  - `gui_click` fires only for slots inside the menu (`0..rows * 9 - 1`). Drag actions,
+    clicks outside the window (`-999`), and clicks in the player's own inventory are not
+    reported. `click` is one of `left`, `right`, `shift_left`, `shift_right`, `middle`,
+    `number_key` (with `"key": 0..8`), `offhand_swap`, `double`, `drop`, or `drop_all`.
+  - `gui_close` `reason` is `"player"` (player closed it), `"replaced"` (a backend window or
+    another `gui_open` replaced it), or `"switch"` (server switch or configuration phase).
+    It is not emitted on disconnect (`disconnect` covers it) or on plugin-initiated
+    `gui_close`.
 
 ## Limits
 

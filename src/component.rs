@@ -131,16 +131,13 @@ impl Text {
 
     /// The component in the format the given protocol expects in play/config packets.
     pub fn encode(&self, protocol: i32) -> Vec<u8> {
-        let tag = self.to_tag(protocol);
-        if protocol >= p::V1_20_3 {
-            let mut b = vec![0x0A];
-            write_compound_payload(&mut b, &tag);
-            b
-        } else {
-            let mut w = Writer::new();
-            w.string(&to_json(&tag).to_string());
-            w.0
-        }
+        encode_tag(&self.to_tag(protocol), protocol)
+    }
+
+    /// Same as [`Self::encode`], but sets `"italic": false` on the root compound
+    /// (used for GUI item names and lore so Minecraft does not italicize them).
+    pub fn encode_non_italic(&self, protocol: i32) -> Vec<u8> {
+        encode_tag(&self.to_tag_inner(protocol, true), protocol)
     }
 
     /// JSON text, as used by login-phase disconnects and the server list.
@@ -148,14 +145,42 @@ impl Text {
         to_json(&self.to_tag(protocol)).to_string()
     }
 
+    /// JSON text with `"italic": false` on the root compound.
+    pub fn to_json_non_italic(&self, protocol: i32) -> String {
+        to_json(&self.to_tag_inner(protocol, true)).to_string()
+    }
+
     fn to_tag(&self, protocol: i32) -> Tag {
+        self.to_tag_inner(protocol, false)
+    }
+
+    fn to_tag_inner(&self, protocol: i32, non_italic: bool) -> Tag {
         let mut root = vec![("text", Tag::Str(String::new()))];
+        if non_italic {
+            root.push(("italic", Tag::Bool(false)));
+        }
         if !self.0.is_empty() {
             let extra = self.0.iter().map(|part| part_tag(part, protocol)).collect();
             root.push(("extra", Tag::List(extra)));
         }
         Tag::Compound(root)
     }
+}
+
+fn encode_tag(tag: &Tag, protocol: i32) -> Vec<u8> {
+    if protocol >= p::V1_20_3 {
+        encode_nbt_compound(tag)
+    } else {
+        let mut w = Writer::new();
+        w.string(&to_json(tag).to_string());
+        w.0
+    }
+}
+
+pub(crate) fn encode_nbt_compound(tag: &Tag) -> Vec<u8> {
+    let mut b = vec![0x0A];
+    write_compound_payload(&mut b, tag);
+    b
 }
 
 fn part_tag(part: &Part, protocol: i32) -> Tag {
@@ -215,12 +240,15 @@ fn part_tag(part: &Part, protocol: i32) -> Tag {
 }
 
 /// A tiny tree that encodes to both JSON and NBT.
-enum Tag {
+pub(crate) enum Tag {
     Str(String),
     Bool(bool),
+    Int(i32),
     Compound(Vec<(&'static str, Tag)>),
     /// A list of compounds.
     List(Vec<Tag>),
+    /// A list of strings.
+    StrList(Vec<String>),
     RawCompound(Vec<u8>),
     Json(serde_json::Value),
 }
@@ -230,6 +258,7 @@ fn to_json(tag: &Tag) -> serde_json::Value {
     match tag {
         Tag::Str(s) => Value::String(s.clone()),
         Tag::Bool(b) => Value::Bool(*b),
+        Tag::Int(n) => Value::Number((*n).into()),
         Tag::Compound(entries) => Value::Object(
             entries
                 .iter()
@@ -237,6 +266,7 @@ fn to_json(tag: &Tag) -> serde_json::Value {
                 .collect(),
         ),
         Tag::List(items) => Value::Array(items.iter().map(to_json).collect()),
+        Tag::StrList(items) => Value::Array(items.iter().cloned().map(Value::String).collect()),
         Tag::Json(v) => v.clone(),
         Tag::RawCompound(_) => Value::String(String::new()), // never mixed with JSON output
     }
@@ -264,6 +294,11 @@ fn write_compound_payload(b: &mut Vec<u8>, tag: &Tag) {
                         nbt_str(b, k);
                         b.push(*x as u8);
                     }
+                    Tag::Int(x) => {
+                        b.push(0x03);
+                        nbt_str(b, k);
+                        b.extend_from_slice(&x.to_be_bytes());
+                    }
                     Tag::Compound(_) | Tag::RawCompound(_) => {
                         b.push(0x0A);
                         nbt_str(b, k);
@@ -276,6 +311,15 @@ fn write_compound_payload(b: &mut Vec<u8>, tag: &Tag) {
                         b.extend_from_slice(&(items.len() as i32).to_be_bytes());
                         for item in items {
                             write_compound_payload(b, item);
+                        }
+                    }
+                    Tag::StrList(items) => {
+                        b.push(0x09);
+                        nbt_str(b, k);
+                        b.push(0x08);
+                        b.extend_from_slice(&(items.len() as i32).to_be_bytes());
+                        for item in items {
+                            nbt_str(b, item);
                         }
                     }
                     Tag::Json(_) => {}
@@ -397,5 +441,36 @@ mod tests {
             }
             _ => panic!("unexpected tag {t}"),
         }
+    }
+
+    #[test]
+    fn non_italic_sets_root_flag_without_changing_normal() {
+        let t = Text::new().push("Shop", color::ACCENT);
+
+        let normal: serde_json::Value = serde_json::from_str(&t.to_json(p::V1_21)).unwrap();
+        assert!(normal.get("italic").is_none());
+
+        let non_it: serde_json::Value =
+            serde_json::from_str(&t.to_json_non_italic(p::V1_21)).unwrap();
+        assert_eq!(non_it["italic"], serde_json::Value::Bool(false));
+        assert_eq!(non_it["extra"][0]["text"], "Shop");
+
+        // Pre-1.20.3: VarInt-prefixed JSON string with italic:false.
+        let legacy = t.encode_non_italic(p::V1_20_2);
+        let legacy_json = Reader::new(&legacy).string(4096).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(v["italic"], serde_json::Value::Bool(false));
+
+        // 1.20.3+: network NBT root compound containing TAG_Byte("italic") = 0.
+        let nbt = t.encode_non_italic(p::V1_20_3);
+        assert_eq!(nbt[0], 0x0A);
+        assert_eq!(skip_compound(&nbt[1..]), nbt.len() - 1);
+        let needle = [0x01u8, 0x00, 0x06, b'i', b't', b'a', b'l', b'i', b'c', 0x00];
+        assert!(nbt.windows(needle.len()).any(|w| w == needle));
+        assert!(
+            !t.encode(p::V1_20_3)
+                .windows(needle.len())
+                .any(|w| w == needle)
+        );
     }
 }

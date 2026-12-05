@@ -50,6 +50,15 @@ mod id {
     pub const PLAY_ENTITY_DESTROY: i32 = 0x4B;
     pub const PLAY_POSITION: i32 = 0x46;
     pub const PLAY_SB_TELEPORT_CONFIRM: i32 = 0x00;
+    pub const PLAY_TITLE_TEXT: i32 = 0x70;
+    pub const PLAY_SUBTITLE: i32 = 0x6E;
+    pub const PLAY_ACTION_BAR: i32 = 0x55;
+    pub const PLAY_ENTITY_SOUND: i32 = 0x72;
+    pub const PLAY_OPEN_SCREEN: i32 = 0x39;
+    pub const PLAY_CONTAINER_CONTENT: i32 = 0x12;
+    pub const PLAY_CONTAINER_CLOSE: i32 = 0x11;
+    pub const PLAY_SB_CONTAINER_CLICK: i32 = 0x11;
+    pub const PLAY_SB_CONTAINER_CLOSE: i32 = 0x12;
 }
 
 /// Pulls every `text` string out of an NBT text component.
@@ -204,6 +213,25 @@ async fn main() -> Result<()> {
                             }
                             log(format!("SUGGESTIONS start={start} len={len} count={n} first={names:?}"));
                         }
+                        id::PLAY_TITLE_TEXT => log(format!("TITLE: {}", nbt_text(&p.data))),
+                        id::PLAY_SUBTITLE => log(format!("SUBTITLE: {}", nbt_text(&p.data))),
+                        id::PLAY_ACTION_BAR => log(format!("ACTIONBAR: {}", nbt_text(&p.data))),
+                        id::PLAY_ENTITY_SOUND => {
+                            let mut r = p.reader();
+                            let name = if r.varint()? == 0 { r.string(256)? } else { "<registry id>".into() };
+                            log(format!("SOUND: {name}"));
+                        }
+                        id::PLAY_OPEN_SCREEN => {
+                            let mut r = p.reader();
+                            let (wid, kind) = (r.varint()?, r.varint()?);
+                            log(format!("OPEN SCREEN window {wid} type {kind}: {}", nbt_text(r.remaining())));
+                        }
+                        id::PLAY_CONTAINER_CONTENT => {
+                            let mut r = p.reader();
+                            let (wid, state, n) = (r.varint()?, r.varint()?, r.varint()?);
+                            if wid != 0 { log(format!("CONTAINER CONTENT window {wid} state {state} slots {n} ({} bytes)", p.data.len())); }
+                        }
+                        id::PLAY_CONTAINER_CLOSE => log(format!("CONTAINER CLOSE window {}", p.reader().varint()?)),
                         id::PLAY_SYSTEM_CHAT => log(format!("CHAT: {}", nbt_text(&p.data))),
                         id::PLAY_START_CONFIG => {
                             writer.write(&Packet::new(id::PLAY_SB_CONFIG_ACK, vec![])).await?;
@@ -225,6 +253,21 @@ async fn main() -> Result<()> {
                     let mut w = Writer::new();
                     w.varint(1).string(text);
                     writer.write(&w.packet(id::PLAY_SB_SUGGEST)).await?;
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                } else if let Some(spec) = s.strip_prefix("click:") {
+                    // click:<slot>[:<mode>:<button>] on the proxy menu window (127).
+                    let v: Vec<i32> = spec.split(':').map(|x| x.parse()).collect::<Result<_, _>>()?;
+                    let (slot, mode, button) = (v[0], v.get(1).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0));
+                    log(format!("> click slot {slot} mode {mode} button {button}"));
+                    let mut w = Writer::new();
+                    w.varint(127).varint(0).bytes(&(slot as i16).to_be_bytes()).bytes(&[button as u8]).varint(mode).varint(0).bytes(&[0]);
+                    writer.write(&w.packet(id::PLAY_SB_CONTAINER_CLICK)).await?;
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                } else if s == "close" {
+                    log("> close menu".into());
+                    let mut w = Writer::new();
+                    w.varint(127);
+                    writer.write(&w.packet(id::PLAY_SB_CONTAINER_CLOSE)).await?;
                     next = tokio::time::Instant::now() + Duration::from_secs(1);
                 } else if let Some(cmd) = s.strip_prefix('/') {
                     log(format!("> /{cmd}"));

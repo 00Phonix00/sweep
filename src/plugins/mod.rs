@@ -113,6 +113,23 @@ pub enum Event {
         body: String,
         error: Option<String>,
     },
+    /// Click inside a plugin-owned GUI menu (added in 1.4).
+    /// Route with [`Plugins::dispatch_to`].
+    GuiClick {
+        player: Value,
+        id: String,
+        slot: i32,
+        click: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<u8>,
+    },
+    /// Plugin-owned GUI menu closed (added in 1.4).
+    /// Route with [`Plugins::dispatch_to`].
+    GuiClose {
+        player: Value,
+        id: String,
+        reason: String,
+    },
 }
 
 /// Merged plugin responses: each field holds the first value any plugin set.
@@ -264,10 +281,16 @@ impl Plugins {
     /// Sends `event` to every enabled plugin subscribed to it, in load order, and merges
     /// their responses (first value set for each field wins). `Command` and
     /// `TabComplete` events go only to the plugin owning that command; `PluginMessage`
-    /// goes only to plugins that declared that channel. `Timer` and `HttpResponse` events
-    /// are plugin-owned and must be sent with [`Plugins::dispatch_to`].
+    /// goes only to plugins that declared that channel. `Timer`, `HttpResponse`, `GuiClick`,
+    /// and `GuiClose` events are plugin-owned and must be sent with [`Plugins::dispatch_to`].
     pub fn dispatch(&self, event: &Event, host: &dyn Host) -> Response {
-        if matches!(event, Event::Timer { .. } | Event::HttpResponse { .. }) {
+        if matches!(
+            event,
+            Event::Timer { .. }
+                | Event::HttpResponse { .. }
+                | Event::GuiClick { .. }
+                | Event::GuiClose { .. }
+        ) {
             tracing::warn!(
                 "plugin-owned event `{}` must be dispatched with Plugins::dispatch_to",
                 event_meta(event).name
@@ -432,6 +455,16 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
         },
         Event::HttpResponse { .. } => EventMeta {
             name: "http_response",
+            command: None,
+            channel: None,
+        },
+        Event::GuiClick { .. } => EventMeta {
+            name: "gui_click",
+            command: None,
+            channel: None,
+        },
+        Event::GuiClose { .. } => EventMeta {
+            name: "gui_close",
             command: None,
             channel: None,
         },
@@ -824,6 +857,44 @@ mod tests {
             })
             .unwrap(),
             json!({"event": "timer", "id": "announce"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::GuiClick {
+                player: player.clone(),
+                id: "main".into(),
+                slot: 13,
+                click: "left".into(),
+                key: None,
+            })
+            .unwrap(),
+            json!({"event": "gui_click", "player": player, "id": "main", "slot": 13, "click": "left"})
+        );
+        assert_eq!(
+            serde_json::to_value(Event::GuiClick {
+                player: player.clone(),
+                id: "main".into(),
+                slot: 4,
+                click: "number_key".into(),
+                key: Some(2),
+            })
+            .unwrap(),
+            json!({
+                "event": "gui_click",
+                "player": player,
+                "id": "main",
+                "slot": 4,
+                "click": "number_key",
+                "key": 2
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Event::GuiClose {
+                player: player.clone(),
+                id: "main".into(),
+                reason: "player".into(),
+            })
+            .unwrap(),
+            json!({"event": "gui_close", "player": player, "id": "main", "reason": "player"})
         );
     }
 
@@ -1901,5 +1972,46 @@ mod tests {
             holds,
             vec![("first".to_string(), 1500), ("second".to_string(), 3000)]
         );
+    }
+
+    #[test]
+    fn dispatch_to_routes_gui_events_only_to_owning_plugin() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let p_a = echo_event_wat(
+            r#"{"abi":1,"name":"alpha","version":"1.4","events":["gui_click","gui_close"]}"#,
+        );
+        let p_b = echo_event_wat(
+            r#"{"abi":1,"name":"beta","version":"1.4","events":["gui_click","gui_close"]}"#,
+        );
+        plugins.load_bytes("01_alpha.wasm", &p_a, &host).unwrap();
+        plugins.load_bytes("02_beta.wasm", &p_b, &host).unwrap();
+
+        let click_ev = Event::GuiClick {
+            player: json!({"name": "Steve"}),
+            id: "shop".into(),
+            slot: 10,
+            click: "left".into(),
+            key: None,
+        };
+        let close_ev = Event::GuiClose {
+            player: json!({"name": "Steve"}),
+            id: "shop".into(),
+            reason: "player".into(),
+        };
+
+        // dispatch() must never broadcast GuiClick or GuiClose.
+        let _ = plugins.dispatch(&click_ev, &host);
+        let _ = plugins.dispatch(&close_ev, &host);
+        assert!(host.recorded().is_empty());
+
+        let _ = plugins.dispatch_to("alpha", &click_ev, &host);
+        let _ = plugins.dispatch_to("alpha", &close_ev, &host);
+        let recorded = host.recorded();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "alpha");
+        assert_eq!(recorded[0].1, serde_json::to_value(&click_ev).unwrap());
+        assert_eq!(recorded[1].0, "alpha");
+        assert_eq!(recorded[1].1, serde_json::to_value(&close_ev).unwrap());
     }
 }

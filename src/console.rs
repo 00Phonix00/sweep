@@ -15,6 +15,7 @@ use crate::session::{Control, Proxy};
 pub enum Outcome {
     Lines(Vec<String>),
     Stop,
+    Restart,
 }
 
 /// Runs one console command line. Pure enough to unit test (no stdin).
@@ -39,6 +40,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             "plugin <...>                list, load, reload, or unload plugins".into(),
             "plugins                     list loaded plugins".into(),
             "reload                      reload sweep.toml".into(),
+            "restart                     restart the proxy without dropping clients (Unix)".into(),
             "stop                        shut down the proxy".into(),
         ]),
         "list" => Outcome::Lines(cmd_list(proxy)),
@@ -56,6 +58,16 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
         }
         "plugins" => Outcome::Lines(cmd_plugins(proxy)),
         "reload" => Outcome::Lines(cmd_reload(proxy)),
+        "restart" => {
+            #[cfg(unix)]
+            {
+                Outcome::Restart
+            }
+            #[cfg(not(unix))]
+            {
+                Outcome::Lines(vec!["restart is only supported on Linux and macOS".into()])
+            }
+        }
         "stop" | "end" | "shutdown" => Outcome::Stop,
         _ => {
             if let Some(cmd) = proxy
@@ -223,6 +235,13 @@ pub async fn run(proxy: Arc<Proxy>) {
                 }
             }
             Outcome::Stop => shutdown(&proxy).await,
+            Outcome::Restart => {
+                if proxy.request_restart() {
+                    println!("restarting...");
+                } else {
+                    println!("restart is already in progress or unavailable");
+                }
+            }
         }
     }
 }

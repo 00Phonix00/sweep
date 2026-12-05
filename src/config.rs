@@ -56,6 +56,9 @@ pub struct Config {
     /// Answer the BungeeCord plugin messaging channel for backend plugins.
     #[serde(default = "yes")]
     pub bungee_plugin_channel: bool,
+    /// Accept clients transferred from another proxy or a restarting Sweep instance (1.20.5+).
+    #[serde(default = "yes")]
+    pub accept_transfers: bool,
     /// Login protection.
     #[serde(default)]
     pub limits: crate::limits::LimitsConfig,
@@ -121,6 +124,9 @@ proxy_protocol = false
 # Answer the BungeeCord plugin messaging channel, used by server selector and hub
 # plugins on the backends (Connect, PlayerCount, GetServers, ...).
 bungee_plugin_channel = true
+
+# Accept clients transferred from another proxy or a restarting Sweep instance (1.20.5+).
+accept_transfers = true
 
 # Folder with .wasm plugins (see docs/plugins.md), relative to this file.
 plugins_dir = "plugins"
@@ -298,6 +304,7 @@ mod tests {
         assert_eq!(cfg.servers.len(), 2);
         assert!(cfg.forced_hosts.is_empty());
         assert!(!cfg.proxy_protocol);
+        assert!(cfg.accept_transfers);
     }
 
     #[test]

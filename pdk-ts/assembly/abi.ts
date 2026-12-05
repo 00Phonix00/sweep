@@ -4,7 +4,7 @@ import { Json, JsonValue } from "./json";
 export const ABI_VERSION: u32 = 1;
 
 /** Plugin API version implemented by this PDK. */
-export const API_VERSION: string = "1.7";
+export const API_VERSION: string = "1.8";
 
 /** Log severity levels matching Sweep's `sweep.log` import. */
 export enum LogLevel {

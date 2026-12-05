@@ -5,7 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import asc from "assemblyscript/asc";
 
-import { instantiateSweepPlugin } from "./helpers.mjs";
+import { instantiateSweepPlugin } from "@sweep/pdk/testing";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PDK_ROOT = path.resolve(__dirname, "..");
@@ -73,8 +73,11 @@ import {
   BarStyle,
   BedrockInfo,
   BossBarUpdate,
+  ClickAction,
   ClickType,
   Command,
+  DisableReason,
+  EnableReason,
   Event,
   EventKind,
   GuiSlotUpdate,
@@ -100,18 +103,21 @@ import {
   Sound,
   SoundCategory,
   TabUpdate,
+  TextComponent,
   Title,
   actionbar,
   base64Decode,
   base64Encode,
   bossbar,
   broadcast,
+  broadcastComponent,
   cancel,
   clearTitle,
   config,
   console as sweepConsole,
   dataDelete,
   dataGet,
+  dataKeys,
   dataSet,
   debug,
   error,
@@ -127,6 +133,8 @@ import {
   lastError,
   loginDecision,
   message,
+  messageComponent,
+  messageComponentWith,
   messagePermission,
   messageServer,
   messageWith,
@@ -135,6 +143,10 @@ import {
   npcList,
   npcRemove,
   npcUpdate,
+  permUserGroupAdd,
+  permUserGroupRemove,
+  permUserSet,
+  permUserUnset,
   player,
   playerPosition,
   players,
@@ -180,12 +192,16 @@ export function manifest(): Manifest {
       EventKind.ServerList,
       EventKind.NpcClick,
       EventKind.Enable,
+      EventKind.Disable,
+      EventKind.ServerStatus,
+      EventKind.PlayerCommand,
     ])
-    .command(new Command("cmd"))
+    .command(new Command("cmd").alias("c").aliases(["cc"]))
     .channel("test:chan")
     .console(true)
     .http(["example.com"])
-    .limbo(true);
+    .limbo(true)
+    .permissions(true);
 }
 
 export function onEvent(e: Event): Response | null {
@@ -235,8 +251,36 @@ export function onEvent(e: Event): Response | null {
       const side = e.npcClick == NpcClick.Right ? "R" : "L";
       return Response.reply(e.id + ":" + side + ":" + (e.sneaking ? "1" : "0"));
     }
-    case EventKind.Enable:
-      return Response.reply("enable:" + e.reason + ":" + API_VERSION);
+    case EventKind.Enable: {
+      const code =
+        e.enableReason == EnableReason.Startup
+          ? "S"
+          : e.enableReason == EnableReason.Load
+          ? "L"
+          : e.enableReason == EnableReason.Reload
+          ? "R"
+          : "U";
+      return Response.reply("enable:" + e.reason + ":" + code + ":" + API_VERSION);
+    }
+    case EventKind.Disable: {
+      const code =
+        e.disableReason == DisableReason.Unload
+          ? "U"
+          : e.disableReason == DisableReason.Reload
+          ? "R"
+          : e.disableReason == DisableReason.Shutdown
+          ? "S"
+          : "?";
+      return Response.reply("disable:" + e.reason + ":" + code);
+    }
+    case EventKind.ServerStatus:
+      return Response.reply(
+        "status:" + e.server + ":" + (e.online ? "1" : "0") + ":" + e.players.toString()
+      );
+    case EventKind.PlayerCommand:
+      return e.command == "blocked"
+        ? Response.cancel("&cBlocked")
+        : Response.reply("pcmd=" + e.command + ":" + e.args.join(","));
     case EventKind.HttpResponse:
       return Response.reply(
         e.httpId.toString() + ":" + e.status.toString() + ":" + e.body + ":" + (e.error !== null ? e.error! : "ok")
@@ -349,6 +393,25 @@ export function testAllHostCalls(): bool {
   if (!dataGet("missing").isNull()) return false;
   if (!dataSet("k", JsonValue.object().setI32("n", 7))) return false;
   if (!dataDelete("k")) return false;
+  const allKeys = dataKeys();
+  if (allKeys.length != 2 || allKeys[0] != "a" || allKeys[1] != "user:1") return false;
+  const userKeys = dataKeys("user:");
+  if (userKeys.length != 1 || userKeys[0] != "user:1") return false;
+
+  const comp = TextComponent.text("[Click]")
+    .color("#55FF55")
+    .bold(true)
+    .click(ClickAction.RunCommand, "/hub")
+    .hoverText("&7Go home")
+    .extra(TextComponent.text(" now").italic(true));
+  if (!messageComponent("Notch", comp)) return false;
+  if (!broadcastComponent(comp)) return false;
+  if (messageComponentWith(comp, new MessageFilter().server("lobby")) != 2) return false;
+
+  if (!permUserSet("Notch", "vip.fly", true, "lobby", 3600)) return false;
+  if (!permUserUnset("Notch", "vip.fly", "lobby")) return false;
+  if (!permUserGroupAdd("Notch", "vip", null, 86400)) return false;
+  if (!permUserGroupRemove("Notch", "vip")) return false;
 
   if (!scheduleEvery("t1", 5)) return false;
   if (!scheduleAfter("t2", 10)) return false;
@@ -522,6 +585,8 @@ test("PDK parses all Event variants and builds all Response variants", async () 
   const manifest = plugin.sweepInit();
   assert.equal(manifest.console, true);
   assert.equal(manifest.limbo, true);
+  assert.equal(manifest.permissions, true);
+  assert.deepEqual(manifest.commands, [{ name: "cmd", aliases: ["c", "cc"] }]);
   assert.deepEqual(manifest.channels, ["test:chan"]);
   assert.deepEqual(manifest.http, ["example.com"]);
 
@@ -605,12 +670,41 @@ test("PDK parses all Event variants and builds all Response variants", async () 
     { reply: "guide:R:1" }
   );
   assert.ok(manifest.events.includes("enable"));
-  for (const reason of ["startup", "load", "reload"]) {
+  for (const [reason, code] of [
+    ["startup", "S"],
+    ["load", "L"],
+    ["reload", "R"],
+    ["other", "U"],
+  ]) {
     assert.deepEqual(
       plugin.sweepEvent({ event: "enable", reason }),
-      { reply: `enable:${reason}:1.7` }
+      { reply: `enable:${reason}:${code}:1.8` }
     );
   }
+  assert.ok(manifest.events.includes("disable"));
+  for (const [reason, code] of [
+    ["unload", "U"],
+    ["reload", "R"],
+    ["shutdown", "S"],
+    ["other", "?"],
+  ]) {
+    assert.deepEqual(
+      plugin.sweepEvent({ event: "disable", reason }),
+      { reply: `disable:${reason}:${code}` }
+    );
+  }
+  assert.deepEqual(
+    plugin.sweepEvent({ event: "server_status", server: "survival", online: true, players: 9 }),
+    { reply: "status:survival:1:9" }
+  );
+  assert.deepEqual(
+    plugin.sweepEvent({ event: "player_command", player: playerJson, command: "msg", args: ["Alex", "hi"] }),
+    { reply: "pcmd=msg:Alex,hi" }
+  );
+  assert.deepEqual(
+    plugin.sweepEvent({ event: "player_command", player: playerJson, command: "blocked", args: [] }),
+    { cancel: "&cBlocked" }
+  );
   assert.deepEqual(
     plugin.sweepEvent({ event: "http_response", id: 7, status: 200, body: "ok", error: null }),
     { reply: "7:200:ok:ok" }
@@ -696,6 +790,11 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
         return true;
       case "data_get":
         return null;
+      case "data_keys":
+        return req.prefix === "user:" ? ["user:1"] : ["a", "user:1"];
+      case "perm_user_unset":
+      case "perm_user_group_remove":
+        return { ok: true, removed: true };
       case "proxy":
         return { online: 12, max: 500, version: "0.3.0" };
       case "time":
@@ -810,6 +909,48 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
     player: "Notch",
     host: "play.other.net",
     port: 25565,
+  });
+  assert.deepEqual(byOp.get("data_keys"), [
+    { op: "data_keys" },
+    { op: "data_keys", prefix: "user:" },
+  ]);
+  const componentMsgs = byOp.get("message").filter((m) => m.component !== undefined);
+  assert.deepEqual(componentMsgs[0], {
+    op: "message",
+    player: "Notch",
+    component: {
+      text: "[Click]",
+      color: "#55FF55",
+      bold: true,
+      click: { action: "run_command", value: "/hub" },
+      hover: "&7Go home",
+      extra: [{ text: " now", italic: true }],
+    },
+  });
+  assert.deepEqual(byOp.get("perm_user_set")[0], {
+    op: "perm_user_set",
+    player: "Notch",
+    permission: "vip.fly",
+    value: true,
+    server: "lobby",
+    expiry_secs: 3600,
+  });
+  assert.deepEqual(byOp.get("perm_user_unset")[0], {
+    op: "perm_user_unset",
+    player: "Notch",
+    permission: "vip.fly",
+    server: "lobby",
+  });
+  assert.deepEqual(byOp.get("perm_user_group_add")[0], {
+    op: "perm_user_group_add",
+    player: "Notch",
+    group: "vip",
+    expiry_secs: 86400,
+  });
+  assert.deepEqual(byOp.get("perm_user_group_remove")[0], {
+    op: "perm_user_group_remove",
+    player: "Notch",
+    group: "vip",
   });
   assert.deepEqual(byOp.get("custom_ping")[0], { op: "custom_ping" });
 });

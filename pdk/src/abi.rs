@@ -10,7 +10,7 @@ use serde_json::Value;
 pub const ABI_VERSION: u32 = 1;
 
 /// Plugin API version implemented by this PDK.
-pub const API_VERSION: &str = "1.7";
+pub const API_VERSION: &str = "1.8";
 
 /// Errors returned by `sweep-pdk` host calls and serialization helpers.
 #[derive(Debug)]
@@ -70,16 +70,6 @@ unsafe extern "C" {
     fn raw_host_call(ptr: i32, len: i32) -> i64;
     #[link_name = "log"]
     fn raw_log(level: i32, ptr: i32, len: i32);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn raw_host_call(_ptr: i32, _len: i32) -> i64 {
-    panic!("sweep::host_call is only available on wasm32 targets")
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn raw_log(_level: i32, _ptr: i32, _len: i32) {
-    // No-op on non-wasm targets so unit tests can exercise error paths cleanly.
 }
 
 /// Packs `(ptr, len)` into the ABI's `i64` representation `(ptr << 32) | len`.
@@ -157,6 +147,10 @@ pub extern "C" fn sweep_free(ptr: i32, len: i32) {
 ///
 /// A `0` return from the host is mapped to `Value::Null`. Any non-zero response
 /// buffer allocated by the host is freed via `sweep_free`.
+///
+/// On non-`wasm32` targets, delegates to the thread-local [`crate::testing::MockHost`]
+/// when active (panicking if called outside `MockHost::run`).
+#[cfg(target_arch = "wasm32")]
 pub fn host_call(request: &Value) -> Result<Value, Error> {
     let payload = serde_json::to_vec(request)?;
     // SAFETY: `payload` stays alive for the duration of the synchronous host call.
@@ -174,10 +168,29 @@ pub fn host_call(request: &Value) -> Result<Value, Error> {
     Ok(parsed?)
 }
 
+/// Invokes Sweep's `host_call` import with a JSON request and parses the JSON response.
+///
+/// On non-`wasm32` targets, delegates to the thread-local [`crate::testing::MockHost`]
+/// when active (panicking if called outside `MockHost::run`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_call(request: &Value) -> Result<Value, Error> {
+    crate::testing::dispatch_host_call(request)
+}
+
 /// Sends a UTF-8 log message to Sweep at `level`.
+#[cfg(target_arch = "wasm32")]
 pub fn log(level: LogLevel, message: &str) {
     // SAFETY: `message` stays valid for the duration of the synchronous host call.
     unsafe {
         raw_log(level as i32, message.as_ptr() as i32, message.len() as i32);
     }
+}
+
+/// Sends a UTF-8 log message to Sweep at `level`.
+///
+/// On non-`wasm32` targets, records into the active [`crate::testing::MockHost`] if one
+/// is installed on the current thread (no-op otherwise).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn log(level: LogLevel, message: &str) {
+    crate::testing::record_log(level, message);
 }

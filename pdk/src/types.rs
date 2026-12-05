@@ -89,6 +89,9 @@ pub enum EventKind {
     ServerList,
     NpcClick,
     Enable,
+    Disable,
+    ServerStatus,
+    PlayerCommand,
 }
 
 impl EventKind {
@@ -112,6 +115,9 @@ impl EventKind {
             EventKind::ServerList => "server_list",
             EventKind::NpcClick => "npc_click",
             EventKind::Enable => "enable",
+            EventKind::Disable => "disable",
+            EventKind::ServerStatus => "server_status",
+            EventKind::PlayerCommand => "player_command",
         }
     }
 }
@@ -130,15 +136,19 @@ pub struct Command {
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
+    /// Optional command aliases routed to this command's canonical name (added in 1.8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 impl Command {
-    /// Creates a command specification with no description or permission requirement.
+    /// Creates a command specification with no description, permission, or aliases.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             description: String::new(),
             permission: None,
+            aliases: Vec::new(),
         }
     }
 
@@ -151,6 +161,22 @@ impl Command {
     /// Requires `permission` before Sweep dispatches this command for an in-game player.
     pub fn permission(mut self, permission: impl Into<String>) -> Self {
         self.permission = Some(permission.into());
+        self
+    }
+
+    /// Adds a single alias for this command (added in 1.8).
+    pub fn alias(mut self, alias: impl Into<String>) -> Self {
+        self.aliases.push(alias.into());
+        self
+    }
+
+    /// Adds multiple aliases for this command (added in 1.8).
+    pub fn aliases<I, S>(mut self, aliases: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.aliases.extend(aliases.into_iter().map(Into::into));
         self
     }
 }
@@ -177,6 +203,9 @@ pub struct Manifest {
     pub http: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub limbo: bool,
+    /// Grants permission to call `perm_user_*` mutation host ops (added in 1.8).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub permissions: bool,
 }
 
 impl Manifest {
@@ -192,6 +221,7 @@ impl Manifest {
             console: false,
             http: Vec::new(),
             limbo: false,
+            permissions: false,
         }
     }
 
@@ -263,6 +293,12 @@ impl Manifest {
         self.limbo = enabled;
         self
     }
+
+    /// Grants or denies permission to call `perm_user_*` mutation host ops (added in 1.8).
+    pub fn permissions(mut self, allowed: bool) -> Self {
+        self.permissions = allowed;
+        self
+    }
 }
 
 /// Click type reported in [`Event::GuiClick`] (added in 1.4).
@@ -296,6 +332,15 @@ pub enum EnableReason {
     Startup,
     Load,
     Reload,
+}
+
+/// Reason an [`Event::Disable`] fired (added in 1.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisableReason {
+    Unload,
+    Reload,
+    Shutdown,
 }
 
 /// Events dispatched from Sweep into `sweep_event`.
@@ -396,6 +441,22 @@ pub enum Event {
     /// Delivered once when the plugin becomes active on the proxy (added in 1.7).
     Enable {
         reason: EnableReason,
+    },
+    /// Delivered right before unloading/reloading a plugin or shutting down the proxy (added in 1.8).
+    Disable {
+        reason: DisableReason,
+    },
+    /// Delivered when a backend server transitions between online and offline (added in 1.8).
+    ServerStatus {
+        server: String,
+        online: bool,
+        players: u32,
+    },
+    /// Fired for non-proxy/backend commands before forwarding to the backend (added in 1.8; cancellable).
+    PlayerCommand {
+        player: Player,
+        command: String,
+        args: Vec<String>,
     },
 }
 

@@ -131,6 +131,9 @@ export enum EventKind {
   ServerList = 14,
   NpcClick = 15,
   Enable = 16,
+  Disable = 17,
+  ServerStatus = 18,
+  PlayerCommand = 19,
   Unknown = 255,
 }
 
@@ -170,6 +173,12 @@ export function eventKindToString(kind: EventKind): string {
       return "npc_click";
     case EventKind.Enable:
       return "enable";
+    case EventKind.Disable:
+      return "disable";
+    case EventKind.ServerStatus:
+      return "server_status";
+    case EventKind.PlayerCommand:
+      return "player_command";
     default:
       return "unknown";
   }
@@ -193,6 +202,9 @@ export function parseEventKind(name: string): EventKind {
   if (name == "server_list") return EventKind.ServerList;
   if (name == "npc_click") return EventKind.NpcClick;
   if (name == "enable") return EventKind.Enable;
+  if (name == "disable") return EventKind.Disable;
+  if (name == "server_status") return EventKind.ServerStatus;
+  if (name == "player_command") return EventKind.PlayerCommand;
   return EventKind.Unknown;
 }
 
@@ -201,6 +213,7 @@ export class Command {
   readonly name: string;
   private _description: string = "";
   private _permission: string | null = null;
+  private _aliases: Array<string> = [];
 
   constructor(name: string) {
     this.name = name;
@@ -216,6 +229,20 @@ export class Command {
     return this;
   }
 
+  /** Adds a single alias routed to this command's canonical name (added in 1.8). */
+  alias(alias: string): Command {
+    this._aliases.push(alias);
+    return this;
+  }
+
+  /** Adds multiple aliases routed to this command's canonical name (added in 1.8). */
+  aliases(aliases: Array<string>): Command {
+    for (let i = 0; i < aliases.length; i++) {
+      this._aliases.push(aliases[i]);
+    }
+    return this;
+  }
+
   toJson(): JsonValue {
     const obj = JsonValue.object().setString("name", this.name);
     if (this._description.length > 0) {
@@ -224,6 +251,9 @@ export class Command {
     const perm = this._permission;
     if (perm !== null) {
       obj.setString("permission", perm);
+    }
+    if (this._aliases.length > 0) {
+      obj.set("aliases", JsonValue.stringArray(this._aliases));
     }
     return obj;
   }
@@ -240,6 +270,7 @@ export class Manifest {
   private _console: bool = false;
   private _http: Array<string> = [];
   private _limbo: bool = false;
+  private _permissions: bool = false;
 
   constructor(name: string, version: string) {
     this.name = name;
@@ -310,6 +341,12 @@ export class Manifest {
     return this;
   }
 
+  /** Grants permission to invoke `perm_user_*` mutation host ops (added in 1.8). */
+  permissions(allowed: bool = true): Manifest {
+    this._permissions = allowed;
+    return this;
+  }
+
   toJson(): JsonValue {
     const cmdArr = JsonValue.array();
     for (let i = 0; i < this._commands.length; i++) {
@@ -332,6 +369,9 @@ export class Manifest {
     }
     if (this._limbo) {
       obj.setBool("limbo", true);
+    }
+    if (this._permissions) {
+      obj.setBool("permissions", true);
     }
     return obj;
   }
@@ -379,6 +419,36 @@ export function parseNpcClick(wire: string): NpcClick {
   return NpcClick.Unknown;
 }
 
+/** Reason an `enable` event fired (added in 1.7). */
+export enum EnableReason {
+  Startup = 0,
+  Load = 1,
+  Reload = 2,
+  Unknown = 255,
+}
+
+export function parseEnableReason(wire: string): EnableReason {
+  if (wire == "startup") return EnableReason.Startup;
+  if (wire == "load") return EnableReason.Load;
+  if (wire == "reload") return EnableReason.Reload;
+  return EnableReason.Unknown;
+}
+
+/** Reason a `disable` event fired (added in 1.8). */
+export enum DisableReason {
+  Unload = 0,
+  Reload = 1,
+  Shutdown = 2,
+  Unknown = 255,
+}
+
+export function parseDisableReason(wire: string): DisableReason {
+  if (wire == "unload") return DisableReason.Unload;
+  if (wire == "reload") return DisableReason.Reload;
+  if (wire == "shutdown") return DisableReason.Shutdown;
+  return DisableReason.Unknown;
+}
+
 /** Event dispatched from Sweep into `onEvent`. */
 export class Event {
   readonly kind: EventKind;
@@ -407,12 +477,18 @@ export class Event {
   click: string = "";
   clickType: ClickType = ClickType.Unknown;
   npcClick: NpcClick = NpcClick.Unknown;
+  enableReason: EnableReason = EnableReason.Unknown;
+  disableReason: DisableReason = DisableReason.Unknown;
   /** Hotbar slot (`0..8`) for `number_key` clicks, or `-1` when absent. */
   key: i32 = -1;
   address: string = "";
   protocol: i32 = 0;
   host: string = "";
   sneaking: bool = false;
+  /** Backend online status for `server_status` events (added in 1.8). */
+  online: bool = false;
+  /** Backend player count for `server_status` events (added in 1.8). */
+  players: i32 = 0;
 
   private constructor(kind: EventKind, eventName: string, raw: JsonValue) {
     this.kind = kind;
@@ -453,7 +529,8 @@ export class Event {
         ev.previous = val.getString("previous");
         break;
       case EventKind.Command:
-      case EventKind.TabComplete: {
+      case EventKind.TabComplete:
+      case EventKind.PlayerCommand: {
         ev.command = val.getStringOr("command", "");
         const argsVal = val.get("args");
         if (argsVal !== null && argsVal.isArray()) {
@@ -504,6 +581,16 @@ export class Event {
         break;
       case EventKind.Enable:
         ev.reason = val.getStringOr("reason", "");
+        ev.enableReason = parseEnableReason(ev.reason);
+        break;
+      case EventKind.Disable:
+        ev.reason = val.getStringOr("reason", "");
+        ev.disableReason = parseDisableReason(ev.reason);
+        break;
+      case EventKind.ServerStatus:
+        ev.server = val.getStringOr("server", "");
+        ev.online = val.getBool("online", false);
+        ev.players = val.getI32("players", 0);
         break;
       default:
         break;

@@ -10,8 +10,10 @@ mod runtime;
 
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasmi::{Engine, Linker};
@@ -188,11 +190,31 @@ pub struct Response {
     pub favicon: Option<String>,
 }
 
+/// Metadata describing a loaded plugin (for `plugin list` and management ops).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginInfo {
+    pub name: String,
+    pub version: String,
+    pub file: String,
+    pub enabled: bool,
+    pub events: Vec<String>,
+}
+
+/// An instantiated, initialized plugin ready to be swapped into [`Plugins`].
+pub struct PreparedPlugin(Arc<LoadedPlugin>);
+
+impl PreparedPlugin {
+    pub fn info(&self) -> PluginInfo {
+        self.0.info()
+    }
+}
+
 /// All loaded plugins.
+#[derive(Clone)]
 pub struct Plugins {
     engine: Engine,
     linker: Linker<PluginState>,
-    plugins: Vec<LoadedPlugin>,
+    plugins: Vec<Arc<LoadedPlugin>>,
 }
 
 impl Plugins {
@@ -239,6 +261,9 @@ impl Plugins {
         wasm_files.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (file_name, path) in wasm_files {
+            let stamp = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -246,7 +271,7 @@ impl Plugins {
                     continue;
                 }
             };
-            if let Err(err) = plugins.load_bytes(&file_name, &bytes, host) {
+            if let Err(err) = plugins.load_bytes_stamped(&file_name, &bytes, stamp, host) {
                 tracing::error!("failed to load plugin `{file_name}`: {err:#}");
             }
         }
@@ -254,8 +279,56 @@ impl Plugins {
         Ok(plugins)
     }
 
-    /// Loads one plugin from wasm bytes (used by `load_dir` and tests).
+    /// Loads one plugin from wasm bytes (used by `load_dir` and tests), keeping file-name order.
     pub fn load_bytes(&mut self, file_name: &str, wasm: &[u8], host: &dyn Host) -> Result<()> {
+        self.load_bytes_stamped(file_name, wasm, None, host)
+    }
+
+    fn load_bytes_stamped(
+        &mut self,
+        file_name: &str,
+        wasm: &[u8],
+        file_stamp: Option<(SystemTime, u64)>,
+        host: &dyn Host,
+    ) -> Result<()> {
+        let prepared = self.prepare_load(file_name, wasm, file_stamp, host)?;
+        tracing::info!("loaded plugin {} {}", prepared.0.name, prepared.0.version);
+        let pos = self
+            .plugins
+            .partition_point(|p| p.file_name < prepared.0.file_name);
+        self.plugins.insert(pos, prepared.0);
+        Ok(())
+    }
+
+    /// Allocates a unique runtime instance id for a plugin about to be loaded or reloaded.
+    pub fn next_instance_id() -> u64 {
+        runtime::next_instance_id()
+    }
+
+    /// Instantiates and validates a new plugin without modifying `self`.
+    pub fn prepare_load(
+        &self,
+        file_name: &str,
+        wasm: &[u8],
+        file_stamp: Option<(SystemTime, u64)>,
+        host: &dyn Host,
+    ) -> Result<PreparedPlugin> {
+        self.prepare_load_with_id(file_name, Self::next_instance_id(), wasm, file_stamp, host)
+    }
+
+    /// Instantiates and validates a new plugin with a pre-allocated instance id, without
+    /// modifying `self`.
+    pub fn prepare_load_with_id(
+        &self,
+        file_name: &str,
+        id: u64,
+        wasm: &[u8],
+        file_stamp: Option<(SystemTime, u64)>,
+        host: &dyn Host,
+    ) -> Result<PreparedPlugin> {
+        if self.plugins.iter().any(|p| p.file_name == file_name) {
+            bail!("plugin file `{file_name}` is already loaded");
+        }
         let existing_names: Vec<&str> = self.plugins.iter().map(|p| p.name.as_str()).collect();
         let existing_commands: Vec<&str> = self
             .plugins
@@ -266,15 +339,119 @@ impl Plugins {
         let loaded = LoadedPlugin::load(
             &self.engine,
             &self.linker,
+            id,
             file_name,
+            None,
             wasm,
+            file_stamp,
             host,
             &existing_names,
             &existing_commands,
         )?;
-        tracing::info!("loaded plugin {} {}", loaded.name, loaded.version);
-        self.plugins.push(loaded);
-        Ok(())
+        Ok(PreparedPlugin(Arc::new(loaded)))
+    }
+
+    /// Instantiates and validates a replacement for plugin `name` without modifying `self`.
+    pub fn prepare_reload(
+        &self,
+        name: &str,
+        wasm: &[u8],
+        file_stamp: Option<(SystemTime, u64)>,
+        host: &dyn Host,
+    ) -> Result<PreparedPlugin> {
+        self.prepare_reload_with_id(name, Self::next_instance_id(), wasm, file_stamp, host)
+    }
+
+    /// Instantiates and validates a replacement for plugin `name` with a pre-allocated
+    /// instance id, without modifying `self`.
+    pub fn prepare_reload_with_id(
+        &self,
+        name: &str,
+        id: u64,
+        wasm: &[u8],
+        file_stamp: Option<(SystemTime, u64)>,
+        host: &dyn Host,
+    ) -> Result<PreparedPlugin> {
+        let Some(idx) = self.plugins.iter().position(|p| p.name == name) else {
+            bail!("unknown plugin `{name}`");
+        };
+        let file_name = &self.plugins[idx].file_name;
+        let existing_names: Vec<&str> = self
+            .plugins
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .map(|(_, p)| p.name.as_str())
+            .collect();
+        let existing_commands: Vec<&str> = self
+            .plugins
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .flat_map(|(_, p)| p.commands.iter().map(|c| c.name.as_str()))
+            .collect();
+
+        let loaded = LoadedPlugin::load(
+            &self.engine,
+            &self.linker,
+            id,
+            file_name,
+            Some(name),
+            wasm,
+            file_stamp,
+            host,
+            &existing_names,
+            &existing_commands,
+        )?;
+        Ok(PreparedPlugin(Arc::new(loaded)))
+    }
+
+    /// Returns a new [`Plugins`] snapshot with `prepared` inserted in file-name order.
+    pub fn with_loaded(&self, prepared: PreparedPlugin) -> Result<Self> {
+        if self
+            .plugins
+            .iter()
+            .any(|p| p.file_name == prepared.0.file_name)
+        {
+            bail!("plugin file `{}` is already loaded", prepared.0.file_name);
+        }
+        if self.plugins.iter().any(|p| p.name == prepared.0.name) {
+            bail!("duplicate plugin name `{}`", prepared.0.name);
+        }
+        let mut next = self.clone();
+        let pos = next
+            .plugins
+            .partition_point(|p| p.file_name < prepared.0.file_name);
+        next.plugins.insert(pos, prepared.0);
+        Ok(next)
+    }
+
+    /// Returns a new [`Plugins`] snapshot with `old_name` replaced in-place by `prepared`.
+    pub fn with_reloaded(&self, old_name: &str, prepared: PreparedPlugin) -> Result<Self> {
+        let Some(idx) = self.plugins.iter().position(|p| p.name == old_name) else {
+            bail!("unknown plugin `{old_name}`");
+        };
+        if self
+            .plugins
+            .iter()
+            .enumerate()
+            .any(|(i, p)| i != idx && p.name == prepared.0.name)
+        {
+            bail!("duplicate plugin name `{}`", prepared.0.name);
+        }
+        let mut next = self.clone();
+        next.plugins[idx] = prepared.0;
+        Ok(next)
+    }
+
+    /// Returns a new [`Plugins`] snapshot with `name` removed.
+    pub fn without_plugin(&self, name: &str) -> Result<Self> {
+        let Some(idx) = self.plugins.iter().position(|p| p.name == name) else {
+            bail!("unknown plugin `{name}`");
+        };
+        let mut next = self.clone();
+        next.plugins.remove(idx);
+        Ok(next)
     }
 
     /// Names and versions of loaded plugins, in load order.
@@ -282,6 +459,41 @@ impl Plugins {
         self.plugins
             .iter()
             .map(|p| (p.name.clone(), p.version.clone()))
+            .collect()
+    }
+
+    /// Detailed metadata for all loaded plugins, in load order.
+    pub fn info(&self) -> Vec<PluginInfo> {
+        self.plugins.iter().map(|p| p.info()).collect()
+    }
+
+    pub fn find_by_name(&self, name: &str) -> Option<PluginInfo> {
+        self.plugins
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.info())
+    }
+
+    pub fn find_by_file(&self, file_name: &str) -> Option<PluginInfo> {
+        self.plugins
+            .iter()
+            .find(|p| p.file_name == file_name)
+            .map(|p| p.info())
+    }
+
+    /// Unique runtime instance id for `plugin` (changes on every load/reload).
+    pub fn instance_id(&self, plugin: &str) -> Option<u64> {
+        self.plugins.iter().find(|p| p.name == plugin).map(|p| p.id)
+    }
+
+    /// Disk `(file_name, mtime, size)` stamps recorded when plugins were loaded from disk.
+    pub fn file_stamps(&self) -> Vec<(String, SystemTime, u64)> {
+        self.plugins
+            .iter()
+            .filter_map(|p| {
+                p.file_stamp
+                    .map(|(mtime, len)| (p.file_name.clone(), mtime, len))
+            })
             .collect()
     }
 
@@ -2143,5 +2355,89 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, "alpha");
         assert_eq!(recorded[0].1, serde_json::to_value(&click_ev).unwrap());
+    }
+
+    #[test]
+    fn snapshot_load_reload_unload_preserves_order_and_unchanged_instances() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let p_c = simple_plugin_wat(
+            r#"{"abi":1,"name":"charlie","version":"1.0","events":["choose_server"]}"#,
+            Some(r#"{"server":"c_srv"}"#),
+        );
+        let p_a = simple_plugin_wat(
+            r#"{"abi":1,"name":"alpha","version":"1.0","events":["choose_server"],"commands":[{"name":"cmda"}]}"#,
+            Some(r#"{"server":"a_srv"}"#),
+        );
+        let p_b = simple_plugin_wat(
+            r#"{"abi":1,"name":"beta","version":"1.0","events":["choose_server"]}"#,
+            Some(r#"{"server":"b_srv"}"#),
+        );
+
+        // Load out of alphabetical order -> still sorted by file_name.
+        plugins.load_bytes("03_c.wasm", &p_c, &host).unwrap();
+        plugins.load_bytes("01_a.wasm", &p_a, &host).unwrap();
+        let prep_b = plugins
+            .prepare_load("02_b.wasm", &p_b, None, &host)
+            .unwrap();
+        let plugins = plugins.with_loaded(prep_b).unwrap();
+
+        assert_eq!(
+            plugins
+                .info()
+                .into_iter()
+                .map(|i| (i.name, i.file))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha".into(), "01_a.wasm".into()),
+                ("beta".into(), "02_b.wasm".into()),
+                ("charlie".into(), "03_c.wasm".into()),
+            ]
+        );
+        // First plugin in file-name order ("01_a.wasm") wins.
+        let ev = Event::ChooseServer {
+            player: json!({"name": "Notch"}),
+            server: "lobby".into(),
+        };
+        assert_eq!(
+            plugins.dispatch(&ev, &host).server.as_deref(),
+            Some("a_srv")
+        );
+
+        // Reload alpha with v2 keeping its own name and command, keeping unchanged instances.
+        let p_a2 = simple_plugin_wat(
+            r#"{"abi":1,"name":"alpha","version":"2.0","events":["choose_server"],"commands":[{"name":"cmda"}]}"#,
+            Some(r#"{"server":"a2_srv"}"#),
+        );
+        let prep_a2 = plugins.prepare_reload("alpha", &p_a2, None, &host).unwrap();
+        let old_id_a = plugins.instance_id("alpha").unwrap();
+        let old_id_b = plugins.instance_id("beta").unwrap();
+        let reloaded = plugins.with_reloaded("alpha", prep_a2).unwrap();
+        assert_ne!(reloaded.instance_id("alpha").unwrap(), old_id_a);
+        assert_eq!(reloaded.instance_id("beta").unwrap(), old_id_b);
+        assert_eq!(
+            reloaded.dispatch(&ev, &host).server.as_deref(),
+            Some("a2_srv")
+        );
+
+        // Reloading with a name that clashes with another loaded plugin fails.
+        let p_clash = simple_plugin_wat(
+            r#"{"abi":1,"name":"beta","version":"9.9","events":["choose_server"]}"#,
+            None,
+        );
+        assert!(
+            reloaded
+                .prepare_reload("alpha", &p_clash, None, &host)
+                .is_err()
+        );
+
+        // Unload alpha -> beta (02_b.wasm) is now first.
+        let unloaded = reloaded.without_plugin("alpha").unwrap();
+        assert_eq!(
+            unloaded.dispatch(&ev, &host).server.as_deref(),
+            Some("b_srv")
+        );
+        assert!(unloaded.without_plugin("alpha").is_err());
     }
 }

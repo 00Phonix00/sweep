@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::perms::{DEFAULT_GROUP, Group, Node, Permissions, User, meta};
+use crate::plugins::PluginInfo;
+use crate::session::Proxy;
 
 /// Runs `/perm <args...>` (args without the leading "perm") and returns the lines to
 /// show. Errors (unknown player/group, bad syntax, storage failure) are lines too,
@@ -33,6 +35,165 @@ pub fn perm_suggestions(perms: &Permissions, online: &[String], args: &[&str]) -
         online,
         args,
     )
+}
+
+/// Runs `plugin <args...>` (args without the leading "plugin") and returns output lines.
+pub async fn plugin_command(proxy: &Proxy, args: &[&str]) -> Vec<String> {
+    if args.is_empty() || args[0].eq_ignore_ascii_case("help") {
+        return plugin_usage_lines();
+    }
+
+    match args[0].to_ascii_lowercase().as_str() {
+        "list" => cmd_plugin_list(proxy, &args[1..]),
+        "load" => cmd_plugin_load(proxy, &args[1..]).await,
+        "reload" => cmd_plugin_reload(proxy, &args[1..]).await,
+        "unload" => cmd_plugin_unload(proxy, &args[1..]).await,
+        other => vec![format!(
+            "Error: unknown subcommand '{other}'. Run 'plugin help' for usage."
+        )],
+    }
+}
+
+/// Tab completion for `/plugin`.
+pub fn plugin_suggestions(proxy: &Proxy, args: &[&str]) -> Vec<String> {
+    let (prefix, prev) = match args.split_last() {
+        Some((&last, rest)) => (last, rest),
+        None => ("", &[][..]),
+    };
+
+    if prev.is_empty() {
+        return filter_prefix(["list", "load", "reload", "unload", "help"], prefix);
+    }
+    if prev.len() != 1 {
+        return Vec::new();
+    }
+
+    match prev[0].to_ascii_lowercase().as_str() {
+        "reload" => {
+            let mut names: Vec<String> =
+                proxy.plugins().info().into_iter().map(|p| p.name).collect();
+            names.push("all".to_string());
+            filter_prefix(names, prefix)
+        }
+        "unload" => {
+            let names: Vec<String> = proxy.plugins().info().into_iter().map(|p| p.name).collect();
+            filter_prefix(names, prefix)
+        }
+        "load" => {
+            let loaded_files: HashSet<String> =
+                proxy.plugins().info().into_iter().map(|p| p.file).collect();
+            let mut files = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(proxy.plugins_dir()) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|s| s.to_str()) == Some("wasm") && path.is_file() {
+                        let file_name = entry.file_name().to_string_lossy().into_owned();
+                        if !loaded_files.contains(&file_name) {
+                            files.push(file_name);
+                        }
+                    }
+                }
+            }
+            files.sort();
+            filter_prefix(files, prefix)
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn plugin_usage_lines() -> Vec<String> {
+    vec![
+        "Usage:".into(),
+        "  plugin list".into(),
+        "  plugin load <file.wasm>".into(),
+        "  plugin reload <name|all>".into(),
+        "  plugin unload <name>".into(),
+    ]
+}
+
+fn format_plugin_action(verb: &str, info: &PluginInfo) -> String {
+    if info.version.is_empty() {
+        format!("{verb} plugin {} ({}).", info.name, info.file)
+    } else {
+        format!(
+            "{verb} plugin {} {} ({}).",
+            info.name, info.version, info.file
+        )
+    }
+}
+
+fn cmd_plugin_list(proxy: &Proxy, rest: &[&str]) -> Vec<String> {
+    if !rest.is_empty() {
+        return err("usage: plugin list");
+    }
+    let list = proxy.plugins().info();
+    if list.is_empty() {
+        return vec!["No plugins loaded.".into()];
+    }
+    let mut lines = Vec::with_capacity(list.len() + 1);
+    lines.push(format!("{} plugin(s) loaded:", list.len()));
+    for p in list {
+        let state = if p.enabled { "enabled" } else { "disabled" };
+        let events = if p.events.is_empty() {
+            "none".to_string()
+        } else {
+            p.events.join(", ")
+        };
+        let version = if p.version.is_empty() {
+            "-".to_string()
+        } else {
+            p.version
+        };
+        lines.push(format!(
+            "  {} {} ({}) [{}] events: {}",
+            p.name, version, p.file, state, events
+        ));
+    }
+    lines
+}
+
+async fn cmd_plugin_load(proxy: &Proxy, rest: &[&str]) -> Vec<String> {
+    if rest.len() != 1 {
+        return err("usage: plugin load <file.wasm>");
+    }
+    match proxy.load_plugin_file(rest[0]).await {
+        Ok(info) => vec![format_plugin_action("Loaded", &info)],
+        Err(e) => err(format!("{e:#}")),
+    }
+}
+
+async fn cmd_plugin_reload(proxy: &Proxy, rest: &[&str]) -> Vec<String> {
+    if rest.len() != 1 {
+        return err("usage: plugin reload <name|all>");
+    }
+    if rest[0].eq_ignore_ascii_case("all") {
+        let list = proxy.plugins().info();
+        if list.is_empty() {
+            return vec!["No plugins loaded.".into()];
+        }
+        let mut lines = Vec::with_capacity(list.len());
+        for p in list {
+            match proxy.reload_plugin_by_name(&p.name).await {
+                Ok(info) => lines.push(format_plugin_action("Reloaded", &info)),
+                Err(e) => lines.push(format!("Error: failed to reload {}: {e:#}", p.name)),
+            }
+        }
+        return lines;
+    }
+    match proxy.reload_plugin_by_name(rest[0]).await {
+        Ok(info) => vec![format_plugin_action("Reloaded", &info)],
+        Err(e) => err(format!("{e:#}")),
+    }
+}
+
+async fn cmd_plugin_unload(proxy: &Proxy, rest: &[&str]) -> Vec<String> {
+    if rest.len() != 1 {
+        return err("usage: plugin unload <name>");
+    }
+    match proxy.unload_plugin(rest[0]).await {
+        Ok(()) => vec![format!("Unloaded plugin {}.", rest[0])],
+        Err(e) => err(format!("{e:#}")),
+    }
 }
 
 /// Parses durations like `30s`, `10m`, `2h`, `7d` and combinations like `1d12h` into

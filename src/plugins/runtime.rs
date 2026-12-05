@@ -1,7 +1,8 @@
 //! Wasmi runtime wrapper, host-call bridge, and per-plugin execution state.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -11,7 +12,7 @@ use wasmi::{
     StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc,
 };
 
-use super::{CommandInfo, Host, Response};
+use super::{CommandInfo, Host, PluginInfo, Response};
 
 /// Fuel budget granted to every `sweep_init` and `sweep_event` call.
 pub(super) const FUEL_PER_CALL: u64 = 50_000_000;
@@ -23,7 +24,13 @@ pub(super) const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 /// Built-in Sweep command names that plugins may not override.
-const RESERVED_COMMANDS: &[&str] = &["server", "send", "glist", "alert", "perm"];
+const RESERVED_COMMANDS: &[&str] = &["server", "send", "glist", "alert", "perm", "plugin"];
+
+static NEXT_PLUGIN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_instance_id() -> u64 {
+    NEXT_PLUGIN_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Raw pointer to the active [`Host`] for the duration of one wasm call.
 #[derive(Clone, Copy)]
@@ -105,9 +112,12 @@ struct PluginInstance {
 
 /// One loaded WebAssembly plugin.
 pub(super) struct LoadedPlugin {
+    pub(super) id: u64,
+    pub(super) file_name: String,
+    pub(super) file_stamp: Option<(SystemTime, u64)>,
     pub(super) name: String,
     pub(super) version: String,
-    events: Vec<String>,
+    pub(super) events: Vec<String>,
     pub(super) commands: Vec<CommandInfo>,
     pub(super) channels: Vec<String>,
     pub(super) console: bool,
@@ -253,11 +263,15 @@ impl PluginInstance {
 
 impl LoadedPlugin {
     /// Compiles, validates, instantiates, and initializes one wasm plugin.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load(
         engine: &Engine,
         linker: &Linker<PluginState>,
+        id: u64,
         file_name: &str,
+        known_name: Option<&str>,
         wasm: &[u8],
+        file_stamp: Option<(SystemTime, u64)>,
         host: &dyn Host,
         existing_names: &[&str],
         existing_commands: &[&str],
@@ -275,12 +289,21 @@ impl LoadedPlugin {
             }
         }
 
+        let plugin_label = known_name.unwrap_or(file_name);
         let (mut instance, manifest) =
-            PluginInstance::instantiate(engine, linker, &module, file_name, host)?;
+            PluginInstance::instantiate(engine, linker, &module, plugin_label, host)?;
 
         if !is_valid_plugin_name(&manifest.name) {
             bail!(
                 "invalid plugin name `{}` in `{file_name}` (must match [a-z0-9_-]+)",
+                manifest.name
+            );
+        }
+        if let Some(expected_name) = known_name
+            && manifest.name != expected_name
+        {
+            bail!(
+                "reloaded plugin `{file_name}` changed name from `{expected_name}` to `{}`",
                 manifest.name
             );
         }
@@ -334,6 +357,9 @@ impl LoadedPlugin {
         }
 
         Ok(Self {
+            id,
+            file_name: file_name.to_string(),
+            file_stamp,
             name: manifest.name,
             version: manifest.version,
             events: manifest.events,
@@ -351,6 +377,16 @@ impl LoadedPlugin {
                 enabled: true,
             }),
         })
+    }
+
+    pub(super) fn info(&self) -> PluginInfo {
+        PluginInfo {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            file: self.file_name.clone(),
+            enabled: self.is_enabled(),
+            events: self.events.clone(),
+        }
     }
 
     pub(super) fn is_enabled(&self) -> bool {

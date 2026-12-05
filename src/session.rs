@@ -40,7 +40,7 @@ use crate::npc;
 use crate::packets::{self, PlayPackets};
 use crate::perms::Permissions;
 use crate::ping;
-use crate::plugins::{Event, Host, MessageSide, Plugins};
+use crate::plugins::{Event, Host, MessageSide, PluginInfo, Plugins};
 use crate::protocol::{Packet, Reader, Writer};
 use crate::proxy_protocol;
 use crate::seamless::{self as swap, EntityMap, LayoutTable, WorldTracker};
@@ -61,7 +61,10 @@ pub struct Proxy {
     pub perms: Arc<Permissions>,
     pub limiter: Limiter,
     pub metrics: Arc<Metrics>,
-    plugins: OnceLock<Plugins>,
+    plugins: std::sync::RwLock<Arc<Plugins>>,
+    plugin_op_lock: tokio::sync::Mutex<()>,
+    init_instances: Mutex<HashMap<String, u64>>,
+    seen_plugin_files: Mutex<HashMap<String, (SystemTime, u64)>>,
     players: Mutex<HashMap<Uuid, PlayerEntry>>,
     joining: Mutex<HashMap<Uuid, JoiningEntry>>,
     login_holds: Mutex<HashMap<Uuid, LoginHold>>,
@@ -69,7 +72,7 @@ pub struct Proxy {
     pub statuses: Mutex<BTreeMap<String, ping::Status>>,
     timers: Mutex<HashMap<String, HashMap<String, TimerEntry>>>,
     next_http_id: AtomicU64,
-    http_inflight: Mutex<HashMap<String, usize>>,
+    http_inflight: Mutex<HashMap<String, HashMap<u64, u64>>>,
     console_tx: mpsc::UnboundedSender<String>,
     console_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
     data_lock: Mutex<()>,
@@ -88,7 +91,7 @@ pub struct Proxy {
     last_hud_render: Mutex<Option<Instant>>,
     next_session_seq: AtomicU64,
     next_gui_seq: AtomicU64,
-    npcs: std::sync::RwLock<HashMap<(String, String), Arc<npc::Npc>>>,
+    npcs: std::sync::RwLock<HashMap<(String, String), NpcEntry>>,
     pending_skins: Mutex<HashMap<(String, String), u64>>,
     next_skin_req_id: AtomicU64,
     skin_cache: Mutex<HashMap<String, SkinCacheEntry>>,
@@ -116,9 +119,15 @@ struct SpawnedNpc {
     pitch_b: i8,
 }
 
+struct NpcEntry {
+    npc: Arc<npc::Npc>,
+    instance_id: Option<u64>,
+}
+
 struct TimerEntry {
     due: Instant,
     interval: Option<Duration>,
+    instance_id: Option<u64>,
 }
 
 struct PlayerEntry {
@@ -274,6 +283,7 @@ pub enum Control {
         plugin: String,
         id: String,
     },
+    RefreshCommands,
 }
 
 impl Proxy {
@@ -296,7 +306,10 @@ impl Proxy {
             perms,
             limiter,
             metrics: Arc::new(Metrics::new()),
-            plugins: OnceLock::new(),
+            plugins: std::sync::RwLock::new(Arc::new(Plugins::none())),
+            plugin_op_lock: tokio::sync::Mutex::new(()),
+            init_instances: Mutex::new(HashMap::new()),
+            seen_plugin_files: Mutex::new(HashMap::new()),
             players: Mutex::new(HashMap::new()),
             joining: Mutex::new(HashMap::new()),
             login_holds: Mutex::new(HashMap::new()),
@@ -329,16 +342,311 @@ impl Proxy {
     }
 
     pub fn set_plugins(&self, plugins: Plugins) {
-        if self.plugins.set(plugins).is_err() {
-            tracing::warn!("plugins already set");
+        let stamps = plugins.file_stamps();
+        {
+            let mut seen = self.seen_plugin_files.lock().unwrap();
+            for (file, mtime, len) in stamps {
+                seen.insert(file, (mtime, len));
+            }
+        }
+        *self.plugins.write().unwrap() = Arc::new(plugins);
+    }
+
+    pub fn plugins(&self) -> Arc<Plugins> {
+        self.plugins.read().unwrap().clone()
+    }
+
+    fn current_instance_id(&self, plugin: &str) -> Option<u64> {
+        if let Some(&id) = self.init_instances.lock().unwrap().get(plugin) {
+            return Some(id);
+        }
+        self.plugins().instance_id(plugin)
+    }
+
+    /// Releases runtime resources (timers, in-flight HTTP ids, NPCs) owned by a specific
+    /// `instance_id` of `plugin_name`.
+    fn release_instance_resources(&self, plugin_name: &str, instance_id: u64) {
+        {
+            let mut timers = self.timers.lock().unwrap();
+            if let Some(map) = timers.get_mut(plugin_name) {
+                map.retain(|_, entry| entry.instance_id != Some(instance_id));
+                if map.is_empty() {
+                    timers.remove(plugin_name);
+                }
+            }
+        }
+        {
+            let mut inflight = self.http_inflight.lock().unwrap();
+            if let Some(map) = inflight.get_mut(plugin_name) {
+                map.retain(|_, inst_id| *inst_id != instance_id);
+                if map.is_empty() {
+                    inflight.remove(plugin_name);
+                }
+            }
+        }
+
+        let removed_npcs: Vec<String> = {
+            let mut npcs = self.npcs.write().unwrap();
+            let ids: Vec<String> = npcs
+                .iter()
+                .filter(|((p, _), entry)| {
+                    p == plugin_name && entry.instance_id == Some(instance_id)
+                })
+                .map(|((_, id), _)| id.clone())
+                .collect();
+            if !ids.is_empty() {
+                let mut pending = self.pending_skins.lock().unwrap();
+                for id in &ids {
+                    let key = (plugin_name.to_string(), id.clone());
+                    npcs.remove(&key);
+                    pending.remove(&key);
+                }
+            }
+            ids
+        };
+        for id in removed_npcs {
+            self.broadcast(|| Control::NpcRemoved {
+                plugin: plugin_name.to_string(),
+                id: id.clone(),
+            });
         }
     }
 
-    pub fn plugins(&self) -> &Plugins {
-        static EMPTY: OnceLock<Plugins> = OnceLock::new();
-        self.plugins
-            .get()
-            .unwrap_or_else(|| EMPTY.get_or_init(Plugins::none))
+    /// Releases proxy-owned runtime resources belonging to the `old_instance_id` instance of
+    /// `plugin_name` (timers, in-flight HTTP ids, NPCs) plus plugin-level login holds and open
+    /// GUI menus. Data files and `<plugin>.toml` stay.
+    fn release_plugin_resources(&self, plugin_name: &str, old_instance_id: u64) {
+        self.release_instance_resources(plugin_name, old_instance_id);
+
+        let notifies: Vec<Arc<tokio::sync::Notify>> = {
+            let mut holds = self.login_holds.lock().unwrap();
+            let mut out = Vec::new();
+            for entry in holds.values_mut() {
+                let before = entry.pending.len();
+                entry.pending.retain(|p| p != plugin_name);
+                if entry.pending.len() != before && entry.pending.is_empty() {
+                    out.push(Arc::clone(&entry.notify));
+                }
+            }
+            out
+        };
+        for n in notifies {
+            n.notify_one();
+        }
+
+        let gui_closes: Vec<(mpsc::UnboundedSender<Control>, u64)> = {
+            let mut players = self.players.lock().unwrap();
+            let mut out = Vec::new();
+            for entry in players.values_mut() {
+                if entry
+                    .open_gui
+                    .as_ref()
+                    .is_some_and(|g| g.plugin == plugin_name)
+                {
+                    let seq = entry.open_gui.take().unwrap().seq;
+                    out.push((entry.control.clone(), seq));
+                }
+            }
+            out
+        };
+        for (tx, seq) in gui_closes {
+            let _ = tx.send(Control::GuiClose { seq });
+        }
+    }
+
+    pub async fn load_plugin_file(&self, file_name: &str) -> Result<PluginInfo> {
+        validate_plugin_file_name(file_name)?;
+        let _op_guard = self.plugin_op_lock.lock().await;
+
+        let snap = self.plugins();
+        if snap.find_by_file(file_name).is_some() {
+            bail!("plugin file `{file_name}` is already loaded");
+        }
+
+        let path = self.plugins_dir().join(file_name);
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .with_context(|| format!("failed to read plugin `{}`", path.display()))?;
+        let stamp = meta.modified().ok().map(|m| (m, meta.len()));
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("failed to read plugin `{}`", path.display()))?;
+
+        let new_id = Plugins::next_instance_id();
+        let prepared = snap.prepare_load_with_id(file_name, new_id, &bytes, stamp, self)?;
+        let info = prepared.info();
+        let new_plugins = snap.with_loaded(prepared)?;
+
+        if let Some(stamp) = stamp {
+            self.seen_plugin_files
+                .lock()
+                .unwrap()
+                .insert(file_name.to_string(), stamp);
+        }
+
+        let old_cmds = snap.commands();
+        let new_cmds = new_plugins.commands();
+        {
+            let mut guard = self.plugins.write().unwrap();
+            *guard = Arc::new(new_plugins);
+        }
+        if old_cmds != new_cmds {
+            self.broadcast(|| Control::RefreshCommands);
+        }
+        tracing::info!("loaded plugin {} {} ({file_name})", info.name, info.version);
+        Ok(info)
+    }
+
+    pub async fn reload_plugin_by_name(&self, name: &str) -> Result<PluginInfo> {
+        let _op_guard = self.plugin_op_lock.lock().await;
+
+        let snap = self.plugins();
+        let existing = snap
+            .find_by_name(name)
+            .with_context(|| format!("unknown plugin `{name}`"))?;
+        let file_name = existing.file;
+        let old_name = existing.name;
+        let old_id = snap
+            .instance_id(&old_name)
+            .with_context(|| format!("unknown plugin `{name}`"))?;
+
+        let path = self.plugins_dir().join(&file_name);
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .with_context(|| format!("failed to read plugin `{}`", path.display()))?;
+        let stamp = meta.modified().ok().map(|m| (m, meta.len()));
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("failed to read plugin `{}`", path.display()))?;
+
+        let new_id = Plugins::next_instance_id();
+        let mut init_guard = InitInstanceGuard::set(self, &old_name, new_id);
+        let prepared = snap.prepare_reload_with_id(&old_name, new_id, &bytes, stamp, self)?;
+        let info = prepared.info();
+        let new_plugins = snap.with_reloaded(&old_name, prepared)?;
+
+        if let Some(stamp) = stamp {
+            self.seen_plugin_files
+                .lock()
+                .unwrap()
+                .insert(file_name.clone(), stamp);
+        }
+
+        let old_cmds = snap.commands();
+        let new_cmds = new_plugins.commands();
+        {
+            let mut guard = self.plugins.write().unwrap();
+            self.release_plugin_resources(&old_name, old_id);
+            *guard = Arc::new(new_plugins);
+            init_guard.clear();
+        }
+        if old_cmds != new_cmds {
+            self.broadcast(|| Control::RefreshCommands);
+        }
+        tracing::info!(
+            "reloaded plugin {} {} ({file_name})",
+            info.name,
+            info.version
+        );
+        Ok(info)
+    }
+
+    pub async fn unload_plugin(&self, name: &str) -> Result<()> {
+        let _op_guard = self.plugin_op_lock.lock().await;
+
+        let snap = self.plugins();
+        let existing = snap
+            .find_by_name(name)
+            .with_context(|| format!("unknown plugin `{name}`"))?;
+        let old_id = snap
+            .instance_id(&existing.name)
+            .with_context(|| format!("unknown plugin `{name}`"))?;
+        let new_plugins = snap.without_plugin(&existing.name)?;
+
+        let old_cmds = snap.commands();
+        let new_cmds = new_plugins.commands();
+        {
+            let mut guard = self.plugins.write().unwrap();
+            self.release_plugin_resources(&existing.name, old_id);
+            *guard = Arc::new(new_plugins);
+        }
+        if old_cmds != new_cmds {
+            self.broadcast(|| Control::RefreshCommands);
+        }
+        tracing::info!("unloaded plugin {} ({})", existing.name, existing.file);
+        Ok(())
+    }
+
+    /// Checks `plugins_dir` once for changed or newly added `.wasm` files when
+    /// `plugins_auto_reload` is enabled.
+    pub async fn check_plugins_auto_reload_once(&self) {
+        if !self.cfg().plugins_auto_reload {
+            return;
+        }
+        let dir = self.plugins_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.seen_plugin_files.lock().unwrap().clear();
+                return;
+            }
+            Err(err) => {
+                tracing::warn!("auto-reload failed to read `{}`: {err:#}", dir.display());
+                return;
+            }
+        };
+
+        let mut disk_files: Vec<(String, (SystemTime, u64))> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("wasm")
+                && let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && let Ok(modified) = meta.modified()
+            {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                disk_files.push((file_name, (modified, meta.len())));
+            }
+        }
+        disk_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let changed_or_new: Vec<String> = {
+            let mut seen = self.seen_plugin_files.lock().unwrap();
+            let disk_names: HashSet<&str> = disk_files.iter().map(|(n, _)| n.as_str()).collect();
+            seen.retain(|name, _| disk_names.contains(name.as_str()));
+
+            let mut out = Vec::new();
+            for (name, stamp) in disk_files {
+                if seen.get(&name) != Some(&stamp) {
+                    seen.insert(name.clone(), stamp);
+                    out.push(name);
+                }
+            }
+            out
+        };
+
+        for file_name in changed_or_new {
+            let existing_name = self.plugins().find_by_file(&file_name).map(|p| p.name);
+            if let Some(name) = existing_name {
+                if let Err(err) = self.reload_plugin_by_name(&name).await {
+                    tracing::error!("auto-reload of `{file_name}` failed: {err:#}");
+                }
+            } else if let Err(err) = self.load_plugin_file(&file_name).await {
+                tracing::error!("auto-load of `{file_name}` failed: {err:#}");
+            }
+        }
+    }
+
+    pub fn spawn_auto_reload(self: &Arc<Self>, interval_dur: Duration) {
+        let proxy = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(interval_dur);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                proxy.check_plugins_auto_reload_once().await;
+            }
+        });
     }
 
     pub fn plugins_dir(&self) -> PathBuf {
@@ -389,6 +697,8 @@ impl Proxy {
             }
         });
 
+        self.spawn_auto_reload(Duration::from_secs(2));
+
         if let Some(mut rx) = self.console_rx.lock().unwrap().take() {
             let console_proxy = self.clone();
             tokio::spawn(async move {
@@ -410,14 +720,19 @@ impl Proxy {
     }
 
     pub fn tick_timers(&self, now: Instant) {
-        let due: Vec<(String, String)> = {
+        let initializing = self.init_instances.lock().unwrap().clone();
+        let due: Vec<(String, String, Option<u64>)> = {
             let mut timers = self.timers.lock().unwrap();
             let mut fired = Vec::new();
             for (plugin, map) in timers.iter_mut() {
+                let init_id = initializing.get(plugin).copied();
                 let mut remove = Vec::new();
                 for (id, entry) in map.iter_mut() {
+                    if init_id.is_some() && entry.instance_id == init_id {
+                        continue;
+                    }
                     if entry.due <= now {
-                        fired.push((plugin.clone(), id.clone()));
+                        fired.push((plugin.clone(), id.clone(), entry.instance_id));
                         if let Some(interval) = entry.interval {
                             entry.due = now + interval;
                         } else {
@@ -432,9 +747,14 @@ impl Proxy {
             timers.retain(|_, map| !map.is_empty());
             fired
         };
-        for (plugin, id) in due {
-            self.plugins()
-                .dispatch_to(&plugin, &Event::Timer { id }, self);
+        for (plugin, id, expected_instance) in due {
+            let plugins = self.plugins();
+            if let Some(expected) = expected_instance
+                && plugins.instance_id(&plugin) != Some(expected)
+            {
+                continue;
+            }
+            plugins.dispatch_to(&plugin, &Event::Timer { id }, self);
         }
     }
 
@@ -1352,6 +1672,9 @@ impl Proxy {
         let Some(host) = url.host_str() else {
             return err_json("URL missing host");
         };
+        let Some(instance_id) = self.current_instance_id(plugin) else {
+            return err_json(&format!("host '{host}' is not allowed"));
+        };
         if !self.plugins().http_allowed(plugin, host) {
             return err_json(&format!("host '{host}' is not allowed"));
         }
@@ -1412,21 +1735,23 @@ impl Proxy {
             return err_json("tokio runtime unavailable");
         };
 
+        let id = self.next_http_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut inflight = self.http_inflight.lock().unwrap();
-            let count = inflight.entry(plugin.to_string()).or_insert(0);
-            if *count >= MAX_HTTP_INFLIGHT_PER_PLUGIN {
+            let map = inflight.entry(plugin.to_string()).or_default();
+            if map.len() >= MAX_HTTP_INFLIGHT_PER_PLUGIN {
                 return err_json("too many in-flight HTTP requests (max 32)");
             }
-            *count += 1;
+            map.insert(id, instance_id);
         }
 
-        let id = self.next_http_id.fetch_add(1, Ordering::Relaxed);
         let plugin_name = plugin.to_string();
         handle.spawn(async move {
-            let guard = HttpInflightGuard {
+            let mut guard = HttpInflightGuard {
                 proxy: Arc::clone(&proxy),
                 plugin: plugin_name.clone(),
+                id,
+                active: true,
             };
 
             let timeout_dur = Duration::from_millis(timeout_ms);
@@ -1460,10 +1785,12 @@ impl Proxy {
                 },
             };
 
-            drop(guard);
-            proxy
-                .plugins()
-                .dispatch_to(&plugin_name, &event, proxy.as_ref());
+            if guard.take() {
+                let plugins = proxy.plugins();
+                if plugins.instance_id(&plugin_name) == Some(instance_id) {
+                    plugins.dispatch_to(&plugin_name, &event, proxy.as_ref());
+                }
+            }
         });
 
         serde_json::json!({"id": id})
@@ -1902,6 +2229,7 @@ impl Proxy {
         let skin_req_id = fetch_target
             .as_ref()
             .map(|_| self.next_skin_req_id.fetch_add(1, Ordering::Relaxed));
+        let owner_id = self.current_instance_id(plugin);
 
         {
             let mut npcs = self.npcs.write().unwrap();
@@ -1910,7 +2238,13 @@ impl Proxy {
             {
                 return err_json("NPC limit reached (max 256 per plugin)");
             }
-            npcs.insert(key.clone(), Arc::clone(&npc));
+            npcs.insert(
+                key.clone(),
+                NpcEntry {
+                    npc: Arc::clone(&npc),
+                    instance_id: owner_id,
+                },
+            );
             let mut pending = self.pending_skins.lock().unwrap();
             if let Some(req_id) = skin_req_id {
                 pending.insert(key, req_id);
@@ -1991,12 +2325,14 @@ impl Proxy {
             .map(|_| self.next_skin_req_id.fetch_add(1, Ordering::Relaxed));
 
         let is_skin_patched = resolved_skin.is_some();
+        let owner_id = self.current_instance_id(plugin);
         let updated = {
             let mut npcs = self.npcs.write().unwrap();
             let Some(existing) = npcs.get(&key) else {
                 return serde_json::json!({"ok": false});
             };
-            let mut next = (**existing).clone();
+            let existing_owner = existing.instance_id;
+            let mut next = (*existing.npc).clone();
             if let Some(v) = x {
                 next.x = v;
             }
@@ -2022,7 +2358,13 @@ impl Proxy {
                 next.skin = s;
             }
             let arc = Arc::new(next);
-            npcs.insert(key.clone(), Arc::clone(&arc));
+            npcs.insert(
+                key.clone(),
+                NpcEntry {
+                    npc: Arc::clone(&arc),
+                    instance_id: owner_id.or(existing_owner),
+                },
+            );
 
             let mut pending = self.pending_skins.lock().unwrap();
             if let Some(req_id) = skin_req_id {
@@ -2071,7 +2413,7 @@ impl Proxy {
             let npcs = self.npcs.read().unwrap();
             npcs.iter()
                 .filter(|((p, _), _)| p == plugin)
-                .map(|(_, n)| Arc::clone(n))
+                .map(|(_, entry)| Arc::clone(&entry.npc))
                 .collect()
         };
         items.sort_by(|a, b| a.id.cmp(&b.id));
@@ -2192,13 +2534,20 @@ impl Proxy {
                 if pending.get(&key) != Some(&req_id) {
                     None
                 } else if let Some(cur) = npcs.get(&key)
-                    && cur.uuid == npc_uuid
+                    && cur.npc.uuid == npc_uuid
                 {
                     pending.remove(&key);
-                    let mut next = (**cur).clone();
+                    let mut next = (*cur.npc).clone();
                     next.skin = Some(skin);
                     let arc = Arc::new(next);
-                    npcs.insert(key, Arc::clone(&arc));
+                    let instance_id = cur.instance_id;
+                    npcs.insert(
+                        key,
+                        NpcEntry {
+                            npc: Arc::clone(&arc),
+                            instance_id,
+                        },
+                    );
                     Some(arc)
                 } else {
                     None
@@ -2853,6 +3202,7 @@ impl Host for Proxy {
                 let entry = TimerEntry {
                     due: Instant::now() + dur,
                     interval: repeating.then_some(dur),
+                    instance_id: self.current_instance_id(plugin),
                 };
                 self.timers
                     .lock()
@@ -3074,20 +3424,99 @@ fn is_valid_channel(channel: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'/' | b'.' | b'-'))
 }
 
-/// Decrements a plugin's in-flight HTTP counter on every exit path.
+fn validate_plugin_file_name(file_name: &str) -> Result<()> {
+    let path = Path::new(file_name);
+    let mut comps = path.components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None)
+            if path.extension().and_then(|s| s.to_str()) == Some("wasm") =>
+        {
+            Ok(())
+        }
+        _ => bail!("invalid plugin file name `{file_name}` (expected `<name>.wasm` in plugins/)"),
+    }
+}
+
+/// Clears an initializing instance id override (and any partial resources it created) if
+/// reload fails or panics before swapping into `Proxy::plugins`.
+struct InitInstanceGuard<'a> {
+    proxy: &'a Proxy,
+    plugin: String,
+    id: u64,
+    active: bool,
+}
+
+impl<'a> InitInstanceGuard<'a> {
+    fn set(proxy: &'a Proxy, plugin: &str, id: u64) -> Self {
+        proxy
+            .init_instances
+            .lock()
+            .unwrap()
+            .insert(plugin.to_string(), id);
+        Self {
+            proxy,
+            plugin: plugin.to_string(),
+            id,
+            active: true,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.active {
+            self.active = false;
+            self.proxy
+                .init_instances
+                .lock()
+                .unwrap()
+                .remove(&self.plugin);
+        }
+    }
+}
+
+impl Drop for InitInstanceGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.proxy
+                .init_instances
+                .lock()
+                .unwrap()
+                .remove(&self.plugin);
+            self.proxy.release_instance_resources(&self.plugin, self.id);
+        }
+    }
+}
+
+/// Tracks a plugin's in-flight HTTP request id and drops it on every exit path.
 struct HttpInflightGuard {
     proxy: Arc<Proxy>,
     plugin: String,
+    id: u64,
+    active: bool,
+}
+
+impl HttpInflightGuard {
+    fn take(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        let mut inflight = self.proxy.http_inflight.lock().unwrap();
+        let Some(map) = inflight.get_mut(&self.plugin) else {
+            return false;
+        };
+        let was_present = map.remove(&self.id).is_some();
+        if map.is_empty() {
+            inflight.remove(&self.plugin);
+        }
+        was_present
+    }
 }
 
 impl Drop for HttpInflightGuard {
     fn drop(&mut self) {
-        let mut inflight = self.proxy.http_inflight.lock().unwrap();
-        if let Some(count) = inflight.get_mut(&self.plugin) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                inflight.remove(&self.plugin);
-            }
+        if self.active {
+            let _ = self.take();
         }
     }
 }
@@ -3718,6 +4147,7 @@ async fn login(
         pos: None,
         spawned_npcs: HashMap::new(),
         last_right_click: None,
+        last_backend_commands: None,
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -3897,6 +4327,8 @@ struct Session<'a> {
     spawned_npcs: HashMap<(String, String), SpawnedNpc>,
     /// Last NPC right-click `(key, time)` for 100 ms dual-hand debounce.
     last_right_click: Option<((String, String), Instant)>,
+    /// Last unmodified command tree packet received from the current backend in Play.
+    last_backend_commands: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -4357,6 +4789,18 @@ impl Session<'_> {
                     for pkt in npc::despawn_packets(&old.npc, self.player.protocol) {
                         self.send_client(&pkt).await?;
                     }
+                }
+                Ok(Flow::Continue)
+            }
+            Control::RefreshCommands => {
+                if self.state == State::Play
+                    && !self.awaiting_login
+                    && let Some(raw) = &self.last_backend_commands
+                {
+                    let cmds = self.proxy_commands();
+                    let data = commands::inject_commands(raw, &cmds).unwrap_or_else(|| raw.clone());
+                    self.send_client(&Packet::new(self.ids.play_cb_commands, data))
+                        .await?;
                 }
                 Ok(Flow::Continue)
             }
@@ -4934,6 +5378,7 @@ impl Session<'_> {
                 b.kicked = true;
             }
         } else if self.state == State::Play && p.id == self.ids.play_cb_commands {
+            self.last_backend_commands = Some(p.data.clone());
             let cmds = self.proxy_commands();
             let out = match commands::inject_commands(&p.data, &cmds) {
                 Some(data) => Packet::new(p.id, data),
@@ -5018,6 +5463,7 @@ impl Session<'_> {
             let npcs = self.proxy.npcs.read().unwrap();
             let mut list: Vec<Arc<npc::Npc>> = npcs
                 .values()
+                .map(|e| &e.npc)
                 .filter(|n| {
                     n.server == server && n.world.as_deref().is_none_or(|w| world == Some(w))
                 })
@@ -5381,6 +5827,7 @@ impl Session<'_> {
     /// The new backend is in place (logged in, in configuration): move the client to it.
     async fn switch_client(&mut self, is_fallback: bool) -> Result<()> {
         self.can_receive_chat = false;
+        self.last_backend_commands = None;
         self.pending_swap_metric = false;
         self.keepalives.clear();
         self.clear_pos();
@@ -5605,6 +6052,9 @@ impl Session<'_> {
         if self.has_perm("sweep.command.perm", false) {
             cmds.push("perm".into());
         }
+        if self.has_perm("sweep.command.plugin", false) {
+            cmds.push("plugin".into());
+        }
         for cmd in self.proxy.plugins().commands() {
             if cmd
                 .permission
@@ -5634,6 +6084,7 @@ impl Session<'_> {
             Glist,
             Alert,
             Perm,
+            PluginAdmin,
             Plugin(crate::plugins::CommandInfo),
         }
 
@@ -5643,6 +6094,7 @@ impl Session<'_> {
             "glist" => Kind::Glist,
             "alert" => Kind::Alert,
             "perm" => Kind::Perm,
+            "plugin" => Kind::PluginAdmin,
             _ => match self
                 .proxy
                 .plugins()
@@ -5745,6 +6197,17 @@ impl Session<'_> {
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 let lines = admin::perm_command(&self.proxy.perms, &args).await;
                 self.proxy.mark_hud_dirty();
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::PluginAdmin => {
+                if !self.has_perm("sweep.command.plugin", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let args: Vec<&str> = rest.split_whitespace().collect();
+                let lines = admin::plugin_command(self.proxy, &args).await;
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
                 }
@@ -5889,6 +6352,12 @@ impl Session<'_> {
                     .map(|(n, _)| n)
                     .collect();
                 Some(admin::perm_suggestions(&self.proxy.perms, &online, &args))
+            }
+            "plugin" => {
+                if !self.has_perm("sweep.command.plugin", false) {
+                    return Ok(false);
+                }
+                Some(admin::plugin_suggestions(self.proxy, &args))
             }
             "glist" => self.has_perm("sweep.command.glist", false).then(Vec::new),
             "alert" => self.has_perm("sweep.command.alert", false).then(Vec::new),

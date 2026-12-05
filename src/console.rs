@@ -36,6 +36,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             "kick <player> [reason]      disconnect a player".into(),
             "alert <message>             broadcast a message to all players".into(),
             "perm <...>                  manage permissions and groups".into(),
+            "plugin <...>                list, load, reload, or unload plugins".into(),
             "plugins                     list loaded plugins".into(),
             "reload                      reload sweep.toml".into(),
             "stop                        shut down the proxy".into(),
@@ -48,6 +49,10 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
         "perm" => {
             let args: Vec<&str> = rest.split_whitespace().collect();
             Outcome::Lines(admin::perm_command(&proxy.perms, &args).await)
+        }
+        "plugin" => {
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            Outcome::Lines(admin::plugin_command(proxy, &args).await)
         }
         "plugins" => Outcome::Lines(cmd_plugins(proxy)),
         "reload" => Outcome::Lines(cmd_reload(proxy)),

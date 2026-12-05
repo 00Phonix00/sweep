@@ -50,6 +50,9 @@ pub struct Config {
     /// Folder with `.wasm` plugins, relative to the config file.
     #[serde(default = "default_plugins_dir")]
     pub plugins_dir: String,
+    /// Watch `plugins_dir` every 2 seconds and hot-reload changed or newly added `.wasm` files.
+    #[serde(default)]
+    pub plugins_auto_reload: bool,
     /// Answer the BungeeCord plugin messaging channel for backend plugins.
     #[serde(default = "yes")]
     pub bungee_plugin_channel: bool,
@@ -121,6 +124,10 @@ bungee_plugin_channel = true
 
 # Folder with .wasm plugins (see docs/plugins.md), relative to this file.
 plugins_dir = "plugins"
+
+# Watch the plugins folder every 2 seconds and reload changed or new .wasm files
+# automatically (useful during plugin development).
+plugins_auto_reload = false
 
 # Optional 64x64 PNG shown in the server list.
 # favicon = "server-icon.png"

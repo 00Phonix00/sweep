@@ -246,6 +246,7 @@ async fn full_session() {
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
+        plugins_auto_reload: false,
         bungee_plugin_channel: true,
         limits: crate::limits::LimitsConfig {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
@@ -384,6 +385,7 @@ struct ProxyOpts {
     try_servers: Option<Vec<String>>,
     groups: crate::balance::GroupsConfig,
     limits: Option<crate::limits::LimitsConfig>,
+    plugins_auto_reload: bool,
 }
 
 async fn start_proxy_with(
@@ -417,6 +419,7 @@ async fn start_proxy_with(
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
+        plugins_auto_reload: opts.plugins_auto_reload,
         bungee_plugin_channel: true,
         limits,
         groups: opts.groups,
@@ -703,6 +706,7 @@ async fn console_commands() {
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
+        plugins_auto_reload: false,
         bungee_plugin_channel: true,
         limits: crate::limits::LimitsConfig {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
@@ -5590,4 +5594,1104 @@ async fn plugins_1_6_npcs_775_attack_776_unsupported_and_world_respawn() {
         expect(&mut c, ids.play_cb_teams).await;
         expect(&mut c, ids.play_cb_commands).await;
     }
+}
+
+fn wat_static_plugin(
+    manifest_json: &str,
+    response_json: Option<&str>,
+    init_host_req: Option<&str>,
+) -> Vec<u8> {
+    let m_len = manifest_json.len();
+    let m_esc = wat_escape(manifest_json);
+    let (resp_data, ret_expr) = match response_json {
+        Some(r) => (
+            format!(r#"(data (i32.const 1024) "{}")"#, wat_escape(r)),
+            format!("(call $pack (i32.const 1024) (i32.const {}))", r.len()),
+        ),
+        None => (String::new(), "(i64.const 0)".to_string()),
+    };
+    let (init_data, init_call) = match init_host_req {
+        Some(req) => (
+            format!(r#"(data (i32.const 2048) "{}")"#, wat_escape(req)),
+            format!(
+                "(drop (call $host_call (i32.const 2048) (i32.const {})))",
+                req.len()
+            ),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            {resp_data}
+            {init_data}
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                {init_call}
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                {ret_expr}
+            )
+        )
+        "#
+    );
+    wat::parse_str(&src).expect("valid wat")
+}
+
+fn wat_trapping_init_plugin() -> Vec<u8> {
+    let src = r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "sweep_alloc") (param $len i32) (result i32) (i32.const 16))
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64) (unreachable))
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64) (i64.const 0))
+        )
+    "#;
+    wat::parse_str(src).expect("valid trapping wat")
+}
+
+fn wat_timer_counter_and_hold_plugin(name: &str, hold_ms: u64) -> Vec<u8> {
+    let manifest = format!(
+        r#"{{"abi":1,"name":"{name}","version":"1.0.0","events":["timer","login","gui_close"]}}"#
+    );
+    let hold_resp = format!(r#"{{"hold":{hold_ms}}}"#);
+    // On "timer", write {"op":"data_set","key":"ticks","value":"tick"} (or increment via in-memory counter).
+    let tick_prefix = r#"{"op":"data_set","key":"ticks","value":"#;
+    let tick_suffix = r#"}"#;
+    let close_req = r#"{"op":"data_set","key":"gui_closed","value":true}"#;
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 4096))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 512) "{hold_esc}")
+            (data (i32.const 1024) "{tpfx_esc}")
+            (data (i32.const 1152) "{tsfx_esc}")
+            (data (i32.const 1280) "{close_esc}")
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $c i32)
+                (local $out i32)
+                ;; offset 10: 't' (116) = timer, 'l' (108) = login, 'g' (103) = gui_close
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 116))
+                    (then
+                        (local.set $c (i32.add (i32.load (i32.const 3000)) (i32.const 1)))
+                        (i32.store (i32.const 3000) (local.get $c))
+                        (local.set $out (global.get $heap))
+                        (global.set $heap (i32.add (local.get $out) (i32.const 128)))
+                        (memory.copy (local.get $out) (i32.const 1024) (i32.const {tpfx_len}))
+                        (i32.store8 (i32.add (local.get $out) (i32.const {tpfx_len})) (i32.add (i32.const 48) (local.get $c)))
+                        (memory.copy (i32.add (local.get $out) (i32.const {tpfx_plus1})) (i32.const 1152) (i32.const {tsfx_len}))
+                        (drop (call $host_call (local.get $out) (i32.const {t_total})))
+                        (return (i64.const 0))
+                    )
+                )
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 103))
+                    (then
+                        (drop (call $host_call (i32.const 1280) (i32.const {close_len})))
+                        (return (i64.const 0))
+                    )
+                )
+                (call $pack (i32.const 512) (i32.const {hold_len}))
+            )
+        )
+        "#,
+        m_esc = wat_escape(&manifest),
+        m_len = manifest.len(),
+        hold_esc = wat_escape(&hold_resp),
+        hold_len = hold_resp.len(),
+        tpfx_esc = wat_escape(tick_prefix),
+        tpfx_len = tick_prefix.len(),
+        tpfx_plus1 = tick_prefix.len() + 1,
+        tsfx_esc = wat_escape(tick_suffix),
+        tsfx_len = tick_suffix.len(),
+        t_total = tick_prefix.len() + 1 + tick_suffix.len(),
+        close_esc = wat_escape(close_req),
+        close_len = close_req.len(),
+    );
+    wat::parse_str(&src).expect("valid timer/hold wat")
+}
+
+#[tokio::test]
+async fn plugin_hot_reload_load_order_failure_recovery_and_permissions() {
+    use crate::plugins::Host;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    std::fs::create_dir_all(proxy.plugins_dir()).unwrap();
+
+    // Load 02_second.wasm first.
+    let v1_second = wat_static_plugin(
+        r#"{"abi":1,"name":"second","version":"1.0.0","events":["choose_server","command"],"commands":[{"name":"sec"}]}"#,
+        Some(r#"{"server":"from_second","reply":"sec_v1"}"#),
+        Some(r#"{"op":"data_set","key":"init_ran","value":"v1"}"#),
+    );
+    std::fs::write(proxy.plugins_dir().join("02_second.wasm"), &v1_second).unwrap();
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "plugin load 02_second.wasm").await else {
+        panic!("expected lines");
+    };
+    assert!(lines[0].contains("Loaded plugin second 1.0.0"), "{lines:?}");
+
+    // Path traversal or duplicate load or name clash must fail.
+    let Outcome::Lines(bad_path) = console::execute(&proxy, "plugin load ../evil.wasm").await
+    else {
+        panic!("expected lines");
+    };
+    assert!(bad_path[0].starts_with("Error:"), "{bad_path:?}");
+    let Outcome::Lines(dup_file) = console::execute(&proxy, "plugin load 02_second.wasm").await
+    else {
+        panic!("expected lines");
+    };
+    assert!(dup_file[0].starts_with("Error:"), "{dup_file:?}");
+
+    let clash_wasm = wat_static_plugin(
+        r#"{"abi":1,"name":"second","version":"9.9.9","events":[]}"#,
+        None,
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("03_clash.wasm"), &clash_wasm).unwrap();
+    let Outcome::Lines(dup_name) = console::execute(&proxy, "plugin load 03_clash.wasm").await
+    else {
+        panic!("expected lines");
+    };
+    assert!(dup_name[0].starts_with("Error:"), "{dup_name:?}");
+    std::fs::remove_file(proxy.plugins_dir().join("03_clash.wasm")).unwrap();
+
+    // Connect a player and verify command tree refresh when loading 01_first.wasm later.
+    let mut c = join_proto(addr, "Tester", proto).await;
+
+    let v1_first = wat_static_plugin(
+        r#"{"abi":1,"name":"first","version":"1.0.0","events":["choose_server","command"],"commands":[{"name":"fst"}]}"#,
+        Some(r#"{"server":"from_first","reply":"fst_v1"}"#),
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_first.wasm"), &v1_first).unwrap();
+
+    let Outcome::Lines(lines) = console::execute(&proxy, "plugin load 01_first.wasm").await else {
+        panic!("expected lines");
+    };
+    assert!(lines[0].contains("Loaded plugin first 1.0.0"), "{lines:?}");
+
+    // Online client receives refreshed command tree containing `fst`.
+    let refreshed_tree = expect(&mut c, ids.play_cb_commands).await;
+    assert!(contains(&refreshed_tree.data, "fst"));
+
+    // File-name order puts 01_first.wasm before 02_second.wasm so `first` wins `choose_server`.
+    let choose = proxy.plugins().dispatch(
+        &crate::plugins::Event::ChooseServer {
+            player: serde_json::json!({"name": "Tester"}),
+            server: "a".into(),
+        },
+        proxy.as_ref(),
+    );
+    assert_eq!(choose.server.as_deref(), Some("from_first"));
+
+    // `plugin list` shows name, version, file, enabled/disabled, events.
+    let Outcome::Lines(list_lines) = console::execute(&proxy, "plugin list").await else {
+        panic!("expected lines");
+    };
+    let list_joined = list_lines.join("\n");
+    assert!(
+        list_joined
+            .contains("first 1.0.0 (01_first.wasm) [enabled] events: choose_server, command"),
+        "{list_joined}"
+    );
+    assert!(
+        list_joined
+            .contains("second 1.0.0 (02_second.wasm) [enabled] events: choose_server, command"),
+        "{list_joined}"
+    );
+
+    // Reloading `second` with invalid bytes or trapping sweep_init keeps the old v1 instance.
+    std::fs::write(proxy.plugins_dir().join("02_second.wasm"), b"not wasm").unwrap();
+    let Outcome::Lines(err_corrupt) = console::execute(&proxy, "plugin reload second").await else {
+        panic!("expected lines");
+    };
+    assert!(err_corrupt[0].starts_with("Error:"), "{err_corrupt:?}");
+
+    std::fs::write(
+        proxy.plugins_dir().join("02_second.wasm"),
+        wat_trapping_init_plugin(),
+    )
+    .unwrap();
+    let Outcome::Lines(err_trap) = console::execute(&proxy, "plugin reload second").await else {
+        panic!("expected lines");
+    };
+    assert!(err_trap[0].starts_with("Error:"), "{err_trap:?}");
+
+    // Old v1 instance is still serving `sec`.
+    let Outcome::Lines(sec_old) = console::execute(&proxy, "sec").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(sec_old, vec!["sec_v1"]);
+
+    // Reloading `second` with a valid v2 swaps the instance and runs the new sweep_init.
+    let v2_second = wat_static_plugin(
+        r#"{"abi":1,"name":"second","version":"2.0.0","events":["choose_server","command"],"commands":[{"name":"sec"}]}"#,
+        Some(r#"{"server":"from_second_v2","reply":"sec_v2"}"#),
+        Some(r#"{"op":"data_set","key":"init_ran","value":"v2"}"#),
+    );
+    std::fs::write(proxy.plugins_dir().join("02_second.wasm"), &v2_second).unwrap();
+    let Outcome::Lines(ok_reload) = console::execute(&proxy, "plugin reload second").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        ok_reload[0].contains("Reloaded plugin second 2.0.0"),
+        "{ok_reload:?}"
+    );
+    assert_eq!(
+        proxy.call(
+            "second",
+            &serde_json::json!({"op": "data_get", "key": "init_ran"}),
+        ),
+        serde_json::json!("v2")
+    );
+    let Outcome::Lines(sec_new) = console::execute(&proxy, "sec").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(sec_new, vec!["sec_v2"]);
+
+    // `plugin reload all` reloads each plugin independently (one fails, one succeeds).
+    let v2_first = wat_static_plugin(
+        r#"{"abi":1,"name":"first","version":"2.0.0","events":["choose_server","command"],"commands":[{"name":"fst"}]}"#,
+        Some(r#"{"server":"from_first_v2","reply":"fst_v2"}"#),
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_first.wasm"), &v2_first).unwrap();
+    std::fs::write(
+        proxy.plugins_dir().join("02_second.wasm"),
+        wat_trapping_init_plugin(),
+    )
+    .unwrap();
+    let Outcome::Lines(reload_all) = console::execute(&proxy, "plugin reload all").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(reload_all.len(), 2, "{reload_all:?}");
+    assert!(
+        reload_all[0].contains("Reloaded plugin first 2.0.0"),
+        "{reload_all:?}"
+    );
+    assert!(
+        reload_all[1].starts_with("Error: failed to reload second"),
+        "{reload_all:?}"
+    );
+
+    let Outcome::Lines(fst_new) = console::execute(&proxy, "fst").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(fst_new, vec!["fst_v2"]);
+    let Outcome::Lines(sec_still_v2) = console::execute(&proxy, "sec").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(sec_still_v2, vec!["sec_v2"]);
+
+    // In-game `/plugin` command is gated by `sweep.command.plugin`.
+    let mut w = Writer::new();
+    w.string("plugin list");
+    c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    let denied = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(
+        &denied.data,
+        "You don't have permission to use this command."
+    ));
+
+    console::execute(
+        &proxy,
+        "perm user tester permission set sweep.command.plugin true",
+    )
+    .await;
+    let mut w = Writer::new();
+    w.string("plugin list");
+    c.send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    let allowed = expect(&mut c, ids.play_cb_system_chat).await;
+    assert!(contains(&allowed.data, "2 plugin(s) loaded"));
+
+    // Tab suggestions for `plugin`.
+    assert_eq!(
+        crate::admin::plugin_suggestions(&proxy, &["re"]),
+        vec!["reload".to_string()]
+    );
+    assert_eq!(
+        crate::admin::plugin_suggestions(&proxy, &["reload", ""]),
+        vec!["first".to_string(), "second".to_string(), "all".to_string()]
+    );
+
+    // Failure-disabled plugin shows `[disabled]` in `plugin list` and re-enables on reload.
+    let bad_event_wasm = wat_static_plugin(
+        r#"{"abi":1,"name":"broken","version":"1.0.0","events":["disconnect"]}"#,
+        Some("not json{"),
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("03_broken.wasm"), &bad_event_wasm).unwrap();
+    console::execute(&proxy, "plugin load 03_broken.wasm").await;
+    for _ in 0..5 {
+        proxy.plugins().dispatch(
+            &crate::plugins::Event::Disconnect {
+                player: serde_json::json!({"name": "Tester"}),
+            },
+            proxy.as_ref(),
+        );
+    }
+    let Outcome::Lines(list_with_disabled) = console::execute(&proxy, "plugin list").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        list_with_disabled
+            .iter()
+            .any(|l| l.contains("broken 1.0.0 (03_broken.wasm) [disabled]")),
+        "{list_with_disabled:?}"
+    );
+    let fixed_wasm = wat_static_plugin(
+        r#"{"abi":1,"name":"broken","version":"1.0.1","events":["disconnect"]}"#,
+        None,
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("03_broken.wasm"), &fixed_wasm).unwrap();
+    console::execute(&proxy, "plugin reload broken").await;
+    let Outcome::Lines(list_reenabled) = console::execute(&proxy, "plugin list").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        list_reenabled
+            .iter()
+            .any(|l| l.contains("broken 1.0.1 (03_broken.wasm) [enabled]")),
+        "{list_reenabled:?}"
+    );
+}
+
+#[tokio::test]
+async fn plugin_unload_releases_timers_menus_npcs_and_login_holds() {
+    use crate::plugins::Host;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    std::fs::create_dir_all(proxy.plugins_dir()).unwrap();
+
+    // First join Alice before loading the login-holding plugin.
+    let mut c_alice = join_proto(addr, "Alice", proto).await;
+
+    std::fs::write(
+        proxy.plugins_dir().join("01_owner.wasm"),
+        wat_timer_counter_and_hold_plugin("owner", 5000),
+    )
+    .unwrap();
+    let Outcome::Lines(loaded) = console::execute(&proxy, "plugin load 01_owner.wasm").await else {
+        panic!("expected lines");
+    };
+    assert!(loaded[0].contains("Loaded plugin owner"), "{loaded:?}");
+
+    // Persist a config file + data key (both must remain after unload).
+    let _ = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "config", "default": "k = 1\n"}),
+    );
+
+    // 1) Start a 60 ms repeating timer and verify it fires at least once.
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({"op": "schedule", "id": "hb", "every_ms": 60}),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    let first_tick = wait_for_data(&proxy, "owner", "ticks").await;
+    let ticks_before_unload = first_tick.as_u64().unwrap();
+
+    // 2) Open a GUI menu for Alice.
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({
+                "op": "gui_open",
+                "player": "Alice",
+                "id": "main",
+                "title": "&8Menu",
+                "rows": 1,
+                "items": [{"slot": 0, "item": "stone"}],
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c_alice, ids.play_cb_open_screen).await;
+    expect(&mut c_alice, ids.play_cb_container_content).await;
+
+    // 3) Create an NPC on server "a" and observe spawn on Alice.
+    assert_eq!(
+        proxy.call(
+            "owner",
+            &serde_json::json!({
+                "op": "npc_create",
+                "id": "guide",
+                "server": "a",
+                "x": 1.0,
+                "y": 64.0,
+                "z": 1.0,
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c_alice, ids.play_cb_player_info_update).await;
+    let spawn = expect(&mut c_alice, ids.play_cb_spawn_entity).await;
+    let npc_entity_id = spawn.reader().varint().unwrap();
+    expect(&mut c_alice, ids.play_cb_entity_metadata).await;
+    expect(&mut c_alice, ids.play_cb_head_rotation).await;
+    expect(&mut c_alice, ids.play_cb_teams).await;
+
+    // 4) Start Bob connecting -> held by `owner` for 5000 ms.
+    let mut c_bob = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(proto).string("localhost").u16(25565).varint(2);
+    c_bob.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Bob").uuid(&uuid::Uuid::nil());
+    c_bob.send(&w.packet(0x00)).await.unwrap();
+
+    // Wait briefly so Bob enters login hold, then verify Bob hasn't gotten compression/login yet.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Unload `owner`!
+    let unload_started = std::time::Instant::now();
+    let Outcome::Lines(unloaded) = console::execute(&proxy, "plugin unload owner").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(unloaded, vec!["Unloaded plugin owner."]);
+
+    // Alice receives Close Container 127 and Remove Entities (for NPC) — and NO gui_close event!
+    let mut saw_close = false;
+    let mut saw_remove = false;
+    for _ in 0..8 {
+        let pkt = tokio::time::timeout(Duration::from_secs(2), c_alice.read())
+            .await
+            .expect("expected close/despawn packet on Alice")
+            .unwrap();
+        if pkt.id == ids.play_cb_container_close {
+            assert_eq!(pkt.reader().varint().unwrap(), 127);
+            saw_close = true;
+        } else if pkt.id == ids.play_cb_remove_entities {
+            let mut r = pkt.reader();
+            let count = r.varint().unwrap();
+            let mut removed = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                removed.push(r.varint().unwrap());
+            }
+            assert!(removed.contains(&npc_entity_id), "{removed:?}");
+            saw_remove = true;
+        }
+        if saw_close && saw_remove {
+            break;
+        }
+    }
+    assert!(saw_close, "Alice did not receive Close Container 127");
+    assert!(saw_remove, "Alice did not receive Remove Entities for NPC");
+    assert!(
+        proxy
+            .call(
+                "owner",
+                &serde_json::json!({"op": "data_get", "key": "gui_closed"}),
+            )
+            .is_null(),
+        "unload must not emit gui_close"
+    );
+
+    // Bob's held login completes immediately (well under the 5000 ms hold).
+    expect(&mut c_bob, 0x03).await;
+    assert!(
+        unload_started.elapsed() < Duration::from_secs(1),
+        "held login should have been released on unload"
+    );
+
+    // Timers stopped firing.
+    let ticks_at_unload = proxy
+        .call(
+            "owner",
+            &serde_json::json!({"op": "data_get", "key": "ticks"}),
+        )
+        .as_u64()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let ticks_later = proxy
+        .call(
+            "owner",
+            &serde_json::json!({"op": "data_get", "key": "ticks"}),
+        )
+        .as_u64()
+        .unwrap();
+    assert!(ticks_at_unload >= ticks_before_unload);
+    assert_eq!(
+        ticks_later, ticks_at_unload,
+        "timer kept firing after unload"
+    );
+
+    // Data and config files remain on disk.
+    assert!(proxy.plugins_dir().join("owner.data.json").exists());
+    assert!(proxy.plugins_dir().join("owner.toml").exists());
+}
+
+#[tokio::test]
+async fn plugin_reload_drops_late_http_responses() {
+    use crate::plugins::Host;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap().to_string();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut rx = release_rx.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() >= 16384 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = rx.wait_for(|v| *v).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate";
+                let _ = stream.write_all(resp).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    std::fs::create_dir_all(proxy.plugins_dir()).unwrap();
+
+    let manifest_v1 = r#"{"abi":1,"name":"httprel","version":"1.0.0","events":["command","http_response"],"commands":[{"name":"gohttp"}],"http":["127.0.0.1"]}"#;
+    let req_json = format!(r#"{{"op":"http","url":"http://{http_addr}/slow"}}"#);
+    let wasm_v1 = wat_http_tester_plugin(manifest_v1, &req_json);
+    std::fs::write(proxy.plugins_dir().join("01_http.wasm"), &wasm_v1).unwrap();
+    console::execute(&proxy, "plugin load 01_http.wasm").await;
+
+    // Trigger in-flight HTTP request in v1.
+    let Outcome::Lines(lines) = console::execute(&proxy, "gohttp").await else {
+        panic!("expected lines");
+    };
+    assert!(lines[0].contains("id"), "{lines:?}");
+
+    // Reload to v2 while the v1 HTTP request is still blocked on the server.
+    let manifest_v2 = r#"{"abi":1,"name":"httprel","version":"2.0.0","events":["command","http_response"],"commands":[{"name":"gohttp"}],"http":["127.0.0.1"]}"#;
+    let wasm_v2 = wat_http_tester_plugin(manifest_v2, &req_json);
+    std::fs::write(proxy.plugins_dir().join("01_http.wasm"), &wasm_v2).unwrap();
+    let Outcome::Lines(reloaded) = console::execute(&proxy, "plugin reload httprel").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        reloaded[0].contains("Reloaded plugin httprel 2.0.0"),
+        "{reloaded:?}"
+    );
+
+    // Clear `resp` key, then release the old HTTP response.
+    proxy.call(
+        "httprel",
+        &serde_json::json!({"op": "data_set", "key": "resp", "value": null}),
+    );
+    let _ = release_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Late response for old instance must be dropped (not delivered to v2).
+    assert!(
+        proxy
+            .call(
+                "httprel",
+                &serde_json::json!({"op": "data_get", "key": "resp"}),
+            )
+            .is_null(),
+        "late HTTP response from old instance reached new instance!"
+    );
+
+    // A fresh HTTP request issued by v2 DOES arrive normally.
+    console::execute(&proxy, "gohttp").await;
+    let fresh = wait_for_data(&proxy, "httprel", "resp").await;
+    let ev: serde_json::Value =
+        serde_json::from_str(&fresh.as_str().unwrap().replace('\'', "\"")).unwrap();
+    assert_eq!(ev["status"], 200);
+    assert_eq!(ev["body"], "late");
+}
+
+#[tokio::test]
+async fn plugins_auto_reload_picks_up_changed_and_new_files() {
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            plugins_auto_reload: true,
+            ..Default::default()
+        },
+        &[("a", a)],
+    )
+    .await;
+    std::fs::create_dir_all(proxy.plugins_dir()).unwrap();
+
+    // 1) New file picked up by `check_plugins_auto_reload_once`.
+    let v1 = wat_static_plugin(
+        r#"{"abi":1,"name":"autowatch","version":"1.0.0","events":["choose_server"]}"#,
+        Some(r#"{"server":"srv_v1"}"#),
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("02_auto.wasm"), &v1).unwrap();
+    proxy.check_plugins_auto_reload_once().await;
+
+    let info = proxy.plugins().info();
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0].version, "1.0.0");
+
+    // 2) Changed file picked up by `check_plugins_auto_reload_once`.
+    let v2 = wat_static_plugin(
+        r#"{"abi":1,"name":"autowatch","version":"2.0.0-updated","events":["choose_server"]}"#,
+        Some(r#"{"server":"srv_v2"}"#),
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("02_auto.wasm"), &v2).unwrap();
+    proxy.check_plugins_auto_reload_once().await;
+
+    let info = proxy.plugins().info();
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0].version, "2.0.0-updated");
+
+    // 3) Injectable interval `spawn_auto_reload` picks up a new earlier file in file-name order.
+    proxy.spawn_auto_reload(Duration::from_millis(25));
+    let early = wat_static_plugin(
+        r#"{"abi":1,"name":"early","version":"1.0.0","events":["choose_server"]}"#,
+        Some(r#"{"server":"srv_early"}"#),
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_early.wasm"), &early).unwrap();
+
+    let mut found = false;
+    for _ in 0..40 {
+        if proxy.plugins().info().len() == 2 {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(found, "spawn_auto_reload did not pick up 01_early.wasm");
+
+    let ev = crate::plugins::Event::ChooseServer {
+        player: serde_json::json!({"name": "Tester"}),
+        server: "a".into(),
+    };
+    assert_eq!(
+        proxy
+            .plugins()
+            .dispatch(&ev, proxy.as_ref())
+            .server
+            .as_deref(),
+        Some("srv_early")
+    );
+}
+
+fn wat_init_ops_reload_plugin(
+    manifest_json: &str,
+    init_reqs: &[&str],
+    tick_key: Option<&str>,
+    trap_in_init: bool,
+) -> Vec<u8> {
+    let m_len = manifest_json.len();
+    let m_esc = wat_escape(manifest_json);
+
+    let mut data_defs = String::new();
+    let mut init_calls = String::new();
+    let mut offset = 256usize;
+    for req in init_reqs {
+        let len = req.len();
+        data_defs.push_str(&format!(
+            "(data (i32.const {offset}) \"{}\")\n",
+            wat_escape(req)
+        ));
+        init_calls.push_str(&format!(
+            "(drop (call $host_call (i32.const {offset}) (i32.const {len})))\n"
+        ));
+        offset += len + 16;
+    }
+
+    let old_t_req = r#"{"op":"data_set","key":"saw_old_t","value":true}"#;
+    let init_t_req = r#"{"op":"data_set","key":"saw_init_timer","value":true}"#;
+    let shared_t_req = r#"{"op":"data_set","key":"saw_shared_t","value":true}"#;
+    let http_req = r#"{"op":"data_set","key":"saw_http","value":true}"#;
+    let tick_req_storage = tick_key
+        .map(|k| format!(r#"{{"op":"data_set","key":"{k}","value":true}}"#))
+        .unwrap_or_default();
+
+    let old_off = offset.max(2048);
+    let init_off = old_off + 128;
+    let shared_off = init_off + 128;
+    let http_off = shared_off + 128;
+    let tick_off = http_off + 128;
+
+    let timer_handler = if let Some(_k) = tick_key {
+        format!(
+            r#"
+            (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 116))
+                (then
+                    (drop (call $host_call (i32.const {tick_off}) (i32.const {})))
+                    (return (i64.const 0))
+                )
+            )
+            "#,
+            tick_req_storage.len()
+        )
+    } else {
+        format!(
+            r#"
+            (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 116))
+                (then
+                    (local.set $first (i32.load8_u (i32.add (local.get $ptr) (i32.const 23))))
+                    (if (i32.eq (local.get $first) (i32.const 111))
+                        (then (drop (call $host_call (i32.const {old_off}) (i32.const {old_len}))))
+                    )
+                    (if (i32.eq (local.get $first) (i32.const 105))
+                        (then (drop (call $host_call (i32.const {init_off}) (i32.const {init_len}))))
+                    )
+                    (if (i32.eq (local.get $first) (i32.const 115))
+                        (then (drop (call $host_call (i32.const {shared_off}) (i32.const {shared_len}))))
+                    )
+                    (return (i64.const 0))
+                )
+            )
+            "#,
+            old_len = old_t_req.len(),
+            init_len = init_t_req.len(),
+            shared_len = shared_t_req.len(),
+        )
+    };
+
+    let tick_data = if tick_key.is_some() {
+        format!(
+            r#"(data (i32.const {tick_off}) "{}")"#,
+            wat_escape(&tick_req_storage)
+        )
+    } else {
+        String::new()
+    };
+
+    let init_ret = if trap_in_init {
+        "(unreachable)\n(i64.const 0)".to_string()
+    } else {
+        format!("(call $pack (i32.const 16) (i32.const {m_len}))")
+    };
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 2)
+            (global $heap (mut i32) (i32.const 8192))
+            (data (i32.const 16) "{m_esc}")
+            {data_defs}
+            (data (i32.const {old_off}) "{old_esc}")
+            (data (i32.const {init_off}) "{init_esc}")
+            (data (i32.const {shared_off}) "{shared_esc}")
+            (data (i32.const {http_off}) "{http_esc}")
+            {tick_data}
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                {init_calls}
+                {init_ret}
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $first i32)
+                {timer_handler}
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 104))
+                    (then
+                        (drop (call $host_call (i32.const {http_off}) (i32.const {http_len})))
+                        (return (i64.const 0))
+                    )
+                )
+                (i64.const 0)
+            )
+        )
+        "#,
+        old_esc = wat_escape(old_t_req),
+        init_esc = wat_escape(init_t_req),
+        shared_esc = wat_escape(shared_t_req),
+        http_esc = wat_escape(http_req),
+        http_len = http_req.len(),
+    );
+    wat::parse_str(&src).expect("valid init ops wat")
+}
+
+#[tokio::test]
+async fn plugin_reload_keeps_sweep_init_timers_npcs_and_http_while_releasing_old_ones() {
+    use crate::plugins::Host;
+
+    let http_addr = spawn_http_server("200 OK", "", b"ok-from-init".to_vec()).await;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    std::fs::create_dir_all(proxy.plugins_dir()).unwrap();
+
+    let mut c_alice = join_proto(addr, "Alice", proto).await;
+
+    // v1 loaded cleanly, then creates old-only timer/NPC and shared-id timer/NPC.
+    let v1_manifest = r#"{"abi":1,"name":"initops","version":"1.0.0","events":["timer","http_response"],"http":["127.0.0.1"]}"#;
+    let v1_wasm = wat_init_ops_reload_plugin(v1_manifest, &[], Some("v1_fired"), false);
+    std::fs::write(proxy.plugins_dir().join("01_initops.wasm"), &v1_wasm).unwrap();
+    let Outcome::Lines(loaded) = console::execute(&proxy, "plugin load 01_initops.wasm").await
+    else {
+        panic!("expected lines");
+    };
+    assert!(
+        loaded[0].contains("Loaded plugin initops 1.0.0"),
+        "{loaded:?}"
+    );
+
+    assert_eq!(
+        proxy.call(
+            "initops",
+            &serde_json::json!({"op": "schedule", "id": "old_t", "every_ms": 60}),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(
+        proxy.call(
+            "initops",
+            &serde_json::json!({"op": "schedule", "id": "shared_t", "every_ms": 60}),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    assert_eq!(wait_for_data(&proxy, "initops", "v1_fired").await, true);
+
+    assert_eq!(
+        proxy.call(
+            "initops",
+            &serde_json::json!({
+                "op": "npc_create",
+                "id": "old_npc",
+                "server": "a",
+                "x": 1.0,
+                "y": 64.0,
+                "z": 1.0,
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c_alice, ids.play_cb_player_info_update).await;
+    let old_spawn = expect(&mut c_alice, ids.play_cb_spawn_entity).await;
+    let old_npc_entity_id = old_spawn.reader().varint().unwrap();
+    expect(&mut c_alice, ids.play_cb_entity_metadata).await;
+    expect(&mut c_alice, ids.play_cb_head_rotation).await;
+    expect(&mut c_alice, ids.play_cb_teams).await;
+
+    assert_eq!(
+        proxy.call(
+            "initops",
+            &serde_json::json!({
+                "op": "npc_create",
+                "id": "shared_npc",
+                "server": "a",
+                "x": 2.0,
+                "y": 64.0,
+                "z": 2.0,
+            }),
+        ),
+        serde_json::json!({"ok": true})
+    );
+    expect(&mut c_alice, ids.play_cb_player_info_update).await;
+    expect(&mut c_alice, ids.play_cb_spawn_entity).await;
+    expect(&mut c_alice, ids.play_cb_entity_metadata).await;
+    expect(&mut c_alice, ids.play_cb_head_rotation).await;
+    expect(&mut c_alice, ids.play_cb_teams).await;
+
+    // v2 schedules timers, creates/replaces NPCs, and issues an HTTP request inside sweep_init.
+    let v2_manifest = r#"{"abi":1,"name":"initops","version":"2.0.0","events":["timer","http_response"],"http":["127.0.0.1"]}"#;
+    let init_t_req = r#"{"op":"schedule","id":"init_timer","every_ms":60}"#;
+    let shared_t_req = r#"{"op":"schedule","id":"shared_t","every_ms":60}"#;
+    let init_npc_req =
+        r#"{"op":"npc_create","id":"init_npc","server":"a","x":3.0,"y":64.0,"z":3.0}"#;
+    let shared_npc_req =
+        r#"{"op":"npc_create","id":"shared_npc","server":"a","x":5.0,"y":64.0,"z":5.0}"#;
+    let http_req = format!(r#"{{"op":"http","url":"http://{http_addr}/init"}}"#);
+    let v2_wasm = wat_init_ops_reload_plugin(
+        v2_manifest,
+        &[
+            init_t_req,
+            shared_t_req,
+            init_npc_req,
+            shared_npc_req,
+            &http_req,
+        ],
+        None,
+        false,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_initops.wasm"), &v2_wasm).unwrap();
+    let Outcome::Lines(reloaded) = console::execute(&proxy, "plugin reload initops").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        reloaded[0].contains("Reloaded plugin initops 2.0.0"),
+        "{reloaded:?}"
+    );
+
+    // Timers scheduled in v2's sweep_init fire to v2, and HTTP response from sweep_init arrives.
+    assert_eq!(
+        wait_for_data(&proxy, "initops", "saw_init_timer").await,
+        true
+    );
+    assert_eq!(wait_for_data(&proxy, "initops", "saw_shared_t").await, true);
+    assert_eq!(wait_for_data(&proxy, "initops", "saw_http").await, true);
+
+    // Wait past several timer intervals and confirm old-only timer never fires to v2.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        proxy
+            .call(
+                "initops",
+                &serde_json::json!({"op": "data_get", "key": "saw_old_t"}),
+            )
+            .is_null(),
+        "old instance timer must not fire after reload"
+    );
+
+    // NPCs created/replaced in v2's sweep_init still exist, and old-only NPC is gone.
+    let list = proxy.call("initops", &serde_json::json!({"op": "npc_list"}));
+    let arr = list.as_array().unwrap();
+    let npc_ids: Vec<&str> = arr.iter().map(|n| n["id"].as_str().unwrap()).collect();
+    assert_eq!(npc_ids, vec!["init_npc", "shared_npc"], "{arr:?}");
+    assert_eq!(arr[1]["x"], 5.0);
+
+    // Alice receives Remove Entities for `old_npc` (and not for `init_npc` / `shared_npc`).
+    let mut saw_old_remove = false;
+    for _ in 0..16 {
+        let Ok(pkt) = tokio::time::timeout(Duration::from_millis(400), c_alice.read()).await else {
+            break;
+        };
+        let pkt = pkt.unwrap();
+        if pkt.id == ids.play_cb_remove_entities {
+            let mut r = pkt.reader();
+            let count = r.varint().unwrap();
+            let mut removed = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                removed.push(r.varint().unwrap());
+            }
+            if removed.contains(&old_npc_entity_id) {
+                saw_old_remove = true;
+            }
+        }
+    }
+    assert!(saw_old_remove, "Alice did not receive despawn for old_npc");
+
+    // Failed reload after creating a new-instance NPC/timer in sweep_init keeps v2 intact
+    // and cleans up the partial v3 resources.
+    let v3_trap = wat_init_ops_reload_plugin(
+        v2_manifest,
+        &[
+            r#"{"op":"schedule","id":"bad_t","every_ms":60}"#,
+            r#"{"op":"npc_create","id":"bad_npc","server":"a","x":9.0,"y":64.0,"z":9.0}"#,
+        ],
+        None,
+        true,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_initops.wasm"), &v3_trap).unwrap();
+    let Outcome::Lines(err_reload) = console::execute(&proxy, "plugin reload initops").await else {
+        panic!("expected lines");
+    };
+    assert!(err_reload[0].starts_with("Error:"), "{err_reload:?}");
+
+    let list_after_fail = proxy.call("initops", &serde_json::json!({"op": "npc_list"}));
+    let arr_after_fail = list_after_fail.as_array().unwrap();
+    let ids_after_fail: Vec<&str> = arr_after_fail
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids_after_fail, vec!["init_npc", "shared_npc"]);
+
+    // Unload releases all remaining timers and NPCs owned by v2.
+    let Outcome::Lines(unloaded) = console::execute(&proxy, "plugin unload initops").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(unloaded, vec!["Unloaded plugin initops."]);
+    assert_eq!(
+        proxy.call("initops", &serde_json::json!({"op": "npc_list"})),
+        serde_json::json!([])
+    );
+    proxy.call(
+        "initops",
+        &serde_json::json!({"op": "data_set", "key": "saw_init_timer", "value": null}),
+    );
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        proxy
+            .call(
+                "initops",
+                &serde_json::json!({"op": "data_get", "key": "saw_init_timer"}),
+            )
+            .is_null(),
+        "timer must stop after unload"
+    );
 }

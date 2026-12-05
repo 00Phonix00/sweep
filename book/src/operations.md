@@ -83,6 +83,22 @@ docker run -d --name sweep \
 
 `docker stop` sends `SIGTERM`, which Sweep handles cleanly.
 
+## Running on Pterodactyl
+
+A production Pterodactyl `PTDL_v2` egg is provided at [`deploy/pterodactyl/egg-sweep.json`](https://github.com/00Phonix00/sweep/blob/main/deploy/pterodactyl/egg-sweep.json) ([direct download](https://raw.githubusercontent.com/00Phonix00/sweep/main/deploy/pterodactyl/egg-sweep.json)).
+
+1. Download `egg-sweep.json` from the link above.
+2. In the Pterodactyl Admin panel, open **Nests**, select a nest (such as *Minecraft*), click **Import Egg**, and upload `egg-sweep.json`.
+3. Create a server using the **Sweep** egg (`ghcr.io/parkervcp/yolks:debian`, supports `x86_64` and `aarch64`).
+
+The install script automatically fetches the matching Linux binary from GitHub Releases, verifies it against `SHA256SUMS`, creates `plugins/`, and generates a starter `sweep.toml` bound to `0.0.0.0:${SERVER_PORT}` (and syncs `bind` to the allocated port on startup). Configurable egg variables:
+
+- `VERSION` (`latest`, or a release tag such as `v0.4.0`)
+- `CONFIG_FILE` (`sweep.toml`)
+- `LOG_LEVEL` (`sweep=info`, passed via `RUST_LOG`)
+- `LOG_FORMAT` (`text` or `json`, passed via `SWEEP_LOG_FORMAT`)
+- `AUTO_UPDATE` (`0` or `1`; when `1`, re-downloads `VERSION` on server start)
+
 ## Running as a Service (`systemd`)
 
 When standard input reaches EOF, Sweep continues running normally without an interactive console. `SIGTERM` (systemd's default stop signal) and `SIGINT` both trigger a clean shutdown, and `SIGHUP` reloads `sweep.toml`.

@@ -1,0 +1,82 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-04-12T00:00:00+00:00",
+    "name": "Sweep",
+    "author": "00Phonix00",
+    "description": "Sweep is a lightweight Minecraft proxy written in Rust for Minecraft 1.20.2 - 26.2 with seamless server switching, LuckPerms-compatible SQL permissions, integrated limbo, Floodgate support, and sandboxed WebAssembly plugins.",
+    "features": [],
+    "docker_images": {
+        "Debian": "ghcr.io/parkervcp/yolks:debian"
+    },
+    "file_denylist": [],
+    "startup": "if [ \"{{AUTO_UPDATE}}\" = \"1\" ]; then ARCH=$(uname -m); case \"$ARCH\" in x86_64) ASSET=\"sweep-linux-x86_64\" ;; aarch64|arm64) ASSET=\"sweep-linux-aarch64\" ;; *) echo \"Unsupported architecture: $ARCH\"; exit 1 ;; esac; if [ \"{{VERSION}}\" = \"latest\" ]; then BASE=\"https://github.com/00Phonix00/sweep/releases/latest/download\"; else VER=\"{{VERSION}}\"; case \"$VER\" in v*) ;; *) VER=\"v$VER\" ;; esac; BASE=\"https://github.com/00Phonix00/sweep/releases/download/$VER\"; fi; echo \"Downloading $ASSET ($BASE)...\"; curl -fsSL \"$BASE/$ASSET\" -o ./sweep.tmp && if curl -fsSL \"$BASE/SHA256SUMS\" -o ./SHA256SUMS.tmp 2>/dev/null; then EXPECTED=$(awk -v f=\"$ASSET\" '$2 == f {print $1}' ./SHA256SUMS.tmp); ACTUAL=$(sha256sum ./sweep.tmp | awk '{print $1}'); rm -f ./SHA256SUMS.tmp; if [ -n \"$EXPECTED\" ] && [ \"$EXPECTED\" != \"$ACTUAL\" ]; then echo \"SHA-256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)\"; rm -f ./sweep.tmp; exit 1; fi; fi && mv ./sweep.tmp ./sweep && chmod +x ./sweep; fi; if [ -f \"{{CONFIG_FILE}}\" ]; then sed -i '0,/^bind[[:space:]]*=/s|^bind[[:space:]]*=.*|bind = \"0.0.0.0:{{SERVER_PORT}}\"|' \"{{CONFIG_FILE}}\"; fi; RUST_LOG=\"{{LOG_LEVEL}}\" SWEEP_LOG_FORMAT=\"{{LOG_FORMAT}}\" exec ./sweep \"{{CONFIG_FILE}}\"",
+    "config": {
+        "files": "{}",
+        "startup": "{\r\n    \"done\": \"Sweep listening on\"\r\n}",
+        "logs": "{}",
+        "stop": "stop"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/usr/bin/env bash\nset -euo pipefail\n\nif ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then\n    apt-get update\n    apt-get install -y --no-install-recommends curl jq ca-certificates\n    rm -rf /var/lib/apt/lists/*\nfi\n\ncd /mnt/server\nmkdir -p /mnt/server/plugins\n\nARCH=$(uname -m)\ncase \"$ARCH\" in\n    x86_64)\n        ASSET=\"sweep-linux-x86_64\"\n        ;;\n    aarch64|arm64)\n        ASSET=\"sweep-linux-aarch64\"\n        ;;\n    *)\n        echo \"Unsupported architecture: $ARCH\" >&2\n        exit 1\n        ;;\nesac\n\nVERSION=\"${VERSION:-latest}\"\nCONFIG_FILE=\"${CONFIG_FILE:-sweep.toml}\"\n\nif [ \"$VERSION\" = \"latest\" ]; then\n    RELEASE_API=\"https://api.github.com/repos/00Phonix00/sweep/releases/latest\"\nelse\n    case \"$VERSION\" in\n        v*) ;;\n        *) VERSION=\"v$VERSION\" ;;\n    esac\n    RELEASE_API=\"https://api.github.com/repos/00Phonix00/sweep/releases/tags/${VERSION}\"\nfi\n\necho \"Fetching Sweep release metadata from ${RELEASE_API}...\"\nRELEASE_JSON=$(curl -fsSL -H \"Accept: application/vnd.github+json\" \"$RELEASE_API\")\n\nDOWNLOAD_URL=$(printf '%s' \"$RELEASE_JSON\" | jq -r --arg name \"$ASSET\" '.assets[] | select(.name == $name) | .browser_download_url' | head -n 1)\nif [ -z \"$DOWNLOAD_URL\" ] || [ \"$DOWNLOAD_URL\" = \"null\" ]; then\n    echo \"Could not find release asset '${ASSET}' in ${RELEASE_API}\" >&2\n    exit 1\nfi\n\necho \"Downloading ${ASSET} from ${DOWNLOAD_URL}...\"\ncurl -fsSL \"$DOWNLOAD_URL\" -o /mnt/server/sweep.tmp\n\nCHECKSUMS_URL=$(printf '%s' \"$RELEASE_JSON\" | jq -r '.assets[] | select(.name == \"SHA256SUMS\") | .browser_download_url' | head -n 1)\nif [ -n \"$CHECKSUMS_URL\" ] && [ \"$CHECKSUMS_URL\" != \"null\" ]; then\n    echo \"Verifying SHA-256 checksum...\"\n    curl -fsSL \"$CHECKSUMS_URL\" -o /mnt/server/SHA256SUMS.tmp\n    EXPECTED=$(awk -v f=\"$ASSET\" '$2 == f {print $1}' /mnt/server/SHA256SUMS.tmp)\n    ACTUAL=$(sha256sum /mnt/server/sweep.tmp | awk '{print $1}')\n    rm -f /mnt/server/SHA256SUMS.tmp\n    if [ -n \"$EXPECTED\" ] && [ \"$EXPECTED\" != \"$ACTUAL\" ]; then\n        echo \"SHA-256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}\" >&2\n        rm -f /mnt/server/sweep.tmp\n        exit 1\n    fi\n    echo \"Checksum verified (${ACTUAL}).\"\nfi\n\nmv /mnt/server/sweep.tmp /mnt/server/sweep\nchmod +x /mnt/server/sweep\n\nif [ ! -f \"/mnt/server/${CONFIG_FILE}\" ]; then\n    echo \"Creating default ${CONFIG_FILE}...\"\n    SECRET=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)\n    PORT=\"${SERVER_PORT:-25565}\"\n    mkdir -p \"$(dirname \"/mnt/server/${CONFIG_FILE}\")\"\n    cat > \"/mnt/server/${CONFIG_FILE}\" <<EOF\n# Sweep proxy configuration\n\n# Address and port players connect to.\nbind = \"0.0.0.0:${PORT}\"\n\n# Server list message. \"&\" color codes are supported.\nmotd = \"&3A Sweep proxy\"\n# Maximum number of concurrent players (0 or negative disables enforcement).\nmax_players = 500\n\n# Authenticate players with Mojang.\nonline_mode = true\nprevent_proxy_connections = false\nkick_existing_player = false\n\n# Packets at least this many bytes are compressed. -1 disables compression.\ncompression_threshold = 256\n\n# Player-info forwarding: \"modern\" (Paper/Velocity), \"legacy\" (BungeeCord), or \"none\".\nforwarding = \"modern\"\nforwarding_secret = \"${SECRET}\"\n\n# Switch servers without showing the loading screen when registries match.\nseamless_switch = true\n\n# PROXY protocol support.\nproxy_protocol = false\nproxy_protocol_trusted = []\n\n# Server list ping passthrough: \"disabled\", \"description\", or \"all\".\nping_passthrough = \"disabled\"\n\n# Play read timeout in seconds (0 disables).\nread_timeout_secs = 30\n\n# Servers tried in order on join and fallback.\ntry = [\"lobby\"]\n\n[servers]\nlobby = \"127.0.0.1:30066\"\nsurvival = \"127.0.0.1:30067\"\nEOF\nfi\n\necho \"Validating ${CONFIG_FILE}...\"\n/mnt/server/sweep --check \"/mnt/server/${CONFIG_FILE}\"\necho \"Sweep installation complete.\"\n",
+            "container": "debian:bookworm-slim",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Sweep Version",
+            "description": "Release version to install (e.g. latest or v0.4.0).",
+            "env_variable": "VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "Config File",
+            "description": "Path to the Sweep TOML configuration file relative to the server directory.",
+            "env_variable": "CONFIG_FILE",
+            "default_value": "sweep.toml",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Log Level",
+            "description": "Tracing filter passed via RUST_LOG (e.g. sweep=info, sweep=debug, warn).",
+            "env_variable": "LOG_LEVEL",
+            "default_value": "sweep=info",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Log Format",
+            "description": "Log output format passed via SWEEP_LOG_FORMAT (text or json).",
+            "env_variable": "LOG_FORMAT",
+            "default_value": "text",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:text,json",
+            "field_type": "text"
+        },
+        {
+            "name": "Auto Update",
+            "description": "When set to 1, downloads the configured VERSION from GitHub Releases on every server start.",
+            "env_variable": "AUTO_UPDATE",
+            "default_value": "0",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|boolean",
+            "field_type": "text"
+        }
+    ]
+}

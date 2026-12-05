@@ -47,6 +47,10 @@ docker run -d --name sweep \
   ghcr.io/00phonix00/sweep:latest
 ```
 
+### Pterodactyl
+
+A ready-to-import Pterodactyl `PTDL_v2` egg is included at [`deploy/pterodactyl/egg-sweep.json`](deploy/pterodactyl/egg-sweep.json) ([raw download](https://raw.githubusercontent.com/00Phonix00/sweep/main/deploy/pterodactyl/egg-sweep.json)). In Pterodactyl Admin → **Nests** → choose a nest (e.g. *Minecraft*) → **Import Egg**, upload `egg-sweep.json`, and create a server. The installer automatically downloads the matching `x86_64` or `aarch64` release binary, verifies its SHA-256 checksum, creates a starter `sweep.toml` bound to Pterodactyl's allocated port, and supports `VERSION`, `CONFIG_FILE`, `LOG_LEVEL`, `LOG_FORMAT`, and `AUTO_UPDATE`.
+
 ## Run
 
 ```bash

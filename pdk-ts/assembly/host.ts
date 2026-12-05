@@ -537,3 +537,316 @@ export function warn(message: string): void {
 export function error(message: string): void {
   log(LogLevel.Error, message);
 }
+
+// ---------------------------------------------------------------- added in 1.8
+
+/** Lists sorted keys stored in this plugin's KV store, optionally filtered by `prefix` (added in 1.8). */
+export function dataKeys(prefix: string | null = null): Array<string> {
+  _lastError = null;
+  const req = JsonValue.object().setString("op", "data_keys");
+  if (prefix !== null) {
+    req.setString("prefix", prefix);
+  }
+  const val = hostCall(req);
+  if (checkHostError(val)) return [];
+  if (!val.isArray()) {
+    _lastError = "unexpected host response (expected string array)";
+    return [];
+  }
+  return val.asStringArray();
+}
+
+/** Click action for a rich `TextComponent` (added in 1.8). */
+export enum ClickAction {
+  RunCommand = 0,
+  SuggestCommand = 1,
+  OpenUrl = 2,
+  CopyToClipboard = 3,
+}
+
+function clickActionToString(action: ClickAction): string {
+  switch (action) {
+    case ClickAction.RunCommand:
+      return "run_command";
+    case ClickAction.SuggestCommand:
+      return "suggest_command";
+    case ClickAction.OpenUrl:
+      return "open_url";
+    case ClickAction.CopyToClipboard:
+      return "copy_to_clipboard";
+    default:
+      return "run_command";
+  }
+}
+
+/** Structured rich-text component for the extended `message` host op (added in 1.8). */
+export class TextComponent {
+  private _text: string | null = null;
+  private _color: string | null = null;
+  private _hasBold: bool = false;
+  private _bold: bool = false;
+  private _hasItalic: bool = false;
+  private _italic: bool = false;
+  private _hasUnderlined: bool = false;
+  private _underlined: bool = false;
+  private _hasStrikethrough: bool = false;
+  private _strikethrough: bool = false;
+  private _hasObfuscated: bool = false;
+  private _obfuscated: bool = false;
+  private _hasClick: bool = false;
+  private _clickAction: ClickAction = ClickAction.RunCommand;
+  private _clickValue: string = "";
+  private _hoverText: string | null = null;
+  private _hoverComponent: TextComponent | null = null;
+  private _extra: Array<TextComponent> = [];
+
+  constructor(text: string | null = null) {
+    this._text = text;
+  }
+
+  static text(text: string): TextComponent {
+    return new TextComponent(text);
+  }
+
+  color(color: string): TextComponent {
+    this._color = color;
+    return this;
+  }
+
+  bold(bold: bool = true): TextComponent {
+    this._hasBold = true;
+    this._bold = bold;
+    return this;
+  }
+
+  italic(italic: bool = true): TextComponent {
+    this._hasItalic = true;
+    this._italic = italic;
+    return this;
+  }
+
+  underlined(underlined: bool = true): TextComponent {
+    this._hasUnderlined = true;
+    this._underlined = underlined;
+    return this;
+  }
+
+  strikethrough(strikethrough: bool = true): TextComponent {
+    this._hasStrikethrough = true;
+    this._strikethrough = strikethrough;
+    return this;
+  }
+
+  obfuscated(obfuscated: bool = true): TextComponent {
+    this._hasObfuscated = true;
+    this._obfuscated = obfuscated;
+    return this;
+  }
+
+  click(action: ClickAction, value: string): TextComponent {
+    this._hasClick = true;
+    this._clickAction = action;
+    this._clickValue = value;
+    return this;
+  }
+
+  runCommand(command: string): TextComponent {
+    return this.click(ClickAction.RunCommand, command);
+  }
+
+  suggestCommand(command: string): TextComponent {
+    return this.click(ClickAction.SuggestCommand, command);
+  }
+
+  openUrl(url: string): TextComponent {
+    return this.click(ClickAction.OpenUrl, url);
+  }
+
+  copyToClipboard(text: string): TextComponent {
+    return this.click(ClickAction.CopyToClipboard, text);
+  }
+
+  hoverText(text: string): TextComponent {
+    this._hoverText = text;
+    this._hoverComponent = null;
+    return this;
+  }
+
+  hoverComponent(component: TextComponent): TextComponent {
+    this._hoverComponent = component;
+    this._hoverText = null;
+    return this;
+  }
+
+  extra(child: TextComponent): TextComponent {
+    this._extra.push(child);
+    return this;
+  }
+
+  extras(children: Array<TextComponent>): TextComponent {
+    for (let i = 0; i < children.length; i++) {
+      this._extra.push(children[i]);
+    }
+    return this;
+  }
+
+  toJson(): JsonValue {
+    const obj = JsonValue.object();
+    const t = this._text;
+    if (t !== null) obj.setString("text", t);
+    const c = this._color;
+    if (c !== null) obj.setString("color", c);
+    if (this._hasBold) obj.setBool("bold", this._bold);
+    if (this._hasItalic) obj.setBool("italic", this._italic);
+    if (this._hasUnderlined) obj.setBool("underlined", this._underlined);
+    if (this._hasStrikethrough) obj.setBool("strikethrough", this._strikethrough);
+    if (this._hasObfuscated) obj.setBool("obfuscated", this._obfuscated);
+    if (this._hasClick) {
+      obj.set(
+        "click",
+        JsonValue.object()
+          .setString("action", clickActionToString(this._clickAction))
+          .setString("value", this._clickValue)
+      );
+    }
+    const ht = this._hoverText;
+    const hc = this._hoverComponent;
+    if (ht !== null) {
+      obj.setString("hover", ht);
+    } else if (hc !== null) {
+      obj.set("hover", hc.toJson());
+    }
+    if (this._extra.length > 0) {
+      const arr = JsonValue.array();
+      for (let i = 0; i < this._extra.length; i++) {
+        arr.push(this._extra[i].toJson());
+      }
+      obj.set("extra", arr);
+    }
+    return obj;
+  }
+}
+
+/** Sends a rich `TextComponent` message to `playerName` (added in 1.8). */
+export function messageComponent(playerName: string, component: TextComponent): bool {
+  _lastError = null;
+  const val = hostCall(
+    JsonValue.object()
+      .setString("op", "message")
+      .setString("player", playerName)
+      .set("component", component.toJson())
+  );
+  return parseOk(val);
+}
+
+/** Broadcasts a rich `TextComponent` message to every online player (added in 1.8). */
+export function broadcastComponent(component: TextComponent): bool {
+  return messageComponent("*", component);
+}
+
+/**
+ * Broadcasts a rich `TextComponent` message to all players matching `filter` (added in 1.8).
+ * Returns the number of players who received the message (`sent`), or `-1` on error.
+ */
+export function messageComponentWith(component: TextComponent, filter: MessageFilter): i32 {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "message")
+    .setString("player", "*")
+    .set("component", component.toJson());
+  filter.applyTo(req);
+  return parseCountField(hostCall(req), "sent");
+}
+
+function parseRemoved(val: JsonValue): bool {
+  if (checkHostError(val)) return false;
+  const okVal = val.get("ok");
+  if (okVal === null || !okVal.isBool() || !okVal.asBool(false)) {
+    _lastError = "unexpected host response (expected `ok: true` with boolean `removed` field)";
+    return false;
+  }
+  const rem = val.get("removed");
+  if (rem === null || !rem.isBool()) {
+    _lastError = "unexpected host response (expected boolean `removed` field)";
+    return false;
+  }
+  return rem.asBool(false);
+}
+
+/**
+ * Grants or negates a direct permission node on `playerName` (added in 1.8).
+ * Requires `.permissions(true)` in the plugin's `Manifest`.
+ */
+export function permUserSet(
+  playerName: string,
+  permission: string,
+  value: bool = true,
+  server: string | null = null,
+  expirySecs: u64 = 0
+): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "perm_user_set")
+    .setString("player", playerName)
+    .setString("permission", permission)
+    .setBool("value", value);
+  if (server !== null) req.setString("server", server);
+  if (expirySecs > 0) req.setI64("expiry_secs", <i64>expirySecs);
+  return parseOk(hostCall(req));
+}
+
+/**
+ * Removes a direct permission node from `playerName`, returning whether an entry was removed (added in 1.8).
+ * Requires `.permissions(true)` in the plugin's `Manifest`.
+ */
+export function permUserUnset(
+  playerName: string,
+  permission: string,
+  server: string | null = null
+): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "perm_user_unset")
+    .setString("player", playerName)
+    .setString("permission", permission);
+  if (server !== null) req.setString("server", server);
+  return parseRemoved(hostCall(req));
+}
+
+/**
+ * Adds `playerName` to permission `group` (added in 1.8).
+ * Requires `.permissions(true)` in the plugin's `Manifest`.
+ */
+export function permUserGroupAdd(
+  playerName: string,
+  group: string,
+  server: string | null = null,
+  expirySecs: u64 = 0
+): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "perm_user_group_add")
+    .setString("player", playerName)
+    .setString("group", group);
+  if (server !== null) req.setString("server", server);
+  if (expirySecs > 0) req.setI64("expiry_secs", <i64>expirySecs);
+  return parseOk(hostCall(req));
+}
+
+/**
+ * Removes `playerName` from permission `group`, returning whether a membership was removed (added in 1.8).
+ * Requires `.permissions(true)` in the plugin's `Manifest`.
+ */
+export function permUserGroupRemove(
+  playerName: string,
+  group: string,
+  server: string | null = null
+): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "perm_user_group_remove")
+    .setString("player", playerName)
+    .setString("group", group);
+  if (server !== null) req.setString("server", server);
+  return parseRemoved(hostCall(req));
+}

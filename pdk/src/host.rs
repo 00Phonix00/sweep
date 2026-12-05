@@ -588,6 +588,387 @@ pub fn transfer(player: &str, host: &str, port: u16) -> Result<bool, Error> {
     parse_ok(val)
 }
 
+// ---------------------------------------------------------------- added in 1.8
+
+fn data_keys_request(prefix: Option<&str>) -> Value {
+    match prefix {
+        Some(p) => json!({ "op": "data_keys", "prefix": p }),
+        None => json!({ "op": "data_keys" }),
+    }
+}
+
+/// Lists sorted keys stored in this plugin's persistent KV store, optionally filtered by `prefix` (added in 1.8).
+pub fn data_keys(prefix: Option<&str>) -> Result<Vec<String>, Error> {
+    let val = host_call(&data_keys_request(prefix))?;
+    check_host_error(&val)?;
+    Ok(serde_json::from_value(val)?)
+}
+
+/// Click action for a rich [`TextComponent`] (added in 1.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickAction {
+    RunCommand,
+    SuggestCommand,
+    OpenUrl,
+    CopyToClipboard,
+}
+
+/// Click event attached to a rich [`TextComponent`] (added in 1.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClickEvent {
+    pub action: ClickAction,
+    pub value: String,
+}
+
+impl ClickEvent {
+    /// Runs `command` when the player clicks the component.
+    pub fn run_command(command: impl Into<String>) -> Self {
+        Self {
+            action: ClickAction::RunCommand,
+            value: command.into(),
+        }
+    }
+
+    /// Inserts `command` into the player's chat input when clicked.
+    pub fn suggest_command(command: impl Into<String>) -> Self {
+        Self {
+            action: ClickAction::SuggestCommand,
+            value: command.into(),
+        }
+    }
+
+    /// Prompts the player to open `url` when clicked.
+    pub fn open_url(url: impl Into<String>) -> Self {
+        Self {
+            action: ClickAction::OpenUrl,
+            value: url.into(),
+        }
+    }
+
+    /// Copies `text` to the player's clipboard when clicked.
+    pub fn copy_to_clipboard(text: impl Into<String>) -> Self {
+        Self {
+            action: ClickAction::CopyToClipboard,
+            value: text.into(),
+        }
+    }
+}
+
+/// Hover tooltip content for a rich [`TextComponent`] (added in 1.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum HoverContent {
+    Text(String),
+    Component(Box<TextComponent>),
+}
+
+/// Structured rich-text component for the extended `message` host op (added in 1.8).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct TextComponent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underlined: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obfuscated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub click: Option<ClickEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hover: Option<HoverContent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<TextComponent>,
+}
+
+impl TextComponent {
+    /// Creates an empty component.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a component with literal `text`.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Sets the named color (e.g. `"aqua"`) or hex color (`"#RRGGBB"`).
+    pub fn color(mut self, color: impl Into<String>) -> Self {
+        self.color = Some(color.into());
+        self
+    }
+
+    pub fn bold(mut self, bold: bool) -> Self {
+        self.bold = Some(bold);
+        self
+    }
+
+    pub fn italic(mut self, italic: bool) -> Self {
+        self.italic = Some(italic);
+        self
+    }
+
+    pub fn underlined(mut self, underlined: bool) -> Self {
+        self.underlined = Some(underlined);
+        self
+    }
+
+    pub fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = Some(strikethrough);
+        self
+    }
+
+    pub fn obfuscated(mut self, obfuscated: bool) -> Self {
+        self.obfuscated = Some(obfuscated);
+        self
+    }
+
+    pub fn click(mut self, click: ClickEvent) -> Self {
+        self.click = Some(click);
+        self
+    }
+
+    pub fn run_command(self, command: impl Into<String>) -> Self {
+        self.click(ClickEvent::run_command(command))
+    }
+
+    pub fn suggest_command(self, command: impl Into<String>) -> Self {
+        self.click(ClickEvent::suggest_command(command))
+    }
+
+    pub fn open_url(self, url: impl Into<String>) -> Self {
+        self.click(ClickEvent::open_url(url))
+    }
+
+    pub fn copy_to_clipboard(self, text: impl Into<String>) -> Self {
+        self.click(ClickEvent::copy_to_clipboard(text))
+    }
+
+    pub fn hover_text(mut self, text: impl Into<String>) -> Self {
+        self.hover = Some(HoverContent::Text(text.into()));
+        self
+    }
+
+    pub fn hover_component(mut self, component: TextComponent) -> Self {
+        self.hover = Some(HoverContent::Component(Box::new(component)));
+        self
+    }
+
+    pub fn extra(mut self, child: TextComponent) -> Self {
+        self.extra.push(child);
+        self
+    }
+
+    pub fn extras<I>(mut self, children: I) -> Self
+    where
+        I: IntoIterator<Item = TextComponent>,
+    {
+        self.extra.extend(children);
+        self
+    }
+}
+
+fn message_component_request(player: &str, component: &TextComponent) -> Result<Value, Error> {
+    Ok(json!({
+        "op": "message",
+        "player": player,
+        "component": serde_json::to_value(component)?,
+    }))
+}
+
+#[derive(Serialize)]
+struct FilteredComponentMessageRequest<'a> {
+    op: &'static str,
+    player: &'static str,
+    component: &'a TextComponent,
+    #[serde(flatten)]
+    filter: &'a MessageFilter,
+}
+
+fn message_component_with_request(
+    component: &TextComponent,
+    filter: &MessageFilter,
+) -> Result<Value, Error> {
+    Ok(serde_json::to_value(FilteredComponentMessageRequest {
+        op: "message",
+        player: "*",
+        component,
+        filter,
+    })?)
+}
+
+/// Sends a rich [`TextComponent`] message to `player` (added in 1.8).
+pub fn message_component(player: &str, component: &TextComponent) -> Result<bool, Error> {
+    let payload = message_component_request(player, component)?;
+    parse_ok(host_call(&payload)?)
+}
+
+/// Broadcasts a rich [`TextComponent`] message to every online player (added in 1.8).
+pub fn broadcast_component(component: &TextComponent) -> Result<bool, Error> {
+    message_component("*", component)
+}
+
+/// Broadcasts a rich [`TextComponent`] message to all players matching `filter` (added in 1.8).
+///
+/// Returns the number of players who received the message (`sent`).
+pub fn message_component_with(
+    component: &TextComponent,
+    filter: &MessageFilter,
+) -> Result<usize, Error> {
+    let payload = message_component_with_request(component, filter)?;
+    parse_sent(host_call(&payload)?)
+}
+
+fn parse_removed(val: Value) -> Result<bool, Error> {
+    check_host_error(&val)?;
+    if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(Error::UnexpectedResponse(
+            "object with `ok: true` and boolean `removed` field",
+        ));
+    }
+    val.get("removed")
+        .and_then(Value::as_bool)
+        .ok_or(Error::UnexpectedResponse(
+            "object with boolean `removed` field",
+        ))
+}
+
+fn perm_user_set_request(
+    player: &str,
+    permission: &str,
+    value: bool,
+    server: Option<&str>,
+    expiry_secs: Option<u64>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("op".into(), json!("perm_user_set"));
+    obj.insert("player".into(), json!(player));
+    obj.insert("permission".into(), json!(permission));
+    obj.insert("value".into(), json!(value));
+    if let Some(s) = server {
+        obj.insert("server".into(), json!(s));
+    }
+    if let Some(e) = expiry_secs {
+        obj.insert("expiry_secs".into(), json!(e));
+    }
+    Value::Object(obj)
+}
+
+fn perm_user_unset_request(player: &str, permission: &str, server: Option<&str>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("op".into(), json!("perm_user_unset"));
+    obj.insert("player".into(), json!(player));
+    obj.insert("permission".into(), json!(permission));
+    if let Some(s) = server {
+        obj.insert("server".into(), json!(s));
+    }
+    Value::Object(obj)
+}
+
+fn perm_user_group_add_request(
+    player: &str,
+    group: &str,
+    server: Option<&str>,
+    expiry_secs: Option<u64>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("op".into(), json!("perm_user_group_add"));
+    obj.insert("player".into(), json!(player));
+    obj.insert("group".into(), json!(group));
+    if let Some(s) = server {
+        obj.insert("server".into(), json!(s));
+    }
+    if let Some(e) = expiry_secs {
+        obj.insert("expiry_secs".into(), json!(e));
+    }
+    Value::Object(obj)
+}
+
+fn perm_user_group_remove_request(player: &str, group: &str, server: Option<&str>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("op".into(), json!("perm_user_group_remove"));
+    obj.insert("player".into(), json!(player));
+    obj.insert("group".into(), json!(group));
+    if let Some(s) = server {
+        obj.insert("server".into(), json!(s));
+    }
+    Value::Object(obj)
+}
+
+/// Grants or negates a direct permission node on `player` (added in 1.8).
+///
+/// Requires `.permissions(true)` in the plugin's [`Manifest`](crate::Manifest).
+pub fn perm_user_set(
+    player: &str,
+    permission: &str,
+    value: bool,
+    server: Option<&str>,
+    expiry_secs: Option<u64>,
+) -> Result<(), Error> {
+    let val = host_call(&perm_user_set_request(
+        player,
+        permission,
+        value,
+        server,
+        expiry_secs,
+    ))?;
+    let _ = parse_ok(val)?;
+    Ok(())
+}
+
+/// Removes a direct permission node from `player`, returning whether a matching entry was removed (added in 1.8).
+///
+/// Requires `.permissions(true)` in the plugin's [`Manifest`](crate::Manifest).
+pub fn perm_user_unset(
+    player: &str,
+    permission: &str,
+    server: Option<&str>,
+) -> Result<bool, Error> {
+    let val = host_call(&perm_user_unset_request(player, permission, server))?;
+    parse_removed(val)
+}
+
+/// Adds `player` to permission `group` (added in 1.8).
+///
+/// Requires `.permissions(true)` in the plugin's [`Manifest`](crate::Manifest).
+pub fn perm_user_group_add(
+    player: &str,
+    group: &str,
+    server: Option<&str>,
+    expiry_secs: Option<u64>,
+) -> Result<(), Error> {
+    let val = host_call(&perm_user_group_add_request(
+        player,
+        group,
+        server,
+        expiry_secs,
+    ))?;
+    let _ = parse_ok(val)?;
+    Ok(())
+}
+
+/// Removes `player` from permission `group`, returning whether a matching membership was removed (added in 1.8).
+///
+/// Requires `.permissions(true)` in the plugin's [`Manifest`](crate::Manifest).
+pub fn perm_user_group_remove(
+    player: &str,
+    group: &str,
+    server: Option<&str>,
+) -> Result<bool, Error> {
+    let val = host_call(&perm_user_group_remove_request(player, group, server))?;
+    parse_removed(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,6 +1245,110 @@ mod tests {
         assert!(matches!(
             parse_ok(json!({ "error": "invalid 'port'" })),
             Err(Error::Host(msg)) if msg == "invalid 'port'"
+        ));
+    }
+
+    #[test]
+    fn v1_8_data_keys_component_and_perm_requests_match_abi_shape() {
+        assert_eq!(data_keys_request(None), json!({ "op": "data_keys" }));
+        assert_eq!(
+            data_keys_request(Some("user:")),
+            json!({ "op": "data_keys", "prefix": "user:" })
+        );
+
+        let comp = TextComponent::text("[Click]")
+            .color("#55FF55")
+            .bold(true)
+            .run_command("/hub")
+            .hover_text("&7Warp to hub")
+            .extra(TextComponent::text(" now").italic(true));
+        assert_eq!(
+            message_component_request("Notch", &comp).unwrap(),
+            json!({
+                "op": "message",
+                "player": "Notch",
+                "component": {
+                    "text": "[Click]",
+                    "color": "#55FF55",
+                    "bold": true,
+                    "click": { "action": "run_command", "value": "/hub" },
+                    "hover": "&7Warp to hub",
+                    "extra": [
+                        { "text": " now", "italic": true }
+                    ]
+                }
+            })
+        );
+        assert_eq!(
+            message_component_with_request(
+                &TextComponent::text("Alert").open_url("https://example.com"),
+                &MessageFilter::new().server("lobby").permission("staff"),
+            )
+            .unwrap(),
+            json!({
+                "op": "message",
+                "player": "*",
+                "component": {
+                    "text": "Alert",
+                    "click": { "action": "open_url", "value": "https://example.com" }
+                },
+                "server": "lobby",
+                "permission": "staff"
+            })
+        );
+
+        assert_eq!(
+            perm_user_set_request("Notch", "vip.fly", true, Some("lobby"), Some(3600)),
+            json!({
+                "op": "perm_user_set",
+                "player": "Notch",
+                "permission": "vip.fly",
+                "value": true,
+                "server": "lobby",
+                "expiry_secs": 3600
+            })
+        );
+        assert_eq!(
+            perm_user_set_request("Notch", "vip.fly", false, None, None),
+            json!({
+                "op": "perm_user_set",
+                "player": "Notch",
+                "permission": "vip.fly",
+                "value": false
+            })
+        );
+        assert_eq!(
+            perm_user_unset_request("Notch", "vip.fly", Some("lobby")),
+            json!({
+                "op": "perm_user_unset",
+                "player": "Notch",
+                "permission": "vip.fly",
+                "server": "lobby"
+            })
+        );
+        assert_eq!(
+            perm_user_group_add_request("Notch", "vip", None, Some(86400)),
+            json!({
+                "op": "perm_user_group_add",
+                "player": "Notch",
+                "group": "vip",
+                "expiry_secs": 86400
+            })
+        );
+        assert_eq!(
+            perm_user_group_remove_request("Notch", "vip", None),
+            json!({
+                "op": "perm_user_group_remove",
+                "player": "Notch",
+                "group": "vip"
+            })
+        );
+
+        assert!(parse_removed(json!({ "ok": true, "removed": true })).unwrap());
+        assert!(!parse_removed(json!({ "ok": true, "removed": false })).unwrap());
+        assert!(matches!(
+            parse_removed(json!({ "error": "permissions not declared" })),
+            Err(Error::Host(msg)) if msg == "permissions not declared"
         ));
     }
 }

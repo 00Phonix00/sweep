@@ -60,6 +60,7 @@ export function createMockHost(options = {}) {
   const permissions = new Set(
     (options.permissions ?? []).map(([player, perm]) => `${player.toLowerCase()}:${perm}`)
   );
+  const userGroups = new Set();
   const data = new Map(Object.entries(options.data ?? {}));
   const config = options.config ?? {};
   const proxyInfo = options.proxyInfo ?? null;
@@ -140,6 +141,31 @@ export function createMockHost(options = {}) {
         if (req.value === null) data.delete(req.key);
         else data.set(req.key, req.value);
         return { ok: true };
+      case "data_keys": {
+        const prefix = typeof req.prefix === "string" ? req.prefix : null;
+        return Array.from(data.keys())
+          .filter((k) => prefix === null || k.startsWith(prefix))
+          .sort();
+      }
+      case "perm_user_set": {
+        const key = `${String(req.player).toLowerCase()}:${req.permission}`;
+        if (req.value === false) permissions.delete(key);
+        else permissions.add(key);
+        return { ok: true };
+      }
+      case "perm_user_unset": {
+        const key = `${String(req.player).toLowerCase()}:${req.permission}`;
+        const removed = permissions.delete(key);
+        return { ok: true, removed };
+      }
+      case "perm_user_group_add": {
+        userGroups.add(`${String(req.player).toLowerCase()}:${req.group}`);
+        return { ok: true };
+      }
+      case "perm_user_group_remove": {
+        const removed = userGroups.delete(`${String(req.player).toLowerCase()}:${req.group}`);
+        return { ok: true, removed };
+      }
       case "proxy":
         return (
           proxyInfo ?? {

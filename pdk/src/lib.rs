@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.7) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.8) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -46,10 +46,12 @@ pub use abi::{
 };
 pub use base64::{decode as base64_decode, encode as base64_encode};
 pub use host::{
-    HttpRequest, MessageFilter, ProxyInfo, broadcast, cancel, config, console, data_delete,
-    data_get, data_set, has_permission, http, kick, log_debug, log_error, log_info, log_warn,
-    login_decision, message, message_permission, message_server, message_with, player, players,
-    plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
+    ClickAction, ClickEvent, HoverContent, HttpRequest, MessageFilter, ProxyInfo, TextComponent,
+    broadcast, broadcast_component, cancel, config, console, data_delete, data_get, data_keys,
+    data_set, has_permission, http, kick, log_debug, log_error, log_info, log_warn, login_decision,
+    message, message_component, message_component_with, message_permission, message_server,
+    message_with, perm_user_group_add, perm_user_group_remove, perm_user_set, perm_user_unset,
+    player, players, plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
     schedule_every_ms, send, servers, time_ms, transfer,
 };
 pub use hud::{
@@ -62,8 +64,8 @@ pub use npc::{
 };
 pub use serde_json;
 pub use types::{
-    BedrockInfo, Cancel, ClickType, Command, EnableReason, Event, EventKind, Manifest, MessageSide,
-    NpcClick, Player, Response, ServerInfo, ServerListResponse,
+    BedrockInfo, Cancel, ClickType, Command, DisableReason, EnableReason, Event, EventKind,
+    Manifest, MessageSide, NpcClick, Player, Response, ServerInfo, ServerListResponse,
 };
 pub use ui::{
     Menu, MenuItem, Sound, SoundCategory, Title, actionbar, clear_title, gui_close, gui_open,
@@ -734,8 +736,6 @@ mod tests {
 
     #[test]
     fn api_v1_7_version_and_enable_event() {
-        assert_eq!(API_VERSION, "1.7");
-
         let manifest = Manifest::new("starter", "0.1.0").event(EventKind::Enable);
         assert_eq!(
             serde_json::to_value(&manifest).unwrap(),
@@ -863,5 +863,99 @@ mod tests {
                 linked: false,
             })
         );
+    }
+
+    #[test]
+    fn api_v1_8_manifest_and_events() {
+        assert_eq!(API_VERSION, "1.8");
+
+        let manifest = Manifest::new("admin", "0.1.0")
+            .events([
+                EventKind::Disable,
+                EventKind::ServerStatus,
+                EventKind::PlayerCommand,
+            ])
+            .command(Command::new("hub").alias("lobby").aliases(["l", "spawn"]))
+            .permissions(true);
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap(),
+            json!({
+                "abi": 1,
+                "name": "admin",
+                "version": "0.1.0",
+                "events": ["disable", "server_status", "player_command"],
+                "commands": [
+                    {
+                        "name": "hub",
+                        "aliases": ["lobby", "l", "spawn"]
+                    }
+                ],
+                "permissions": true
+            })
+        );
+
+        for (wire, expected_reason) in [
+            ("unload", DisableReason::Unload),
+            ("reload", DisableReason::Reload),
+            ("shutdown", DisableReason::Shutdown),
+        ] {
+            let parsed: Event = serde_json::from_value(json!({
+                "event": "disable",
+                "reason": wire,
+            }))
+            .expect("deserialize disable");
+            assert_eq!(
+                parsed,
+                Event::Disable {
+                    reason: expected_reason,
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap(),
+                json!({ "event": "disable", "reason": wire })
+            );
+        }
+
+        let status: Event = serde_json::from_value(json!({
+            "event": "server_status",
+            "server": "survival",
+            "online": true,
+            "players": 14
+        }))
+        .expect("deserialize server_status");
+        assert_eq!(
+            status,
+            Event::ServerStatus {
+                server: "survival".to_owned(),
+                online: true,
+                players: 14,
+            }
+        );
+
+        let cmd: Event = serde_json::from_value(json!({
+            "event": "player_command",
+            "player": {
+                "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+                "name": "Notch",
+                "ip": "203.0.113.7",
+                "server": "survival",
+                "protocol": 774
+            },
+            "command": "msg",
+            "args": ["Alex", "hello"]
+        }))
+        .expect("deserialize player_command");
+        match cmd {
+            Event::PlayerCommand {
+                player,
+                command,
+                args,
+            } => {
+                assert_eq!(player.name, "Notch");
+                assert_eq!(command, "msg");
+                assert_eq!(args, vec!["Alex", "hello"]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

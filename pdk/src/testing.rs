@@ -91,6 +91,7 @@ pub struct MockHost {
     players: Vec<Player>,
     servers: Vec<ServerInfo>,
     permissions: BTreeSet<(String, String)>,
+    user_groups: BTreeSet<(String, String)>,
     data: BTreeMap<String, Value>,
     config: Option<Value>,
     proxy_info: Option<ProxyInfo>,
@@ -115,6 +116,7 @@ impl MockHost {
             players: Vec::new(),
             servers: Vec::new(),
             permissions: BTreeSet::new(),
+            user_groups: BTreeSet::new(),
             data: BTreeMap::new(),
             config: None,
             proxy_info: None,
@@ -452,6 +454,76 @@ impl MockHost {
                     self.data.insert(key.to_owned(), val);
                 }
                 json!({ "ok": true })
+            }
+            "data_keys" => {
+                let prefix = request.get("prefix").and_then(Value::as_str);
+                let keys: Vec<&String> = self
+                    .data
+                    .keys()
+                    .filter(|k| prefix.is_none_or(|p| k.starts_with(p)))
+                    .collect();
+                json!(keys)
+            }
+            "perm_user_set" => {
+                let target = request
+                    .get("player")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let perm = request
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let value = request.get("value").and_then(Value::as_bool).unwrap_or(true);
+                if value {
+                    self.permissions.insert((target, perm));
+                } else {
+                    self.permissions.remove(&(target, perm));
+                }
+                json!({ "ok": true })
+            }
+            "perm_user_unset" => {
+                let target = request
+                    .get("player")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let perm = request
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let removed = self.permissions.remove(&(target, perm));
+                json!({ "ok": true, "removed": removed })
+            }
+            "perm_user_group_add" => {
+                let target = request
+                    .get("player")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let group = request
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.user_groups.insert((target, group));
+                json!({ "ok": true })
+            }
+            "perm_user_group_remove" => {
+                let target = request
+                    .get("player")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let group = request
+                    .get("group")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let removed = self.user_groups.remove(&(target, group));
+                json!({ "ok": true, "removed": removed })
             }
             "schedule" | "cancel" | "login_decision" | "hud_settings" | "tab_global"
             | "gui_open" | "gui_set" | "gui_close" | "npc_create" | "npc_update"
@@ -795,5 +867,46 @@ mod tests {
     #[should_panic(expected = "MockHost::run")]
     fn host_call_outside_mock_host_panics() {
         let _ = players();
+    }
+
+    #[test]
+    fn mock_host_supports_api_1_8_ops() {
+        use crate::host::{
+            TextComponent, broadcast_component, data_keys, message_component,
+            message_component_with, perm_user_group_add, perm_user_group_remove, perm_user_set,
+            perm_user_unset,
+        };
+
+        let mut host = MockHost::new()
+            .with_player(test_player("Notch"))
+            .with_data("user:a", json!(1))
+            .with_data("user:b", json!(2))
+            .with_data("cfg:x", json!(true));
+
+        host.run(|| {
+            assert_eq!(data_keys(None).unwrap(), vec!["cfg:x", "user:a", "user:b"]);
+            assert_eq!(data_keys(Some("user:")).unwrap(), vec!["user:a", "user:b"]);
+
+            let comp = TextComponent::text("Click me")
+                .color("#00FFAA")
+                .run_command("/hub");
+            assert!(message_component("Notch", &comp).unwrap());
+            assert!(broadcast_component(&comp).unwrap());
+            assert_eq!(
+                message_component_with(&comp, &MessageFilter::new().server("lobby")).unwrap(),
+                1
+            );
+
+            assert!(!has_permission("Notch", "vip.fly").unwrap());
+            perm_user_set("Notch", "vip.fly", true, None, Some(60)).unwrap();
+            assert!(has_permission("Notch", "vip.fly").unwrap());
+            assert!(perm_user_unset("Notch", "vip.fly", None).unwrap());
+            assert!(!perm_user_unset("Notch", "vip.fly", None).unwrap());
+            assert!(!has_permission("Notch", "vip.fly").unwrap());
+
+            perm_user_group_add("Notch", "vip", None, None).unwrap();
+            assert!(perm_user_group_remove("Notch", "vip", None).unwrap());
+            assert!(!perm_user_group_remove("Notch", "vip", None).unwrap());
+        });
     }
 }

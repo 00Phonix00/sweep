@@ -297,7 +297,8 @@ impl LoadedPlugin {
             }
         }
 
-        let plugin_label = known_name.unwrap_or(file_name);
+        let file_stem = file_name.strip_suffix(".wasm").unwrap_or(file_name);
+        let plugin_label = known_name.unwrap_or(file_stem);
         let (mut instance, manifest) =
             match PluginInstance::instantiate(engine, linker, &module, plugin_label, host) {
                 Ok(pair) => pair,

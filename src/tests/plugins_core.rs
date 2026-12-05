@@ -1529,3 +1529,51 @@ async fn plugins_1_5_nametag_teams_join_anti_override_and_disconnect() {
     assert_eq!(r.bytes(1).unwrap()[0], 1); // mode 1 remove
 }
 
+#[tokio::test]
+async fn plugin_config_in_init_uses_file_stem_not_wasm_extension() {
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", 774, ev_tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let req = r#"{"op":"config","default":"enabled = true\n"}"#;
+    let manifest = r#"{"abi":1,"name":"myplug","version":"0.1.0","events":[]}"#;
+    let req_off = 1024usize;
+    let man_off = 2048usize;
+    let wat = format!(
+        r#"(module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const {req_off}) "{req_esc}")
+            (data (i32.const {man_off}) "{man_esc}")
+            (func (export "sweep_alloc") (param i32) (result i32) (i32.const 4096))
+            (func (export "sweep_init") (result i64)
+                (drop (call $host_call (i32.const {req_off}) (i32.const {req_len})))
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (i32.const {man_off})) (i64.const 32))
+                    (i64.extend_i32_u (i32.const {man_len})))
+            )
+            (func (export "sweep_event") (param i32 i32) (result i64) (i64.const 0))
+        )"#,
+        req_esc = req.replace('\\', "\\\\").replace('"', "\\\""),
+        req_len = req.len(),
+        man_esc = manifest.replace('\\', "\\\\").replace('"', "\\\""),
+        man_len = manifest.len(),
+    );
+    let wasm = wat::parse_str(&wat).unwrap();
+
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("myplug.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+
+    let plugins_dir = proxy.plugins_dir();
+    assert!(
+        plugins_dir.join("myplug.toml").exists(),
+        "expected plugins/myplug.toml to be created"
+    );
+    assert!(
+        !plugins_dir.join("myplug.wasm.toml").exists(),
+        "plugins/myplug.wasm.toml must NOT be created"
+    );
+}
+

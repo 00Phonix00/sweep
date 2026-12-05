@@ -800,6 +800,7 @@ async fn probe_backend_inner(
         },
         addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         protocol,
+        floodgate: None,
     };
     let mut conn = backend::connect(cfg, addr, &player).await?;
     conn.send(&Packet::new(

@@ -68,6 +68,9 @@ pub struct Config {
     /// Integrated proxy limbo.
     #[serde(default)]
     pub limbo: crate::limbo::LimboConfig,
+    /// Bedrock players via Geyser + Floodgate.
+    #[serde(default)]
+    pub floodgate: crate::floodgate::FloodgateConfig,
     /// The favicon as a data URL, read from `favicon` when loading.
     #[serde(skip)]
     pub favicon_data: Option<String>,
@@ -190,6 +193,14 @@ listed = false
 storage = "sqlite:luckperms-sqlite.db"     # or "mysql://user:password@host:3306/luckperms"
 table_prefix = "luckperms_"
 sync_interval_secs = 30
+
+# Bedrock players connecting through Geyser with auth-type: floodgate.
+[floodgate]
+enabled = false
+key_file = "key.pem"
+username_prefix = "."
+replace_spaces = true
+send_floodgate_data = false
 "#
     )
 }
@@ -205,7 +216,7 @@ impl Config {
         Self::load(path)
     }
 
-    /// Reads, checks and prepares the config (also used by `reload`).
+    /// Reads, checks and prepares the config (also used at startup).
     pub fn load(path: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -215,9 +226,53 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Validates the config, normalizes forced hosts and reads the favicon
-    /// (relative paths are resolved against `dir`).
+    /// Reads, checks and prepares the config for live reload, keeping `old_floodgate_key`
+    /// and logging an error if reloading the Floodgate key fails.
+    pub fn load_for_reload(
+        path: &Path,
+        old_floodgate_key: Option<&crate::floodgate::FloodgateKey>,
+    ) -> Result<(Self, Vec<String>)> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut cfg: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let mut warnings = Vec::new();
+        if cfg.floodgate.enabled {
+            match crate::floodgate::load_key(dir, &cfg.floodgate.key_file) {
+                Ok(key) => cfg.floodgate.key = Some(key),
+                Err(e) => {
+                    if let Some(old) = old_floodgate_key {
+                        tracing::error!("floodgate key reload failed, keeping previous key: {e:#}");
+                        warnings.push(
+                            "floodgate key reload failed, keeping previous key (see log)".into(),
+                        );
+                        cfg.floodgate.key = Some(old.clone());
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        cfg.prepare_common(dir)?;
+        Ok((cfg, warnings))
+    }
+
+    /// Validates the config, normalizes forced hosts, loads the Floodgate key and reads the
+    /// favicon (relative paths are resolved against `dir`).
     pub fn prepare(&mut self, dir: &Path) -> Result<()> {
+        if self.floodgate.enabled {
+            if self.floodgate.key.is_none() {
+                self.floodgate.key =
+                    Some(crate::floodgate::load_key(dir, &self.floodgate.key_file)?);
+            }
+        } else {
+            self.floodgate.key = None;
+        }
+        self.prepare_common(dir)
+    }
+
+    fn prepare_common(&mut self, dir: &Path) -> Result<()> {
         self.validate()?;
         self.forced_hosts = std::mem::take(&mut self.forced_hosts)
             .into_iter()

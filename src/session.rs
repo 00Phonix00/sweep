@@ -31,6 +31,7 @@ use crate::commands;
 use crate::component::Text;
 use crate::config::Config;
 use crate::console;
+use crate::floodgate::{self, FloodgateData, FloodgateError};
 use crate::hud;
 use crate::items::GuiItem;
 use crate::limbo;
@@ -148,12 +149,14 @@ struct PlayerEntry {
     session_seq: u64,
     control: mpsc::UnboundedSender<Control>,
     open_gui: Option<gui::OpenGuiMeta>,
+    bedrock: Option<FloodgateData>,
 }
 
 struct JoiningEntry {
     name: String,
     ip: String,
     protocol: i32,
+    bedrock: Option<FloodgateData>,
 }
 
 struct LoginHold {
@@ -784,8 +787,8 @@ impl Proxy {
 
     pub fn reload(&self) -> Result<Vec<String>> {
         let path = self.config_path.as_deref().context("no config file")?;
-        let new_cfg = Config::load(path)?;
-        let mut warnings = Vec::new();
+        let old_key = self.cfg().floodgate.key.clone();
+        let (new_cfg, mut warnings) = Config::load_for_reload(path, old_key.as_ref())?;
         self.limiter.set_config(&new_cfg.limits);
         {
             let mut guard = self.cfg.write().unwrap();
@@ -1529,6 +1532,7 @@ impl Proxy {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_player_json(
         &self,
         uuid: Uuid,
@@ -1537,6 +1541,7 @@ impl Proxy {
         server: Option<&str>,
         protocol: i32,
         ping_raw: u32,
+        bedrock: Option<&FloodgateData>,
     ) -> Value {
         let srv = server.filter(|s| !s.is_empty());
         let meta = self
@@ -1549,6 +1554,9 @@ impl Proxy {
                 weight: 0,
             });
         let ping = (ping_raw != u32::MAX).then_some(ping_raw);
+        let bedrock_json = bedrock
+            .map(FloodgateData::to_plugin_json)
+            .unwrap_or(Value::Null);
         serde_json::json!({
             "uuid": uuid.to_string(),
             "name": name,
@@ -1560,6 +1568,7 @@ impl Proxy {
             "prefix": meta.prefix,
             "suffix": meta.suffix,
             "weight": meta.weight,
+            "bedrock": bedrock_json,
         })
     }
 
@@ -2634,6 +2643,24 @@ impl Proxy {
         );
     }
 
+    fn spawn_linked_skin_fetch(&self, uuid: &str) {
+        if !self.fetch_skins {
+            return;
+        }
+        let Some(proxy) = self.self_ref.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let target = uuid.to_string();
+        handle.spawn(async move {
+            if let Some(skin) = fetch_mojang_skin(&proxy.http, &target).await {
+                proxy.cache_skin(&target, skin);
+            }
+        });
+    }
+
     fn spawn_skin_fetch(&self, plugin: &str, id: &str, npc_uuid: Uuid, target: &str, req_id: u64) {
         // Skip Mojang network calls in unit tests (online player skins and cache still work).
         if !self.fetch_skins {
@@ -3075,26 +3102,42 @@ impl Host for Proxy {
         };
         match op {
             "players" => {
-                let snapshot: Vec<(Uuid, String, String, String, i32, u32)> = self
+                struct Snap {
+                    uuid: Uuid,
+                    name: String,
+                    ip: String,
+                    server: String,
+                    protocol: i32,
+                    ping: u32,
+                    bedrock: Option<FloodgateData>,
+                }
+                let snapshot: Vec<Snap> = self
                     .players
                     .lock()
                     .unwrap()
                     .iter()
-                    .map(|(uuid, p)| {
-                        (
-                            *uuid,
-                            p.name.clone(),
-                            p.ip.clone(),
-                            p.server.clone(),
-                            p.protocol,
-                            p.ping.load(Ordering::Relaxed),
-                        )
+                    .map(|(uuid, p)| Snap {
+                        uuid: *uuid,
+                        name: p.name.clone(),
+                        ip: p.ip.clone(),
+                        server: p.server.clone(),
+                        protocol: p.protocol,
+                        ping: p.ping.load(Ordering::Relaxed),
+                        bedrock: p.bedrock.clone(),
                     })
                     .collect();
                 let list: Vec<Value> = snapshot
                     .into_iter()
-                    .map(|(uuid, name, ip, server, protocol, ping)| {
-                        self.make_player_json(uuid, &name, &ip, Some(&server), protocol, ping)
+                    .map(|s| {
+                        self.make_player_json(
+                            s.uuid,
+                            &s.name,
+                            &s.ip,
+                            Some(&s.server),
+                            s.protocol,
+                            s.ping,
+                            s.bedrock.as_ref(),
+                        )
                     })
                     .collect();
                 Value::Array(list)
@@ -3122,11 +3165,20 @@ impl Host for Proxy {
                             p.server.clone(),
                             p.protocol,
                             p.ping.load(Ordering::Relaxed),
+                            p.bedrock.clone(),
                         )
                     })
                 };
-                if let Some((uuid, name, ip, server, protocol, ping)) = found_online {
-                    return self.make_player_json(uuid, &name, &ip, Some(&server), protocol, ping);
+                if let Some((uuid, name, ip, server, protocol, ping, bedrock)) = found_online {
+                    return self.make_player_json(
+                        uuid,
+                        &name,
+                        &ip,
+                        Some(&server),
+                        protocol,
+                        ping,
+                        bedrock.as_ref(),
+                    );
                 }
                 let found_joining = {
                     let joining = self.joining.lock().unwrap();
@@ -3138,12 +3190,26 @@ impl Host for Proxy {
                             .find(|(_, j)| j.name.eq_ignore_ascii_case(target))
                             .map(|(u, j)| (*u, j))
                     };
-                    found.map(|(uuid, j)| (uuid, j.name.clone(), j.ip.clone(), j.protocol))
+                    found.map(|(uuid, j)| {
+                        (
+                            uuid,
+                            j.name.clone(),
+                            j.ip.clone(),
+                            j.protocol,
+                            j.bedrock.clone(),
+                        )
+                    })
                 };
                 match found_joining {
-                    Some((uuid, name, ip, protocol)) => {
-                        self.make_player_json(uuid, &name, &ip, None, protocol, u32::MAX)
-                    }
+                    Some((uuid, name, ip, protocol, bedrock)) => self.make_player_json(
+                        uuid,
+                        &name,
+                        &ip,
+                        None,
+                        protocol,
+                        u32::MAX,
+                        bedrock.as_ref(),
+                    ),
                     None => Value::Null,
                 }
             }
@@ -3827,13 +3893,41 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
     if hs.id != 0x00 {
         bail!("expected handshake");
     }
+    let cfg = proxy.cfg();
+    let max_host = if cfg.floodgate.enabled {
+        floodgate::MAX_HANDSHAKE_HOST_LEN
+    } else {
+        255
+    };
     let mut r = hs.reader();
     let protocol = r.varint()?;
-    let host = crate::config::normalize_host(&r.string(255)?);
+    let raw_host = r.string(max_host)?;
+    if cfg.floodgate.enabled && raw_host.len() > floodgate::MAX_HANDSHAKE_HOST_LEN {
+        bail!("string too long");
+    }
     let _port = r.u16()?;
-    match r.varint()? {
+    let next_state = r.varint()?;
+    let (clean_host, floodgate_part) = if cfg.floodgate.enabled {
+        let (rest, fg) = floodgate::split_handshake_address(&raw_host);
+        (rest, fg.map(str::to_owned))
+    } else {
+        (raw_host, None)
+    };
+    let host = crate::config::normalize_host(&clean_host);
+    match next_state {
         1 => status(&proxy, conn, protocol, addr, host).await,
-        2 | 3 => login(&proxy, conn, protocol, addr, host, login_deadline).await,
+        2 | 3 => {
+            login(
+                &proxy,
+                conn,
+                protocol,
+                addr,
+                host,
+                floodgate_part,
+                login_deadline,
+            )
+            .await
+        }
         n => bail!("unknown next state {n}"),
     }
 }
@@ -3962,8 +4056,9 @@ async fn login(
     proxy: &Proxy,
     mut conn: Conn,
     protocol: i32,
-    addr: SocketAddr,
+    mut addr: SocketAddr,
     host: String,
+    floodgate_part: Option<String>,
     login_deadline: Option<tokio::time::Instant>,
 ) -> Result<()> {
     let mut login_metric = LoginMetricGuard(&proxy.metrics, false);
@@ -3978,12 +4073,40 @@ async fn login(
             bail!("expected login start");
         }
         let mut r = start.reader();
-        let name = r.string(16)?;
-        if !auth::valid_username(&name) {
-            proxy.metrics.rejected("invalid_username");
-            login_disconnect(&mut conn, &messages::invalid_username(), protocol).await?;
-            return Ok(None);
-        }
+        let name = r.string(if floodgate_part.is_some() { 64 } else { 16 })?;
+
+        let cfg = proxy.cfg();
+        let floodgate_data = if let Some(raw_fg) = floodgate_part.as_deref() {
+            let Some(key) = cfg.floodgate.key.as_ref() else {
+                tracing::warn!("{addr}: Invalid Floodgate data (missing key)");
+                proxy.metrics.rejected("invalid_floodgate_data");
+                login_disconnect(&mut conn, &messages::invalid_floodgate_data(), protocol).await?;
+                return Ok(None);
+            };
+            match FloodgateData::decrypt(raw_fg, &key.0) {
+                Ok(data) => {
+                    addr = SocketAddr::new(data.ip, addr.port());
+                    Some(data)
+                }
+                Err(err) => {
+                    tracing::warn!("{addr}: {}", err.client_message());
+                    proxy.metrics.rejected("invalid_floodgate_data");
+                    let msg = match err {
+                        FloodgateError::InvalidData => messages::invalid_floodgate_data(),
+                        FloodgateError::InvalidLength => messages::invalid_floodgate_data_length(),
+                    };
+                    login_disconnect(&mut conn, &msg, protocol).await?;
+                    return Ok(None);
+                }
+            }
+        } else {
+            if !auth::valid_username(&name) {
+                proxy.metrics.rejected("invalid_username");
+                login_disconnect(&mut conn, &messages::invalid_username(), protocol).await?;
+                return Ok(None);
+            }
+            None
+        };
 
         if let Err(rej) = proxy.limiter.on_login(addr.ip(), Instant::now()) {
             tracing::debug!("{addr}: {rej}");
@@ -3997,8 +4120,30 @@ async fn login(
             return Ok(None);
         }
 
-        let cfg = proxy.cfg();
-        let profile = if cfg.online_mode {
+        let profile = if let Some(fg) = floodgate_data.as_ref() {
+            let (uuid, derived_name) =
+                fg.java_identity(&cfg.floodgate.username_prefix, cfg.floodgate.replace_spaces);
+            let properties = if fg.linked.is_some() {
+                let uuid_str = uuid.to_string();
+                if let Some(skin) = proxy.cached_skin(&uuid_str) {
+                    vec![Property {
+                        name: "textures".into(),
+                        value: skin.value,
+                        signature: Some(skin.signature),
+                    }]
+                } else {
+                    proxy.spawn_linked_skin_fetch(&uuid_str);
+                    vec![]
+                }
+            } else {
+                vec![]
+            };
+            Profile {
+                uuid,
+                name: derived_name,
+                properties,
+            }
+        } else if cfg.online_mode {
             match authenticate(proxy, &mut conn, &name, protocol).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -4030,6 +4175,7 @@ async fn login(
                             name: profile.name.clone(),
                             ip: ip.clone(),
                             protocol,
+                            bedrock: floodgate_data.clone(),
                         });
                         false
                     }
@@ -4051,8 +4197,15 @@ async fn login(
         }
         let perms_guard = PermsGuard(proxy, profile.uuid);
 
-        let login_player =
-            proxy.make_player_json(profile.uuid, &profile.name, &ip, None, protocol, u32::MAX);
+        let login_player = proxy.make_player_json(
+            profile.uuid,
+            &profile.name,
+            &ip,
+            None,
+            protocol,
+            u32::MAX,
+            floodgate_data.as_ref(),
+        );
         let (login_resp, holds) = proxy.plugins().dispatch_login(
             &Event::Login {
                 player: login_player,
@@ -4151,6 +4304,7 @@ async fn login(
                         session_seq,
                         control: control_tx,
                         open_gui: None,
+                        bedrock: floodgate_data.clone(),
                     });
                     false
                 }
@@ -4201,6 +4355,8 @@ async fn login(
         Ok(Some((
             ids,
             profile,
+            addr,
+            floodgate_data,
             conn,
             control_rx,
             ping,
@@ -4215,6 +4371,8 @@ async fn login(
     let Some((
         ids,
         profile,
+        addr,
+        floodgate_data,
         conn,
         control_rx,
         ping,
@@ -4241,6 +4399,7 @@ async fn login(
         profile,
         addr,
         protocol,
+        floodgate: floodgate_data,
     };
     let Conn { reader, writer } = conn;
     let (client_task, client_rx) = spawn_reader(reader);
@@ -6641,6 +6800,7 @@ impl Session<'_> {
             Some(&cur),
             self.player.protocol,
             self.ping.load(Ordering::Relaxed),
+            self.player.floodgate.as_ref(),
         )
     }
 

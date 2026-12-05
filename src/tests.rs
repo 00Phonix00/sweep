@@ -255,6 +255,7 @@ async fn full_session() {
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),
+        floodgate: Default::default(),
     };
     let perms_dir = tempfile::tempdir().unwrap();
     let perms = test_perms(perms_dir.path()).await;
@@ -427,6 +428,7 @@ async fn start_proxy_with(
         groups: opts.groups,
         metrics: Default::default(),
         limbo: opts.limbo,
+        floodgate: Default::default(),
     };
     cfg.prepare(Path::new(".")).unwrap();
     let perms = test_perms(dir.path()).await;
@@ -718,6 +720,7 @@ async fn console_commands() {
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),
+        floodgate: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let perms = test_perms(dir.path()).await;
@@ -7583,6 +7586,7 @@ async fn limbo_capture_persisted_and_reloaded() {
         },
         groups: Default::default(),
         metrics: Default::default(),
+        floodgate: Default::default(),
         limbo: crate::limbo::LimboConfig {
             enabled: true,
             join_when_down: true,
@@ -7837,4 +7841,540 @@ async fn limbo_unknown_when_not_active() {
     assert!(!proxy.limbo_active());
     let servers_inactive = proxy.call("chooser", &serde_json::json!({"op": "servers"}));
     assert_eq!(servers_inactive.as_array().unwrap().len(), 1);
+}
+
+fn test_floodgate_data() -> crate::floodgate::FloodgateData {
+    crate::floodgate::FloodgateData {
+        version: "1.21.50".into(),
+        username: "Steve Bed".into(),
+        xuid: "2535412345678901".into(),
+        xuid_i64: 2_535_412_345_678_901,
+        device_os: 7,
+        language_code: "en_US".into(),
+        ui_profile: 0,
+        input_mode: 1,
+        ip: "198.51.100.42".parse().unwrap(),
+        linked_raw: "null".into(),
+        linked: None,
+        from_proxy: "0".into(),
+        subscribe_id: 0,
+        verify_code: "vcode".into(),
+    }
+}
+
+async fn start_floodgate_proxy(
+    dir: &Path,
+    online_mode: bool,
+    forwarding: Forwarding,
+    fg_cfg: crate::floodgate::FloodgateConfig,
+    servers: &[(&str, String)],
+    forced_hosts: BTreeMap<String, Vec<String>>,
+) -> (std::net::SocketAddr, Arc<Proxy>) {
+    let mut toml_servers = String::new();
+    for (name, addr) in servers {
+        toml_servers.push_str(&format!("{name} = \"{addr}\"\n"));
+    }
+    let mut toml_forced = String::new();
+    for (host, list) in &forced_hosts {
+        let quoted: Vec<String> = list.iter().map(|s| format!("\"{s}\"")).collect();
+        toml_forced.push_str(&format!("\"{host}\" = [{}]\n", quoted.join(", ")));
+    }
+    let fwd_str = match forwarding {
+        Forwarding::None => "none",
+        Forwarding::Legacy => "legacy",
+        Forwarding::Modern => "modern",
+    };
+    let toml_text = format!(
+        r#"bind = "127.0.0.1:0"
+motd = "test"
+max_players = 10
+online_mode = {online_mode}
+compression_threshold = 64
+forwarding = "{fwd_str}"
+forwarding_secret = "{SECRET}"
+try = ["{first}"]
+
+[servers]
+{toml_servers}
+[forced_hosts]
+{toml_forced}
+[limits]
+exempt = ["127.0.0.0/8", "::1", "198.51.100.0/24"]
+
+[floodgate]
+enabled = {enabled}
+key_file = "{key_file}"
+username_prefix = "{prefix}"
+replace_spaces = {replace_spaces}
+send_floodgate_data = {send_fg}
+"#,
+        first = servers[0].0,
+        enabled = fg_cfg.enabled,
+        key_file = fg_cfg.key_file,
+        prefix = fg_cfg.username_prefix,
+        replace_spaces = fg_cfg.replace_spaces,
+        send_fg = fg_cfg.send_floodgate_data,
+    );
+    let cfg_path = dir.join("sweep.toml");
+    std::fs::write(&cfg_path, toml_text).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let perms = test_perms(dir).await;
+    let proxy = Arc::new(Proxy::new(cfg, Some(cfg_path), perms).unwrap());
+    proxy.spawn_background();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let p_accept = proxy.clone();
+    tokio::spawn(async move {
+        loop {
+            let (s, a) = listener.accept().await.unwrap();
+            let p = p_accept.clone();
+            tokio::spawn(async move {
+                let _ = session::handle(p, s, a).await;
+            });
+        }
+    });
+    (addr, proxy)
+}
+
+#[tokio::test]
+async fn floodgate_online_mode_login_and_java_fallback() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx.clone()).await;
+    let b = fake_backend("b", ev_tx.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = *b"0123456789abcdef";
+    std::fs::write(dir.path().join("key.pem"), key).unwrap();
+
+    let fg_cfg = crate::floodgate::FloodgateConfig {
+        enabled: true,
+        key_file: "key.pem".into(),
+        username_prefix: ".".into(),
+        replace_spaces: true,
+        send_floodgate_data: false,
+        key: None,
+    };
+    let forced = BTreeMap::from([("bedrock.example.com".into(), vec!["b".into()])]);
+    let (proxy_addr, proxy) = start_floodgate_proxy(
+        dir.path(),
+        true,
+        Forwarding::Modern,
+        fg_cfg,
+        &[("a", a), ("b", b)],
+        forced,
+    )
+    .await;
+
+    let wasm = wat_capture_login_plugin("fgtest");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(plugins_dir.join("fgtest.wasm"), &wasm).unwrap();
+    let loaded = Plugins::load_dir(&plugins_dir, proxy.as_ref()).unwrap();
+    proxy.set_plugins(loaded);
+
+    // 1) Online-mode proxy + Floodgate handshake -> skips encryption, logs in under derived name/UUID.
+    let data = test_floodgate_data();
+    let token = data.encrypt_with_iv(&key, b"twelvebyteiv", None);
+    let handshake_host = format!("bedrock.example.com\0{token}");
+
+    let mut c = Conn::new(TcpStream::connect(proxy_addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string(&handshake_host).u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Steve Bed").uuid(&uuid::Uuid::new_v4());
+    c.send(&w.packet(0x00)).await.unwrap();
+
+    // Expect Set Compression (0x03), NOT Encryption Request (0x01).
+    let comp = expect(&mut c, 0x03).await;
+    assert_eq!(comp.reader().varint().unwrap(), 64);
+    c.set_compression(64);
+    let success = expect(&mut c, 0x02).await;
+    let mut r = success.reader();
+    let got_uuid = r.uuid().unwrap();
+    let got_name = r.string(16).unwrap();
+    let prop_count = r.varint().unwrap();
+    assert_eq!(
+        got_uuid,
+        uuid::Uuid::from_u64_pair(0, 2_535_412_345_678_901)
+    );
+    assert_eq!(got_name, ".Steve_Bed");
+    assert_eq!(prop_count, 0);
+
+    c.send(&Packet::new(0x03, vec![])).await.unwrap(); // login acknowledged
+    c.send(&Packet::new(0x00, vec![1, 2, 3])).await.unwrap(); // client information
+
+    // Forced host "bedrock.example.com" routes to backend "b" with derived name and real IP.
+    assert_eq!(
+        next_event(&mut ev).await,
+        "b:forwarded:.Steve_Bed@198.51.100.42"
+    );
+    assert_eq!(client_configure(&mut c).await, "b");
+
+    let login_ev = proxy.call(
+        "fgtest",
+        &serde_json::json!({"op": "data_get", "key": "last_login"}),
+    );
+    let p_json = &login_ev["player"];
+    assert_eq!(p_json["name"], ".Steve_Bed");
+    assert_eq!(p_json["ip"], "198.51.100.42");
+    assert_eq!(
+        p_json["bedrock"],
+        serde_json::json!({
+            "xuid": "2535412345678901",
+            "gamertag": "Steve Bed",
+            "version": "1.21.50",
+            "device_os": 7,
+            "language": "en_US",
+            "ui_profile": 0,
+            "input_mode": 1,
+            "linked": false,
+        })
+    );
+
+    let online_player = proxy.call(
+        "fgtest",
+        &serde_json::json!({"op": "player", "name": ".Steve_Bed"}),
+    );
+    assert_eq!(online_player["bedrock"]["xuid"], "2535412345678901");
+
+    // 2) Normal Java player on the same online-mode proxy still receives Encryption Request (0x01).
+    let mut java_c = Conn::new(TcpStream::connect(proxy_addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    java_c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("JavaPlayer").uuid(&uuid::Uuid::nil());
+    java_c.send(&w.packet(0x00)).await.unwrap();
+    let enc = expect(&mut java_c, 0x01).await;
+    assert!(!enc.data.is_empty());
+}
+
+#[tokio::test]
+async fn floodgate_invalid_data_refused_and_disabled_ignored() {
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = *b"0123456789abcdef";
+    std::fs::write(dir.path().join("key.pem"), key).unwrap();
+
+    let fg_cfg = crate::floodgate::FloodgateConfig {
+        enabled: true,
+        key_file: "key.pem".into(),
+        ..Default::default()
+    };
+    let (proxy_addr, _proxy) = start_floodgate_proxy(
+        dir.path(),
+        true,
+        Forwarding::Modern,
+        fg_cfg,
+        &[("a", a.clone())],
+        BTreeMap::new(),
+    )
+    .await;
+
+    // 1) Tampered Floodgate payload -> Login Disconnect ("Invalid Floodgate data")
+    let data = test_floodgate_data();
+    let valid = data.encrypt_with_iv(&key, b"twelvebyteiv", None);
+    let mut tampered = valid.clone();
+    let last_ch = tampered.pop().unwrap();
+    tampered.push(if last_ch == 'A' { 'B' } else { 'A' });
+
+    let mut c = Conn::new(TcpStream::connect(proxy_addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO)
+        .string(&format!("localhost\0{tampered}"))
+        .u16(25565)
+        .varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Steve").uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    let disc = expect(&mut c, 0x00).await;
+    assert!(contains(&disc.data, "Invalid Floodgate data"));
+
+    // 2) Wrong field count (11 fields) -> Login Disconnect ("Invalid Floodgate data length")
+    let bad_fields_str = [
+        "1.21.50",
+        "Steve",
+        "2535412345678901",
+        "7",
+        "en_US",
+        "0",
+        "1",
+        "198.51.100.42",
+        "null",
+        "0",
+        "0",
+    ]
+    .join("\0");
+    let bad_fields =
+        crate::floodgate::encrypt_raw_with_iv(&key, b"twelvebyteiv", bad_fields_str.as_bytes());
+    let mut c = Conn::new(TcpStream::connect(proxy_addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO)
+        .string(&format!("localhost\0{bad_fields}"))
+        .u16(25565)
+        .varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Steve").uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    let disc = expect(&mut c, 0x00).await;
+    assert!(contains(&disc.data, "Invalid Floodgate data length"));
+
+    // 3) When floodgate.enabled = false, Floodgate tokens are ignored and online-mode sends 0x01.
+    let dir2 = tempfile::tempdir().unwrap();
+    let (disabled_addr, _p2) = start_floodgate_proxy(
+        dir2.path(),
+        true,
+        Forwarding::Modern,
+        crate::floodgate::FloodgateConfig::default(),
+        &[("a", a)],
+        BTreeMap::new(),
+    )
+    .await;
+    let mut c = Conn::new(TcpStream::connect(disabled_addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO)
+        .string(&format!("localhost\0{valid}"))
+        .u16(25565)
+        .varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("JavaName").uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    expect(&mut c, 0x01).await;
+}
+
+async fn floodgate_capturing_backend(
+    forwarding: Forwarding,
+    hs_tx: mpsc::UnboundedSender<String>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let hs_tx = hs_tx.clone();
+            tokio::spawn(async move {
+                let mut c = Conn::new(s);
+                let Ok(hs) = c.read().await else { return };
+                let mut r = hs.reader();
+                let _proto = r.varint().unwrap();
+                let host = r.string(4096).unwrap();
+                let _ = hs_tx.send(host);
+                let _start = c.read().await.unwrap();
+
+                if forwarding == Forwarding::Modern {
+                    let mut w = Writer::new();
+                    w.varint(7).string("velocity:player_info").bytes(&[4]);
+                    c.send(&w.packet(0x04)).await.unwrap();
+                    let _resp = c.read().await.unwrap();
+                }
+
+                c.send(&Packet::new(0x02, vec![])).await.unwrap();
+                let _ = c.read().await;
+                c.send(&Packet::new(0x03, vec![])).await.unwrap();
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn floodgate_send_floodgate_data_appends_to_backend_handshake() {
+    let key = *b"0123456789abcdef";
+    let data = test_floodgate_data();
+    let client_token = data.encrypt_with_iv(&key, b"clientiv1234", None);
+
+    for forwarding in [Forwarding::Modern, Forwarding::Legacy] {
+        let (hs_tx, mut hs_rx) = mpsc::unbounded_channel();
+        let backend_addr = floodgate_capturing_backend(forwarding, hs_tx).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("key.pem"), key).unwrap();
+
+        let fg_cfg = crate::floodgate::FloodgateConfig {
+            enabled: true,
+            key_file: "key.pem".into(),
+            username_prefix: ".".into(),
+            replace_spaces: true,
+            send_floodgate_data: true,
+            key: None,
+        };
+        let (proxy_addr, _proxy) = start_floodgate_proxy(
+            dir.path(),
+            true,
+            forwarding,
+            fg_cfg,
+            &[("a", backend_addr)],
+            BTreeMap::new(),
+        )
+        .await;
+
+        let mut c = Conn::new(TcpStream::connect(proxy_addr).await.unwrap());
+        let mut w = Writer::new();
+        w.varint(PROTO)
+            .string(&format!("localhost\0{client_token}"))
+            .u16(25565)
+            .varint(2);
+        c.send(&w.packet(0x00)).await.unwrap();
+        let mut w = Writer::new();
+        w.string("Steve Bed").uuid(&uuid::Uuid::nil());
+        c.send(&w.packet(0x00)).await.unwrap();
+
+        expect(&mut c, 0x03).await;
+        c.set_compression(64);
+        expect(&mut c, 0x02).await;
+        c.send(&Packet::new(0x03, vec![])).await.unwrap();
+        c.send(&Packet::new(0x00, vec![1, 2])).await.unwrap();
+
+        let backend_hs_host = tokio::time::timeout(Duration::from_secs(5), hs_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let parts: Vec<&str> = backend_hs_host.split('\0').collect();
+        assert_eq!(parts[0], "127.0.0.1");
+        assert!(parts[1].starts_with(crate::floodgate::HEADER));
+        let reencrypted = crate::floodgate::FloodgateData::decrypt(parts[1], &key).unwrap();
+        assert_eq!(reencrypted.from_proxy, "1");
+        assert_eq!(reencrypted.username, "Steve Bed");
+        assert_eq!(reencrypted.xuid, "2535412345678901");
+        assert_eq!(
+            reencrypted.ip,
+            "198.51.100.42".parse::<std::net::IpAddr>().unwrap()
+        );
+
+        if forwarding == Forwarding::Legacy {
+            assert_eq!(parts.len(), 5, "{parts:?}");
+            assert_eq!(parts[2], "198.51.100.42");
+            assert_eq!(
+                parts[3],
+                uuid::Uuid::from_u64_pair(0, 2_535_412_345_678_901)
+                    .simple()
+                    .to_string()
+            );
+            assert_eq!(parts[4], "[]");
+        } else {
+            assert_eq!(parts.len(), 2, "{parts:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn floodgate_key_validation_and_reload_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("sweep.toml");
+    let base_toml = r#"bind = "127.0.0.1:0"
+motd = "test"
+max_players = 10
+online_mode = true
+compression_threshold = 64
+forwarding = "modern"
+forwarding_secret = "test-secret"
+try = ["a"]
+
+[servers]
+a = "127.0.0.1:30066"
+
+[floodgate]
+enabled = true
+key_file = "key.pem"
+"#;
+    std::fs::write(&cfg_path, base_toml).unwrap();
+
+    // Missing key_file -> startup error
+    assert!(Config::load(&cfg_path).is_err());
+
+    // Wrong size key_file -> startup error
+    std::fs::write(dir.path().join("key.pem"), b"short").unwrap();
+    assert!(Config::load(&cfg_path).is_err());
+
+    // Valid 16-byte key_file -> loads cleanly; reload with broken key keeps old key
+    let key = *b"0123456789abcdef";
+    std::fs::write(dir.path().join("key.pem"), key).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let perms = test_perms(dir.path()).await;
+    let proxy = Proxy::new(cfg, Some(cfg_path.clone()), perms).unwrap();
+
+    std::fs::write(dir.path().join("key.pem"), b"broken").unwrap();
+    let warnings = proxy.reload().unwrap();
+    assert!(!warnings.is_empty());
+    assert_eq!(proxy.cfg().floodgate.key.as_ref().unwrap().0, key);
+}
+
+fn wat_capture_login_plugin(name: &str) -> Vec<u8> {
+    let manifest = format!(r#"{{"abi":1,"name":"{name}","version":"1.0","events":["login"]}}"#);
+    let m_len = manifest.len();
+    let m_esc = manifest.replace('\\', "\\\\").replace('"', "\\\"");
+    let prefix = r#"{"op":"data_set","key":"last_login","value":"#;
+    let p_len = prefix.len();
+    let p_esc = prefix.replace('\\', "\\\\").replace('"', "\\\"");
+    let wat = format!(
+        r#"(module
+            (import "sweep" "host_call" (func $host (param i32 i32) (result i64)))
+            (memory (export "memory") 2)
+            (global $bump (mut i32) (i32.const 16384))
+            (data (i32.const 16) "{m_esc}")
+            (data (i32.const 512) "{p_esc}")
+            (func (export "sweep_alloc") (param $n i32) (result i32)
+                (local $p i32)
+                (local.set $p (global.get $bump))
+                (global.set $bump (i32.add (local.get $p) (local.get $n)))
+                (local.get $p))
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (i64.or
+                    (i64.shl (i64.const 16) (i64.const 32))
+                    (i64.const {m_len})
+                ))
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $dst i32)
+                (local.set $dst (i32.const 2048))
+                (memory.copy (local.get $dst) (i32.const 512) (i32.const {p_len}))
+                (memory.copy (i32.add (local.get $dst) (i32.const {p_len})) (local.get $ptr) (local.get $len))
+                (i32.store8 (i32.add (local.get $dst) (i32.add (i32.const {p_len}) (local.get $len))) (i32.const 125))
+                (drop (call $host (local.get $dst) (i32.add (i32.const {total_extra}) (local.get $len))))
+                (i64.const 0))
+        )"#,
+        total_extra = p_len + 1
+    );
+    wat::parse_str(&wat).unwrap()
+}
+
+#[tokio::test]
+async fn floodgate_java_player_gets_bedrock_null() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (addr, proxy, dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let wasm = wat_capture_login_plugin("javacheck");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(plugins_dir.join("javacheck.wasm"), &wasm).unwrap();
+    let loaded = Plugins::load_dir(&plugins_dir, proxy.as_ref()).unwrap();
+    proxy.set_plugins(loaded);
+
+    let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string("localhost").u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("JavaGuy").uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    expect(&mut c, 0x03).await;
+    c.set_compression(64);
+    expect(&mut c, 0x02).await;
+    c.send(&Packet::new(0x03, vec![])).await.unwrap();
+    c.send(&Packet::new(0x00, vec![1, 2])).await.unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:JavaGuy@127.0.0.1");
+    assert_eq!(client_configure(&mut c).await, "a");
+
+    let login_ev = proxy.call(
+        "javacheck",
+        &serde_json::json!({"op": "data_get", "key": "last_login"}),
+    );
+    let obj = login_ev["player"].as_object().unwrap();
+    assert_eq!(obj.get("bedrock"), Some(&serde_json::Value::Null));
 }

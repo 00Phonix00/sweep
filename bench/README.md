@@ -1,4 +1,39 @@
-# Sweep vs. Velocity Benchmark Harness
+# Sweep Benchmarks
+
+This directory documents both:
+
+1. **Self-contained Rust microbenchmarks** ([`../benches/codec_packets.rs`](../benches/codec_packets.rs)) — zero external servers or JVMs required; measures Sweep's `codec`, `packets`, and `seamless` hot paths directly.
+2. **Live-Paper Sweep vs. Velocity harness** (below) — compares resident memory (RSS) and CPU usage under identical multi-bot workloads against live Minecraft backends.
+
+---
+
+## Self-Contained Microbenchmarks (`codec` & `packets`)
+
+`benches/codec_packets.rs` is a standalone, dependency-free Cargo benchmark (`harness = false`) covering Sweep's per-packet hot paths:
+
+- **AES-128 CFB8 encrypt & decrypt throughput** (`src/codec.rs`, 64 B / 1 KiB / 16 KiB buffers)
+- **Compressed packet relay vs. `RawPacket` passthrough** (`src/codec.rs`, 4 KiB & 32 KiB chunk payloads over local loopback TCP with compression threshold 256)
+- **`cb_map_chunk` header peek vs. full zlib decode** (`RawPacket::peek_payload::<8>()` vs. `RawPacket::decode()`)
+- **Entity-ID layout lookup & packet rewriting** (`src/packets.rs` + `src/seamless.rs`: `LayoutTable::get`, `VarInt0` hit/miss, `Destroy`, `Damage`, `Passengers`, `IntInt`)
+
+### Running the Microbenchmarks
+
+```bash
+# Full release-mode microbenchmark suite
+cargo bench --bench codec_packets
+
+# Quick smoke run (reduced iteration counts)
+cargo bench --bench codec_packets -- --smoke
+
+# Filter to a subset by benchmark name substring
+cargo bench --bench codec_packets -- --filter cfb8
+cargo bench --bench codec_packets -- --filter relay
+cargo bench --bench codec_packets -- --filter entity_rewrite
+```
+
+---
+
+## Live-Paper Sweep vs. Velocity Benchmark Harness
 
 This directory contains the benchmark configuration and runner for comparing **Sweep** and **Velocity** on resident memory (RSS) and CPU usage under identical bot workloads.
 

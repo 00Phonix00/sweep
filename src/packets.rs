@@ -60,7 +60,7 @@ pub fn play_packets(protocol: i32) -> Option<&'static PlayPackets> {
         772 => Some(&P772),
         773 => Some(&P773),
         774 => Some(&P774),
-        775 => Some(&P775),
+        775 | 776 => Some(&P775),
         _ => None,
     }
 }

@@ -200,6 +200,10 @@ pub struct LoginInfo {
     pub limited_crafting: bool,
     pub dimension: Dimension,
     pub game_mode: u8,
+    /// Raw `CommonPlayerSpawnInfo` bytes from the Login packet, used to synthesize a
+    /// `ClientboundRespawnPacket` when seamlessly switching across dimensions.
+    /// `None` only if the Login payload was truncated before the end of `CommonPlayerSpawnInfo`.
+    pub common_spawn_info: Option<Vec<u8>>,
 }
 
 /// Dimension type (raw encoding: string before 1.20.5, registry id after) and level name.
@@ -223,6 +227,22 @@ fn read_dimension(r: &mut Reader<'_>, protocol: i32) -> Result<Dimension> {
     })
 }
 
+fn skip_common_spawn_info_tail(r: &mut Reader<'_>, protocol: i32) -> Result<()> {
+    r.bytes(1)?; // previous game mode
+    r.bool()?; // is debug
+    r.bool()?; // is flat
+    if r.bool()? {
+        // last death location (GlobalPos: dimension identifier + packed block pos)
+        r.string(32767)?;
+        r.i64()?;
+    }
+    r.varint()?; // portal cooldown
+    if protocol >= p::V1_21_2 {
+        r.varint()?; // sea level
+    }
+    Ok(())
+}
+
 pub fn parse_login(data: &[u8], protocol: i32) -> Result<LoginInfo> {
     let mut r = Reader::new(data);
     let entity_id = r.i32()?;
@@ -236,9 +256,16 @@ pub fn parse_login(data: &[u8], protocol: i32) -> Result<LoginInfo> {
     let reduced_debug = r.bool()?;
     let respawn_screen = r.bool()?;
     let limited_crafting = r.bool()?;
+    let spawn_start = r.remaining();
     let dimension = read_dimension(&mut r, protocol)?;
     r.i64()?; // hashed seed
     let game_mode = r.bytes(1)?[0];
+    let common_spawn_info = if skip_common_spawn_info_tail(&mut r, protocol).is_ok() {
+        let used = spawn_start.len() - r.remaining().len();
+        Some(spawn_start[..used].to_vec())
+    } else {
+        None
+    };
     Ok(LoginInfo {
         entity_id,
         view_distance,
@@ -248,6 +275,7 @@ pub fn parse_login(data: &[u8], protocol: i32) -> Result<LoginInfo> {
         limited_crafting,
         dimension,
         game_mode,
+        common_spawn_info,
     })
 }
 
@@ -347,6 +375,33 @@ impl WorldTracker {
         self.chunks.insert((x, z));
     }
 
+    /// Packets that remove all tracked scoreboard objectives and teams from the client,
+    /// clearing the tracked sets. Needed whenever the client stays in Play (both same-dimension
+    /// swaps and cross-dimension `Respawn` switches), because `ClientPacketListener` keeps its
+    /// `Scoreboard` across `Respawn` and `Login`.
+    pub fn clear_scoreboard_packets(&mut self, pp: &PlayPackets) -> Vec<Packet> {
+        let mut out = Vec::new();
+        if let Some(objective) = pp.cb_scoreboard_objective {
+            for name in self.objectives.drain() {
+                let mut w = Writer::new();
+                w.string(&name).bytes(&[1]);
+                out.push(w.packet(objective));
+            }
+        } else {
+            self.objectives.clear();
+        }
+        if let Some(teams) = pp.cb_teams {
+            for name in self.teams.drain() {
+                let mut w = Writer::new();
+                w.string(&name).bytes(&[1]);
+                out.push(w.packet(teams));
+            }
+        } else {
+            self.teams.clear();
+        }
+        out
+    }
+
     /// Packets that clear the current world's entities, chunks, effects, scoreboards, teams,
     /// and weather without replacing the client's dimension or registries. Clears tracked sets
     /// while keeping `dimension`.
@@ -379,20 +434,7 @@ impl WorldTracker {
             w.varint(client_id).varint(*effect);
             out.push(w.packet(remove_effect));
         }
-        if let Some(objective) = pp.cb_scoreboard_objective {
-            for name in &self.objectives {
-                let mut w = Writer::new();
-                w.string(name).bytes(&[1]);
-                out.push(w.packet(objective));
-            }
-        }
-        if let Some(teams) = pp.cb_teams {
-            for name in &self.teams {
-                let mut w = Writer::new();
-                w.string(name).bytes(&[1]);
-                out.push(w.packet(teams));
-            }
-        }
+        out.extend(self.clear_scoreboard_packets(pp));
 
         out.push(game_event_packet(game_event, 2, 0.0)); // stop raining
         out.push(game_event_packet(game_event, 7, 0.0)); // rain level
@@ -404,6 +446,72 @@ impl WorldTracker {
             ..Self::default()
         };
         Ok(out)
+    }
+
+    /// Packets that transition the client to a different dimension on another server without
+    /// reconfiguring: clears old scoreboards/teams, sends `Respawn` (`data_kept = 0`) so the
+    /// client cleanly replaces its `ClientLevel` and `LocalPlayer` (preserving `client_id`),
+    /// and applies the new server's Login-only settings. Resets tracked world state to the new
+    /// dimension.
+    ///
+    /// Returns `Ok(None)` if the Login packet lacked a full `CommonPlayerSpawnInfo` or the
+    /// protocol table has no `cb_respawn`.
+    pub fn respawn_swap_packets(
+        &mut self,
+        pp: &PlayPackets,
+        protocol: i32,
+        client_id: i32,
+        login: &LoginInfo,
+    ) -> Result<Option<Vec<Packet>>> {
+        let (Some(respawn_id), Some(spawn_info)) = (pp.cb_respawn, &login.common_spawn_info) else {
+            return Ok(None);
+        };
+        let (Some(game_event), Some(status), Some(view), Some(sim)) = (
+            pp.cb_game_state_change,
+            pp.cb_entity_status,
+            pp.cb_update_view_distance,
+            pp.cb_simulation_distance,
+        ) else {
+            bail!("packet table incomplete for protocol {protocol}");
+        };
+
+        let mut out = self.clear_scoreboard_packets(pp);
+
+        // ClientboundRespawnPacket = CommonPlayerSpawnInfo + data_kept (0 = keep nothing).
+        let mut respawn_data = Vec::with_capacity(spawn_info.len() + 1);
+        respawn_data.extend_from_slice(spawn_info);
+        respawn_data.push(0);
+        out.push(Packet::new(respawn_id, respawn_data));
+
+        // Apply Login-only settings that Respawn does not carry.
+        out.push(game_event_packet(
+            game_event,
+            11,
+            if login.respawn_screen { 0.0 } else { 1.0 },
+        )); // immediate respawn
+        if protocol >= p::V1_20_2 {
+            out.push(game_event_packet(
+                game_event,
+                12,
+                if login.limited_crafting { 1.0 } else { 0.0 },
+            ));
+        }
+        let mut w = Writer::new();
+        w.bytes(&client_id.to_be_bytes())
+            .bytes(&[if login.reduced_debug { 22 } else { 23 }]);
+        out.push(w.packet(status));
+        let mut w = Writer::new();
+        w.varint(login.view_distance);
+        out.push(w.packet(view));
+        let mut w = Writer::new();
+        w.varint(login.simulation_distance);
+        out.push(w.packet(sim));
+
+        *self = Self {
+            dimension: Some(login.dimension.clone()),
+            ..Self::default()
+        };
+        Ok(Some(out))
     }
 
     /// Packets that turn the old server's world into an empty one the new server can fill,
@@ -582,5 +690,192 @@ mod tests {
             }
         );
         assert_eq!(l.game_mode, 1);
+        assert!(l.common_spawn_info.is_none());
+    }
+
+    #[test]
+    fn parses_common_spawn_info_across_protocols() {
+        // 1.20.2 (764): string dimension_type, no sea_level, no enforces_secure_chat.
+        let mut spawn_764 = Writer::new();
+        spawn_764
+            .string("minecraft:the_nether")
+            .string("minecraft:the_nether")
+            .bytes(&42i64.to_be_bytes())
+            .bytes(&[0u8, 255u8]) // game_mode, previous_game_mode
+            .bool(false) // is_debug
+            .bool(false) // is_flat
+            .bool(false) // has_death_location
+            .varint(10); // portal_cooldown
+        let mut login_764 = Writer::new();
+        login_764
+            .bytes(&11i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:the_nether")
+            .varint(20)
+            .varint(10)
+            .varint(8)
+            .bool(false)
+            .bool(true)
+            .bool(false)
+            .bytes(&spawn_764.0);
+        let parsed_764 = parse_login(&login_764.0, 764).unwrap();
+        assert_eq!(parsed_764.dimension.name, "minecraft:the_nether");
+        assert_eq!(
+            parsed_764.common_spawn_info.as_deref(),
+            Some(&spawn_764.0[..])
+        );
+
+        // 1.21.1 (767): VarInt dimension_type, with last_death_location, no sea_level, trailing enforces_secure_chat.
+        let mut spawn_767 = Writer::new();
+        spawn_767
+            .varint(0)
+            .string("minecraft:overworld")
+            .bytes(&99i64.to_be_bytes())
+            .bytes(&[2u8, 0u8])
+            .bool(false)
+            .bool(true)
+            .bool(true)
+            .string("minecraft:overworld")
+            .bytes(&123456i64.to_be_bytes())
+            .varint(5);
+        let mut login_767 = Writer::new();
+        login_767
+            .bytes(&22i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:overworld")
+            .varint(20)
+            .varint(12)
+            .varint(10)
+            .bool(true)
+            .bool(false)
+            .bool(true)
+            .bytes(&spawn_767.0)
+            .bool(true); // enforces_secure_chat (excluded from CommonPlayerSpawnInfo)
+        let parsed_767 = parse_login(&login_767.0, 767).unwrap();
+        assert_eq!(
+            parsed_767.common_spawn_info.as_deref(),
+            Some(&spawn_767.0[..])
+        );
+
+        // 1.21.11 (774) & 26.2 (776): includes sea_level VarInt, trailing enforces_secure_chat excluded.
+        let mut spawn_774 = Writer::new();
+        spawn_774
+            .varint(2)
+            .string("minecraft:the_end")
+            .bytes(&7i64.to_be_bytes())
+            .bytes(&[0u8, 255u8])
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .varint(0)
+            .varint(63); // sea_level
+        let mut login_774 = Writer::new();
+        login_774
+            .bytes(&33i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:the_end")
+            .varint(20)
+            .varint(10)
+            .varint(8)
+            .bool(false)
+            .bool(true)
+            .bool(false)
+            .bytes(&spawn_774.0)
+            .bool(false); // enforces_secure_chat
+        for proto in [774, 776] {
+            let parsed = parse_login(&login_774.0, proto).unwrap();
+            assert_eq!(parsed.common_spawn_info.as_deref(), Some(&spawn_774.0[..]));
+            assert!(crate::packets::play_packets(proto).is_some());
+        }
+    }
+
+    #[test]
+    fn respawn_swap_packets_clears_scoreboards_and_emits_respawn() {
+        let proto = 774;
+        let pp = crate::packets::play_packets(proto).unwrap();
+        let mut tracker = WorldTracker {
+            dimension: Some(Dimension {
+                kind: vec![1],
+                name: "minecraft:the_nether".into(),
+            }),
+            ..WorldTracker::default()
+        };
+        // Track an objective and a team from the old server.
+        let mut obj = Writer::new();
+        obj.string("kills").bytes(&[0]);
+        tracker.observe(
+            pp,
+            proto,
+            10,
+            &obj.packet(pp.cb_scoreboard_objective.unwrap()),
+        );
+        let mut team = Writer::new();
+        team.string("red").bytes(&[0]);
+        tracker.observe(pp, proto, 10, &team.packet(pp.cb_teams.unwrap()));
+        tracker.track_chunk(3, -2);
+
+        let mut spawn = Writer::new();
+        spawn
+            .varint(0)
+            .string("minecraft:overworld")
+            .bytes(&0i64.to_be_bytes())
+            .bytes(&[0u8, 255u8])
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .varint(0)
+            .varint(63);
+        let mut login_w = Writer::new();
+        login_w
+            .bytes(&42i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:overworld")
+            .varint(20)
+            .varint(12)
+            .varint(9)
+            .bool(true)
+            .bool(false)
+            .bool(true)
+            .bytes(&spawn.0)
+            .bool(false);
+        let login = parse_login(&login_w.0, proto).unwrap();
+
+        let pkts = tracker
+            .respawn_swap_packets(pp, proto, 10, &login)
+            .unwrap()
+            .expect("should synthesize respawn swap");
+
+        // Objective remove + team remove + Respawn + 5 login-only settings.
+        let ids: Vec<i32> = pkts.iter().map(|p| p.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                pp.cb_scoreboard_objective.unwrap(),
+                pp.cb_teams.unwrap(),
+                pp.cb_respawn.unwrap(),
+                pp.cb_game_state_change.unwrap(),
+                pp.cb_game_state_change.unwrap(),
+                pp.cb_entity_status.unwrap(),
+                pp.cb_update_view_distance.unwrap(),
+                pp.cb_simulation_distance.unwrap(),
+            ]
+        );
+        // Respawn payload must be CommonPlayerSpawnInfo + data_kept (0).
+        let respawn_pkt = &pkts[2];
+        assert_eq!(&respawn_pkt.data[..spawn.0.len()], &spawn.0[..]);
+        assert_eq!(respawn_pkt.data[spawn.0.len()], 0);
+        // Entity status must target client_id (10), not server entity_id (42).
+        let status_pkt = &pkts[5];
+        assert_eq!(&status_pkt.data[..4], &10i32.to_be_bytes());
+        assert_eq!(status_pkt.data[4], 22); // reduced_debug = true
+        // Tracker must now reflect the new dimension with cleared sets.
+        assert_eq!(tracker.dimension, Some(login.dimension));
+        assert!(tracker.chunks.is_empty());
+        assert!(tracker.objectives.is_empty());
+        assert!(tracker.teams.is_empty());
     }
 }

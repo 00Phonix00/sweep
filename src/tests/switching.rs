@@ -1224,3 +1224,325 @@ async fn seamless_switch_falls_back_on_config_cookie_request() {
         }
     }
 }
+
+#[tokio::test]
+async fn seamless_switch_cross_dimension_uses_respawn() {
+    fn build_spawn_info(proto: i32, dim_type: i32, dim_name: &str, game_mode: u8) -> Vec<u8> {
+        let mut w = Writer::new();
+        if proto >= crate::versions::p::V1_20_5 {
+            w.varint(dim_type);
+        } else {
+            w.string(dim_name);
+        }
+        w.string(dim_name)
+            .bytes(&0x1234_5678i64.to_be_bytes())
+            .bytes(&[game_mode, 255u8]) // game_mode, previous_game_mode (-1)
+            .bool(false) // is_debug
+            .bool(false) // is_flat
+            .bool(false) // has_death_location
+            .varint(0); // portal_cooldown
+        if proto >= crate::versions::p::V1_21_2 {
+            w.varint(63); // sea_level
+        }
+        w.0
+    }
+
+    fn build_login(proto: i32, entity_id: i32, dim_type: i32, dim_name: &str) -> Vec<u8> {
+        let spawn = build_spawn_info(proto, dim_type, dim_name, 0);
+        let mut w = Writer::new();
+        w.bytes(&entity_id.to_be_bytes())
+            .bool(false) // hardcore
+            .varint(3)
+            .string("minecraft:overworld")
+            .string("minecraft:the_nether")
+            .string("minecraft:the_end")
+            .varint(20) // max players
+            .varint(10) // view distance
+            .varint(8) // simulation distance
+            .bool(false) // reduced debug
+            .bool(true) // respawn screen
+            .bool(false) // limited crafting
+            .bytes(&spawn);
+        if proto >= crate::versions::p::V1_20_5 {
+            w.bool(false); // enforces_secure_chat
+        }
+        w.0
+    }
+
+    async fn dim_backend(
+        name: &'static str,
+        proto: i32,
+        entity_id: i32,
+        dim_type: i32,
+        dim_name: &'static str,
+        ev: mpsc::UnboundedSender<String>,
+    ) -> String {
+        let ids = crate::versions::ids(proto).unwrap();
+        let pp = crate::packets::play_packets(proto).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let ev = ev.clone();
+                tokio::spawn(async move {
+                    let mut c = Conn::new(s);
+                    let _hs = c.read().await.unwrap();
+                    let _start = c.read().await.unwrap();
+                    let mut w = Writer::new();
+                    w.varint(16);
+                    c.send(&w.packet(0x03)).await.unwrap();
+                    c.set_compression(16);
+                    c.send(&Packet::new(0x02, vec![])).await.unwrap();
+                    assert_eq!(c.read().await.unwrap().id, 0x03);
+
+                    let mut w = Writer::new();
+                    w.string("sweep:server").bytes(name.as_bytes());
+                    c.send(&w.packet(ids.cfg_cb_plugin)).await.unwrap();
+                    c.send(&Packet::new(
+                        ids.cfg_cb_registry,
+                        b"vanilla-registry".to_vec(),
+                    ))
+                    .await
+                    .unwrap();
+                    loop {
+                        let p = c.read().await.unwrap();
+                        if p.id == ids.cfg_sb_client_info {
+                            break;
+                        }
+                    }
+                    c.send(&Packet::new(ids.cfg_cb_finish, vec![]))
+                        .await
+                        .unwrap();
+                    while c.read().await.unwrap().id != ids.cfg_sb_finish_ack {}
+
+                    // Send full Login packet for this backend's dimension.
+                    let login_data = build_login(proto, entity_id, dim_type, dim_name);
+                    c.send(&Packet::new(pp.cb_login.unwrap(), login_data))
+                        .await
+                        .unwrap();
+
+                    // Send a scoreboard objective and team so we can verify cleanup on switch.
+                    let mut obj = Writer::new();
+                    obj.string("board").bytes(&[0]);
+                    c.send(&obj.packet(pp.cb_scoreboard_objective.unwrap()))
+                        .await
+                        .unwrap();
+                    let mut team = Writer::new();
+                    team.string("team1").bytes(&[0]);
+                    c.send(&team.packet(pp.cb_teams.unwrap())).await.unwrap();
+
+                    // Send an entity-id packet targeting our player entity_id to verify remapping.
+                    let mut status = Writer::new();
+                    status.bytes(&entity_id.to_be_bytes()).bytes(&[24u8]);
+                    c.send(&status.packet(pp.cb_entity_status.unwrap()))
+                        .await
+                        .unwrap();
+
+                    // Minimal command tree so chat/commands work.
+                    c.send(&Packet::new(ids.play_cb_commands, vec![1, 0, 0, 0]))
+                        .await
+                        .unwrap();
+
+                    while let Ok(Some(p)) = c.reader.read().await {
+                        if Some(p.id) == ids.play_sb_unsigned_command {
+                            let cmd = p.reader().string(256).unwrap();
+                            if cmd == "portal_nether" {
+                                let mut respawn =
+                                    build_spawn_info(proto, 1, "minecraft:the_nether", 0);
+                                respawn.push(3u8); // KEEP_ALL_DATA (portal travel)
+                                c.send(&Packet::new(pp.cb_respawn.unwrap(), respawn))
+                                    .await
+                                    .unwrap();
+                            }
+                        } else if p.id == pp.sb_entity[2].0 {
+                            // entity_action (VarInt0)
+                            let target = p.reader().varint().unwrap();
+                            let _ = ev.send(format!("{name}:entity_action:{target}"));
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    // Test on 1.21.11 (774, has VarInt dimension_type + sea_level + sb_player_loaded).
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let pp = crate::packets::play_packets(proto).unwrap();
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+
+    let a = dim_backend("a", proto, 10, 0, "minecraft:overworld", ev_tx.clone()).await;
+    let b = dim_backend("b", proto, 42, 0, "minecraft:overworld", ev_tx.clone()).await;
+    let c_end = dim_backend("end", proto, 77, 2, "minecraft:the_end", ev_tx.clone()).await;
+    let d_nether = dim_backend("nether", proto, 99, 1, "minecraft:the_nether", ev_tx).await;
+
+    let (addr, _proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            try_servers: Some(vec!["a".into()]),
+            ..Default::default()
+        },
+        &[("a", a), ("b", b), ("end", c_end), ("nether", d_nether)],
+    )
+    .await;
+
+    // 1. Join backend "a" (Overworld, client_id = 10).
+    let mut client = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(proto).string("localhost").u16(25565).varint(2);
+    client.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("NetherTraveler").uuid(&uuid::Uuid::nil());
+    client.send(&w.packet(0x00)).await.unwrap();
+    let comp = expect(&mut client, 0x03).await;
+    client.set_compression(comp.reader().varint().unwrap());
+    expect(&mut client, 0x02).await;
+    client.send(&Packet::new(0x03, vec![])).await.unwrap();
+    client
+        .send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+        .await
+        .unwrap();
+    expect(&mut client, ids.cfg_cb_plugin).await;
+    expect(&mut client, ids.cfg_cb_registry).await;
+    expect(&mut client, ids.cfg_cb_finish).await;
+    client
+        .send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+
+    let login = expect(&mut client, pp.cb_login.unwrap()).await;
+    assert_eq!(
+        crate::seamless::parse_login(&login.data, proto)
+            .unwrap()
+            .dimension
+            .name,
+        "minecraft:overworld"
+    );
+    read_until(&mut client, ids.play_cb_commands).await;
+
+    // 2. Travel through a Nether portal on backend "a" -> receives cb_respawn (Nether).
+    let mut w = Writer::new();
+    w.string("portal_nether");
+    client
+        .send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+    let nether_respawn = expect(&mut client, pp.cb_respawn.unwrap()).await;
+    assert_eq!(
+        crate::seamless::parse_respawn_dimension(&nether_respawn.data, proto)
+            .unwrap()
+            .name,
+        "minecraft:the_nether"
+    );
+
+    // Helper to switch to `target` and verify a clean cross-dimension Respawn switch
+    // (no Start Configuration, no raw Login in Play, scoreboards removed, Respawn with
+    // data_kept=0, entity id remapped to client_id=10).
+    async fn switch_and_verify(
+        client: &mut Conn,
+        proto: i32,
+        ids: &crate::versions::Ids,
+        pp: &crate::packets::PlayPackets,
+        target: &str,
+        expected_dim: &str,
+        expected_server_id: i32,
+    ) {
+        let mut w = Writer::new();
+        w.string(&format!("server {target}"));
+        client
+            .send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+            .await
+            .unwrap();
+
+        let mut saw_obj_remove = false;
+        let mut saw_team_remove = false;
+        let mut saw_respawn = false;
+        let mut saw_remapped_status = false;
+
+        loop {
+            let p = tokio::time::timeout(Duration::from_secs(5), client.read())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                p.id, ids.play_cb_start_config,
+                "cross-dimension switch to {target} should not reconfigure"
+            );
+            assert_ne!(
+                p.id,
+                pp.cb_login.unwrap(),
+                "cross-dimension switch to {target} must send Respawn, not raw Login in Play"
+            );
+            if Some(p.id) == pp.cb_scoreboard_objective {
+                let mut r = p.reader();
+                if r.string(64).unwrap() == "board" && r.bytes(1).unwrap()[0] == 1 {
+                    saw_obj_remove = true;
+                }
+            } else if Some(p.id) == pp.cb_teams {
+                let mut r = p.reader();
+                if r.string(64).unwrap() == "team1" && r.bytes(1).unwrap()[0] == 1 {
+                    saw_team_remove = true;
+                }
+            } else if Some(p.id) == pp.cb_respawn {
+                let dim = crate::seamless::parse_respawn_dimension(&p.data, proto).unwrap();
+                assert_eq!(dim.name, expected_dim);
+                assert_eq!(
+                    *p.data.last().unwrap(),
+                    0u8,
+                    "synthesized Respawn must have data_kept = 0"
+                );
+                saw_respawn = true;
+            } else if Some(p.id) == pp.cb_entity_status {
+                let mut r = p.reader();
+                let eid = r.i32().unwrap();
+                let status = r.bytes(1).unwrap()[0];
+                if status == 24 {
+                    assert_eq!(
+                        eid, 10,
+                        "backend entity id {expected_server_id} must be rewritten to client_id 10"
+                    );
+                    saw_remapped_status = true;
+                }
+            } else if p.id == ids.play_cb_commands {
+                break;
+            }
+        }
+
+        assert!(saw_obj_remove, "old scoreboard objective must be removed");
+        assert!(saw_team_remove, "old team must be removed");
+        assert!(saw_respawn, "must receive synthesized cb_respawn");
+        assert!(
+            saw_remapped_status,
+            "backend entity status must be rewritten to client_id"
+        );
+    }
+
+    // 3. Nether (on "a") -> Overworld (on "b")
+    switch_and_verify(&mut client, proto, &ids, pp, "b", "minecraft:overworld", 42).await;
+
+    // Verify serverbound entity packet (client_id=10) is rewritten to server_id=42 on backend "b".
+    let mut act = Writer::new();
+    act.varint(10).varint(0).varint(0);
+    client.send(&act.packet(pp.sb_entity[2].0)).await.unwrap();
+    assert_eq!(next_event(&mut ev).await, "b:entity_action:42");
+
+    // 4. Overworld (on "b") -> End (on "end")
+    switch_and_verify(&mut client, proto, &ids, pp, "end", "minecraft:the_end", 77).await;
+
+    // 5. End (on "end") -> Nether (on "nether")
+    switch_and_verify(
+        &mut client,
+        proto,
+        &ids,
+        pp,
+        "nether",
+        "minecraft:the_nether",
+        99,
+    )
+    .await;
+
+    // 6. Nether (on "nether") -> End (on "end")
+    switch_and_verify(&mut client, proto, &ids, pp, "end", "minecraft:the_end", 77).await;
+}

@@ -7942,30 +7942,60 @@ impl Session<'_> {
         let protocol = self.player.protocol;
         if Some(p.id) == pp.cb_login {
             let login = swap::parse_login(&p.data, protocol)?;
-            if std::mem::take(&mut self.swap_pending)
-                && self.world.dimension.as_ref() == Some(&login.dimension)
-            {
+            if std::mem::take(&mut self.swap_pending) {
                 let client_id = self.entity_map.client;
-                for out in self.world.swap_packets(pp, protocol, client_id, &login)? {
+                if self.world.dimension.as_ref() == Some(&login.dimension) {
+                    for out in self.world.swap_packets(pp, protocol, client_id, &login)? {
+                        self.send_client(&out).await?;
+                    }
+                    self.entity_map = EntityMap {
+                        client: client_id,
+                        server: login.entity_id,
+                    };
+                    if let Some(loaded) = pp.sb_player_loaded {
+                        self.send_backend(&Packet::new(loaded, vec![])).await?;
+                    }
+                    if std::mem::take(&mut self.pending_swap_metric) {
+                        self.proxy.metrics.switch(SwitchKind::ScreenFree);
+                    }
+                    tracing::debug!(
+                        "{}: screen-free switch, entity id {} -> {}",
+                        self.player.profile.name,
+                        login.entity_id,
+                        client_id
+                    );
+                    return Ok(true);
+                }
+                if let Some(pkts) = self
+                    .world
+                    .respawn_swap_packets(pp, protocol, client_id, &login)?
+                {
+                    for out in pkts {
+                        self.send_client(&out).await?;
+                    }
+                    self.entity_map = EntityMap {
+                        client: client_id,
+                        server: login.entity_id,
+                    };
+                    self.spawned_npcs.clear();
+                    self.clear_pos();
+                    if std::mem::take(&mut self.pending_swap_metric) {
+                        self.proxy.metrics.switch(SwitchKind::Seamless);
+                    }
+                    tracing::debug!(
+                        "{}: cross-dimension seamless switch to {}, entity id {} -> {}",
+                        self.player.profile.name,
+                        login.dimension.name,
+                        login.entity_id,
+                        client_id
+                    );
+                    return Ok(true);
+                }
+                // Fallback if Login payload lacked full CommonPlayerSpawnInfo: still clear
+                // tracked scoreboards/teams before forwarding Login in Play state.
+                for out in self.world.clear_scoreboard_packets(pp) {
                     self.send_client(&out).await?;
                 }
-                self.entity_map = EntityMap {
-                    client: client_id,
-                    server: login.entity_id,
-                };
-                if let Some(loaded) = pp.sb_player_loaded {
-                    self.send_backend(&Packet::new(loaded, vec![])).await?;
-                }
-                if std::mem::take(&mut self.pending_swap_metric) {
-                    self.proxy.metrics.switch(SwitchKind::ScreenFree);
-                }
-                tracing::debug!(
-                    "{}: screen-free switch, entity id {} -> {}",
-                    self.player.profile.name,
-                    login.entity_id,
-                    client_id
-                );
-                return Ok(true);
             }
             if std::mem::take(&mut self.pending_swap_metric) {
                 self.proxy.metrics.switch(SwitchKind::Seamless);

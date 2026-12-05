@@ -404,23 +404,24 @@ pub fn command_lines(lines: &[String]) -> Text {
     t
 }
 
-/// Converts `&0`-`&f` colors, `&l` bold, and `&r` reset into [`Text`] spans.
-/// Other Minecraft formatting codes (`&k`, `&m`, `&n`, `&o`) are ignored.
+/// Converts `&0`-`&f` colors, `&#RRGGBB` hex RGB colors, `&l`/`&o`/`&n`/`&m`/`&k`
+/// formatting codes, and `&r` reset into [`Text`] spans.
 pub fn legacy(text: &str) -> Text {
+    use std::borrow::Cow;
     use crate::component::style;
 
     let mut out = Text::new();
-    let mut color = WHITE;
+    let mut color: Cow<'static, str> = Cow::Borrowed(WHITE);
     let mut bold = false;
     let mut extra = 0u8;
     let mut buf = String::new();
     let mut chars = text.chars().peekable();
 
-    let flush = |out: Text, buf: &mut String, color: &'static str, bold: bool, extra: u8| {
+    let flush = |out: Text, buf: &mut String, color: &Cow<'static, str>, bold: bool, extra: u8| {
         if buf.is_empty() {
             return out;
         }
-        out.styled(std::mem::take(buf), color, bold, extra)
+        out.styled_color(std::mem::take(buf), color.clone(), bold, extra)
     };
 
     while let Some(ch) = chars.next() {
@@ -433,44 +434,79 @@ pub fn legacy(text: &str) -> Text {
         if ch == '&'
             && let Some(&next) = chars.peek()
         {
+            if next == '#' {
+                let mut lookahead = chars.clone();
+                lookahead.next(); // skip '#'
+                let mut hex = String::with_capacity(7);
+                hex.push('#');
+                let mut valid = true;
+                for _ in 0..6 {
+                    match lookahead.next() {
+                        Some(h) if h.is_ascii_hexdigit() => hex.push(h.to_ascii_lowercase()),
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid {
+                    chars = lookahead;
+                    out = flush(out, &mut buf, &color, bold, extra);
+                    color = Cow::Owned(hex);
+                    bold = false;
+                    extra = 0;
+                    continue;
+                }
+            }
             // Like vanilla: a color code resets the decorations; &r resets everything.
             let change = if let Some(c) = legacy_color(next) {
-                Some((c, false, 0))
+                Some((Cow::Borrowed(c), false, 0))
             } else {
                 match next.to_ascii_lowercase() {
-                    'l' => Some((color, true, extra)),
-                    'o' => Some((color, bold, extra | style::ITALIC)),
-                    'n' => Some((color, bold, extra | style::UNDERLINED)),
-                    'm' => Some((color, bold, extra | style::STRIKETHROUGH)),
-                    'k' => Some((color, bold, extra | style::OBFUSCATED)),
-                    'r' => Some((WHITE, false, 0)),
+                    'l' => Some((color.clone(), true, extra)),
+                    'o' => Some((color.clone(), bold, extra | style::ITALIC)),
+                    'n' => Some((color.clone(), bold, extra | style::UNDERLINED)),
+                    'm' => Some((color.clone(), bold, extra | style::STRIKETHROUGH)),
+                    'k' => Some((color.clone(), bold, extra | style::OBFUSCATED)),
+                    'r' => Some((Cow::Borrowed(WHITE), false, 0)),
                     _ => None,
                 }
             };
             if let Some((c, b, e)) = change {
                 chars.next();
-                out = flush(out, &mut buf, color, bold, extra);
+                out = flush(out, &mut buf, &color, bold, extra);
                 (color, bold, extra) = (c, b, e);
                 continue;
             }
         }
         buf.push(ch);
     }
-    flush(out, &mut buf, color, bold, extra)
+    flush(out, &mut buf, &color, bold, extra)
 }
 
-/// Strips `&` formatting codes for plain console output.
+/// Strips `&` and `&#RRGGBB` formatting codes for plain console output.
 pub fn strip_legacy(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '&'
             && let Some(&next) = chars.peek()
-            && (legacy_color(next).is_some()
-                || matches!(next.to_ascii_lowercase(), 'k' | 'l' | 'm' | 'n' | 'o' | 'r'))
         {
-            chars.next();
-            continue;
+            if next == '#' {
+                let mut lookahead = chars.clone();
+                lookahead.next(); // skip '#'
+                let valid = (0..6).all(|_| matches!(lookahead.next(), Some(h) if h.is_ascii_hexdigit()));
+                if valid {
+                    chars = lookahead;
+                    continue;
+                }
+            }
+            if legacy_color(next).is_some()
+                || matches!(next.to_ascii_lowercase(), 'k' | 'l' | 'm' | 'n' | 'o' | 'r')
+            {
+                chars.next();
+                continue;
+            }
         }
         out.push(ch);
     }
@@ -687,5 +723,26 @@ mod tests {
         assert_eq!(plain(&legacy("&&cnot red")), "&cnot red");
         assert_eq!(plain(&legacy("a && b")), "a & b");
         assert_eq!(plain(&legacy("&cred")), "red");
+    }
+
+    #[test]
+    fn legacy_parses_hex_rgb_colors_and_strip_removes_them() {
+        let json: serde_json::Value = serde_json::from_str(
+            &legacy("&#FF55AA&lHello &#00ff00World &#123 &&#abcdef").to_json(p::V1_21),
+        )
+        .unwrap();
+        let extra = json["extra"].as_array().unwrap();
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra[0]["text"], "Hello ");
+        assert_eq!(extra[0]["color"], "#ff55aa");
+        assert_eq!(extra[0]["bold"], true);
+        assert_eq!(extra[1]["text"], "World &#123 &#abcdef");
+        assert_eq!(extra[1]["color"], "#00ff00");
+        assert!(extra[1].get("bold").is_none());
+
+        assert_eq!(
+            strip_legacy("&#FF55AA&lHello &#00ff00World &#123"),
+            "Hello World &#123"
+        );
     }
 }

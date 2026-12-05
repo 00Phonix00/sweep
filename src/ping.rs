@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::codec::Conn;
+use crate::plugins::Event;
 use crate::protocol::{Packet, Writer};
 use crate::session::Proxy;
 use crate::versions;
@@ -118,6 +119,7 @@ pub async fn ping_all(proxy: &Proxy) {
         results.push(r);
     }
     let mut came_online = Vec::new();
+    let mut status_events = Vec::new();
     {
         let mut statuses = proxy.statuses.lock().unwrap();
         // Forget servers removed by a reload.
@@ -125,18 +127,37 @@ pub async fn ping_all(proxy: &Proxy) {
         for (name, status) in results {
             let was_offline = statuses.get(&name).map(Status::is_offline);
             match (&status, was_offline) {
-                (Status::Offline(e), Some(false) | None) => {
-                    tracing::warn!("server {name} is offline: {e}")
+                (Status::Offline(e), Some(false)) => {
+                    tracing::warn!("server {name} is offline: {e}");
+                    status_events.push(Event::ServerStatus {
+                        server: name.clone(),
+                        online: false,
+                        players: 0,
+                    });
                 }
-                (Status::Online { .. }, Some(true)) => {
+                (Status::Offline(e), None) => {
+                    tracing::warn!("server {name} is offline: {e}");
+                }
+                (Status::Online { players, .. }, Some(true)) => {
                     tracing::info!("server {name} is back online");
                     if let Some(addr) = cfg.servers.get(&name) {
                         came_online.push((name.clone(), addr.clone()));
                     }
+                    status_events.push(Event::ServerStatus {
+                        server: name.clone(),
+                        online: true,
+                        players: (*players).max(0) as u32,
+                    });
                 }
                 _ => {}
             }
             statuses.insert(name, status);
+        }
+    }
+    if !status_events.is_empty() {
+        let plugins = proxy.plugins();
+        for ev in &status_events {
+            plugins.dispatch(ev, proxy);
         }
     }
     if !came_online.is_empty() && proxy.limbo_active() {

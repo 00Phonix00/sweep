@@ -4,6 +4,8 @@
 //! Encoded as JSON before 1.20.3 and as network NBT from 1.20.3 on. 1.21.5 renamed the
 //! click/hover fields (`clickEvent` -> `click_event`, ...), which is handled here.
 
+use std::borrow::Cow;
+
 use crate::protocol::{Reader, Writer};
 use crate::versions::p;
 
@@ -25,15 +27,57 @@ pub mod color {
     pub const OK: &str = "green";
 }
 
+/// Supported click actions on a chat component span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickAction {
+    RunCommand(String),
+    SuggestCommand(String),
+    OpenUrl(String),
+    CopyToClipboard(String),
+}
+
+const VALID_NAMED_COLORS: &[&str] = &[
+    "black",
+    "dark_blue",
+    "dark_green",
+    "dark_aqua",
+    "dark_red",
+    "dark_purple",
+    "gold",
+    "gray",
+    "dark_gray",
+    "blue",
+    "green",
+    "aqua",
+    "red",
+    "light_purple",
+    "yellow",
+    "white",
+];
+
+const MAX_COMPONENT_DEPTH: usize = 16;
+
+/// Returns `true` if `s` is a valid Minecraft named color or `#RRGGBB` hex color.
+pub fn is_valid_color(s: &str) -> bool {
+    if let Some(hex) = s.strip_prefix('#') {
+        hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        VALID_NAMED_COLORS.contains(&s)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Span {
     text: String,
-    color: &'static str,
-    bold: bool,
-    /// [`style`] flags.
-    extra: u8,
-    run_command: Option<String>,
+    color: Option<Cow<'static, str>>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underlined: Option<bool>,
+    strikethrough: Option<bool>,
+    obfuscated: Option<bool>,
+    click: Option<ClickAction>,
     hover: Option<Text>,
+    children: Vec<Part>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,18 +98,32 @@ impl Text {
     }
 
     pub fn push(self, s: impl Into<String>, color: &'static str) -> Self {
-        self.span(s, color, |_| {})
+        self.span(s, Some(Cow::Borrowed(color)), |_| {})
     }
 
     pub fn bold(self, s: impl Into<String>, color: &'static str) -> Self {
-        self.span(s, color, |sp| sp.bold = true)
+        self.span(s, Some(Cow::Borrowed(color)), |sp| sp.bold = Some(true))
     }
 
     /// A span with bold and any [`style`] flags.
     pub fn styled(self, s: impl Into<String>, color: &'static str, bold: bool, extra: u8) -> Self {
-        self.span(s, color, |sp| {
-            sp.bold = bold;
-            sp.extra = extra;
+        self.styled_color(s, Cow::Borrowed(color), bold, extra)
+    }
+
+    /// A span with a named or `#RRGGBB` color, bold, and any [`style`] flags.
+    pub fn styled_color(
+        self,
+        s: impl Into<String>,
+        color: impl Into<Cow<'static, str>>,
+        bold: bool,
+        extra: u8,
+    ) -> Self {
+        self.span(s, Some(color.into()), |sp| {
+            sp.bold = bold.then_some(true);
+            sp.italic = (extra & style::ITALIC != 0).then_some(true);
+            sp.underlined = (extra & style::UNDERLINED != 0).then_some(true);
+            sp.strikethrough = (extra & style::STRIKETHROUGH != 0).then_some(true);
+            sp.obfuscated = (extra & style::OBFUSCATED != 0).then_some(true);
         })
     }
 
@@ -77,29 +135,44 @@ impl Text {
         command: String,
         hover: Text,
     ) -> Self {
-        self.span(s, color, |sp| {
-            sp.run_command = Some(command);
+        self.span(s, Some(Cow::Borrowed(color)), |sp| {
+            sp.click = Some(ClickAction::RunCommand(command));
             sp.hover = Some(hover);
         })
     }
 
     pub fn hover(self, s: impl Into<String>, color: &'static str, hover: Text) -> Self {
-        self.span(s, color, |sp| sp.hover = Some(hover))
+        self.span(s, Some(Cow::Borrowed(color)), |sp| sp.hover = Some(hover))
+    }
+
+    /// Parses a structured plugin component JSON value into [`Text`].
+    ///
+    /// Accepts a string (parsed as legacy `&` / `&#RRGGBB` text), an array of components,
+    /// or an object with optional `text`, `color` (named or `#RRGGBB`), `bold`, `italic`,
+    /// `underlined`, `strikethrough`, `obfuscated`, `click` (`{action, value}`), `hover`
+    /// (string or nested component), and `extra` / `children` (array of child components).
+    pub fn from_component_json(val: &serde_json::Value) -> Result<Self, String> {
+        let parts = parse_component_parts(val, 0)?;
+        Ok(Self(parts))
     }
 
     fn span(
         mut self,
         s: impl Into<String>,
-        color: &'static str,
+        color: Option<Cow<'static, str>>,
         f: impl FnOnce(&mut Span),
     ) -> Self {
         let mut span = Span {
             text: s.into(),
             color,
-            bold: false,
-            extra: 0,
-            run_command: None,
+            bold: None,
+            italic: None,
+            underlined: None,
+            strikethrough: None,
+            obfuscated: None,
+            click: None,
             hover: None,
+            children: Vec::new(),
         };
         f(&mut span);
         self.0.push(Part::Span(span));
@@ -189,34 +262,46 @@ fn part_tag(part: &Part, protocol: i32) -> Tag {
         Part::Json(v) => Tag::Json(v.clone()),
         Part::NbtCompound(b) => Tag::RawCompound(b.clone()),
         Part::Span(s) => {
-            let mut c = vec![
-                ("text", Tag::Str(s.text.clone())),
-                ("color", Tag::Str(s.color.into())),
-            ];
-            if s.bold {
-                c.push(("bold", Tag::Bool(true)));
+            let mut c = vec![("text", Tag::Str(s.text.clone()))];
+            if let Some(color) = &s.color {
+                c.push(("color", Tag::Str(color.as_ref().to_owned())));
             }
-            for (flag, key) in [
-                (style::ITALIC, "italic"),
-                (style::UNDERLINED, "underlined"),
-                (style::STRIKETHROUGH, "strikethrough"),
-                (style::OBFUSCATED, "obfuscated"),
+            for (val, key) in [
+                (s.bold, "bold"),
+                (s.italic, "italic"),
+                (s.underlined, "underlined"),
+                (s.strikethrough, "strikethrough"),
+                (s.obfuscated, "obfuscated"),
             ] {
-                if s.extra & flag != 0 {
-                    c.push((key, Tag::Bool(true)));
+                if let Some(b) = val {
+                    c.push((key, Tag::Bool(b)));
                 }
             }
-            if let Some(cmd) = &s.run_command {
-                let (key, field) = if modern {
-                    ("click_event", "command")
-                } else {
-                    ("clickEvent", "value")
+            if let Some(click) = &s.click {
+                let key = if modern { "click_event" } else { "clickEvent" };
+                let (action, field, val) = match click {
+                    ClickAction::RunCommand(v) => (
+                        "run_command",
+                        if modern { "command" } else { "value" },
+                        v,
+                    ),
+                    ClickAction::SuggestCommand(v) => (
+                        "suggest_command",
+                        if modern { "command" } else { "value" },
+                        v,
+                    ),
+                    ClickAction::OpenUrl(v) => (
+                        "open_url",
+                        if modern { "url" } else { "value" },
+                        v,
+                    ),
+                    ClickAction::CopyToClipboard(v) => ("copy_to_clipboard", "value", v),
                 };
                 c.push((
                     key,
                     Tag::Compound(vec![
-                        ("action", Tag::Str("run_command".into())),
-                        (field, Tag::Str(cmd.clone())),
+                        ("action", Tag::Str(action.into())),
+                        (field, Tag::Str(val.clone())),
                     ]),
                 ));
             }
@@ -234,8 +319,112 @@ fn part_tag(part: &Part, protocol: i32) -> Tag {
                     ]),
                 ));
             }
+            if !s.children.is_empty() {
+                let extra = s.children.iter().map(|p| part_tag(p, protocol)).collect();
+                c.push(("extra", Tag::List(extra)));
+            }
             Tag::Compound(c)
         }
+    }
+}
+
+fn parse_component_parts(val: &serde_json::Value, depth: usize) -> Result<Vec<Part>, String> {
+    if depth > MAX_COMPONENT_DEPTH {
+        return Err("component nesting depth exceeded".into());
+    }
+    match val {
+        serde_json::Value::String(s) => Ok(crate::messages::legacy(s).0),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.extend(parse_component_parts(item, depth + 1)?);
+            }
+            Ok(out)
+        }
+        serde_json::Value::Object(obj) => {
+            let text = match obj.get("text") {
+                None | Some(serde_json::Value::Null) => String::new(),
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(_) => return Err("invalid component 'text'".into()),
+            };
+            let color = match obj.get("color") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(c)) => {
+                    let normalized = c.to_ascii_lowercase();
+                    if !is_valid_color(&normalized) {
+                        return Err(format!("invalid component color '{c}'"));
+                    }
+                    Some(Cow::Owned(normalized))
+                }
+                Some(_) => return Err("invalid component 'color'".into()),
+            };
+            let opt_bool = |field: &str| -> Result<Option<bool>, String> {
+                match obj.get(field) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+                    Some(_) => Err(format!("invalid component '{field}'")),
+                }
+            };
+            let bold = opt_bool("bold")?;
+            let italic = opt_bool("italic")?;
+            let underlined = opt_bool("underlined")?;
+            let strikethrough = opt_bool("strikethrough")?;
+            let obfuscated = opt_bool("obfuscated")?;
+
+            let click = match obj.get("click") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::Object(cobj)) => {
+                    let Some(action) = cobj.get("action").and_then(serde_json::Value::as_str)
+                    else {
+                        return Err("missing click 'action'".into());
+                    };
+                    let Some(value) = cobj.get("value").and_then(serde_json::Value::as_str) else {
+                        return Err("missing click 'value'".into());
+                    };
+                    let parsed = match action {
+                        "run_command" => ClickAction::RunCommand(value.to_string()),
+                        "suggest_command" => ClickAction::SuggestCommand(value.to_string()),
+                        "open_url" => ClickAction::OpenUrl(value.to_string()),
+                        "copy_to_clipboard" => ClickAction::CopyToClipboard(value.to_string()),
+                        other => return Err(format!("unknown click action '{other}'")),
+                    };
+                    Some(parsed)
+                }
+                Some(_) => return Err("invalid component 'click'".into()),
+            };
+
+            let hover = match obj.get("hover") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(h) => Some(Text(parse_component_parts(h, depth + 1)?)),
+            };
+
+            let children_val = obj.get("extra").or_else(|| obj.get("children"));
+            let children = match children_val {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for child in arr {
+                        out.extend(parse_component_parts(child, depth + 1)?);
+                    }
+                    out
+                }
+                Some(_) => return Err("invalid component 'extra'".into()),
+            };
+
+            Ok(vec![Part::Span(Span {
+                text,
+                color,
+                bold,
+                italic,
+                underlined,
+                strikethrough,
+                obfuscated,
+                click,
+                hover,
+                children,
+            })])
+        }
+        _ => Err("component must be an object, array, or string".into()),
     }
 }
 
@@ -472,5 +661,104 @@ mod tests {
                 .windows(needle.len())
                 .any(|w| w == needle)
         );
+    }
+
+    #[test]
+    fn from_component_json_supports_hex_styles_clicks_hover_and_children() {
+        let input = serde_json::json!({
+            "text": "Visit ",
+            "color": "#FF55AA",
+            "bold": true,
+            "italic": false,
+            "click": { "action": "open_url", "value": "https://example.com" },
+            "hover": "&eClick to open",
+            "extra": [
+                {
+                    "text": "Docs",
+                    "color": "aqua",
+                    "underlined": true,
+                    "click": { "action": "suggest_command", "value": "/help " }
+                },
+                {
+                    "text": " [copy]",
+                    "click": { "action": "copy_to_clipboard", "value": "play.example.com" }
+                }
+            ]
+        });
+
+        let t = Text::from_component_json(&input).unwrap();
+
+        // Pre-1.21.5 JSON
+        let old: serde_json::Value = serde_json::from_str(&t.to_json(p::V1_21)).unwrap();
+        let root_span = &old["extra"][0];
+        assert_eq!(root_span["text"], "Visit ");
+        assert_eq!(root_span["color"], "#ff55aa");
+        assert_eq!(root_span["bold"], true);
+        assert_eq!(root_span["italic"], false);
+        assert_eq!(root_span["clickEvent"]["action"], "open_url");
+        assert_eq!(root_span["clickEvent"]["value"], "https://example.com");
+        assert_eq!(
+            root_span["hoverEvent"]["contents"]["extra"][0]["text"],
+            "Click to open"
+        );
+        assert_eq!(
+            root_span["hoverEvent"]["contents"]["extra"][0]["color"],
+            "yellow"
+        );
+        assert_eq!(root_span["extra"][0]["text"], "Docs");
+        assert_eq!(root_span["extra"][0]["underlined"], true);
+        assert_eq!(
+            root_span["extra"][0]["clickEvent"]["action"],
+            "suggest_command"
+        );
+        assert_eq!(root_span["extra"][0]["clickEvent"]["value"], "/help ");
+        assert_eq!(
+            root_span["extra"][1]["clickEvent"]["action"],
+            "copy_to_clipboard"
+        );
+        assert_eq!(
+            root_span["extra"][1]["clickEvent"]["value"],
+            "play.example.com"
+        );
+
+        // 1.21.5+ JSON (click_event / hover_event renamed fields)
+        let modern: serde_json::Value = serde_json::from_str(&t.to_json(p::V1_21_5)).unwrap();
+        let m_span = &modern["extra"][0];
+        assert_eq!(m_span["click_event"]["action"], "open_url");
+        assert_eq!(m_span["click_event"]["url"], "https://example.com");
+        assert_eq!(
+            m_span["hover_event"]["value"]["extra"][0]["text"],
+            "Click to open"
+        );
+        assert_eq!(m_span["extra"][0]["click_event"]["action"], "suggest_command");
+        assert_eq!(m_span["extra"][0]["click_event"]["command"], "/help ");
+        assert_eq!(
+            m_span["extra"][1]["click_event"]["action"],
+            "copy_to_clipboard"
+        );
+        assert_eq!(
+            m_span["extra"][1]["click_event"]["value"],
+            "play.example.com"
+        );
+
+        // Balanced NBT encoding for 1.21.5+
+        let nbt = t.encode(p::V1_21_5);
+        assert_eq!(nbt[0], 0x0A);
+        assert_eq!(skip_compound(&nbt[1..]), nbt.len() - 1);
+    }
+
+    #[test]
+    fn from_component_json_validates_errors() {
+        assert!(Text::from_component_json(&serde_json::json!({"color": "notacolor"})).is_err());
+        assert!(Text::from_component_json(&serde_json::json!({"color": "#12345"})).is_err());
+        assert!(Text::from_component_json(&serde_json::json!({
+            "click": {"action": "bad", "value": "x"}
+        }))
+        .is_err());
+        assert!(Text::from_component_json(&serde_json::json!({
+            "click": {"action": "run_command"}
+        }))
+        .is_err());
+        assert!(Text::from_component_json(&serde_json::json!(42)).is_err());
     }
 }

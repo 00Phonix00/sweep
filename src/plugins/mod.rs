@@ -1,5 +1,5 @@
 //! WebAssembly plugins, run with the wasmi interpreter.
-//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.3).
+//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.8).
 //!
 //! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] (or
 //! [`Plugins::dispatch_to`] for plugin-owned events such as timers) with an event and
@@ -7,6 +7,9 @@
 //! passed to each call.
 
 mod runtime;
+
+/// Plugin API version implemented by this host (ABI version 1).
+pub const API_VERSION: &str = "1.8";
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -38,9 +41,24 @@ pub struct CommandInfo {
     pub description: String,
     #[serde(default)]
     pub permission: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Filled in by the loader: the plugin that owns it.
     #[serde(skip_deserializing)]
     pub plugin: String,
+}
+
+impl CommandInfo {
+    /// Returns `true` if `input` matches the command's primary name or any alias (case-insensitive).
+    pub fn matches(&self, input: &str) -> bool {
+        self.name.eq_ignore_ascii_case(input)
+            || self.aliases.iter().any(|a| a.eq_ignore_ascii_case(input))
+    }
+
+    /// Yields the primary command name followed by all registered aliases.
+    pub fn all_names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
 }
 
 /// Origin or destination side for a plugin message (`"server"` or `"client"`).
@@ -58,6 +76,15 @@ pub enum EnableReason {
     Startup,
     Load,
     Reload,
+}
+
+/// Reason a plugin's `disable` event fired (added in 1.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisableReason {
+    Unload,
+    Reload,
+    Shutdown,
 }
 
 /// An event for plugins (serialized as the event JSON of docs/plugins.md).
@@ -161,6 +188,22 @@ pub enum Event {
     /// Delivered when the plugin becomes active on the proxy (added in 1.7).
     Enable {
         reason: EnableReason,
+    },
+    /// Delivered right before the plugin is unloaded, reloaded, or the proxy shuts down (added in 1.8).
+    Disable {
+        reason: DisableReason,
+    },
+    /// Backend server transitioned between online and offline (added in 1.8).
+    ServerStatus {
+        server: String,
+        online: bool,
+        players: u32,
+    },
+    /// Cancellable non-proxy/backend command executed by a player (added in 1.8).
+    PlayerCommand {
+        player: Value,
+        command: String,
+        args: Vec<String>,
     },
 }
 
@@ -349,7 +392,7 @@ impl Plugins {
         let existing_commands: Vec<&str> = self
             .plugins
             .iter()
-            .flat_map(|p| p.commands.iter().map(|c| c.name.as_str()))
+            .flat_map(|p| p.commands.iter().flat_map(CommandInfo::all_names))
             .collect();
 
         let loaded = LoadedPlugin::load(
@@ -404,7 +447,7 @@ impl Plugins {
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != idx)
-            .flat_map(|(_, p)| p.commands.iter().map(|c| c.name.as_str()))
+            .flat_map(|(_, p)| p.commands.iter().flat_map(CommandInfo::all_names))
             .collect();
 
         let loaded = LoadedPlugin::load(
@@ -539,6 +582,13 @@ impl Plugins {
         self.plugins
             .iter()
             .any(|p| p.name == plugin && p.is_enabled() && p.console)
+    }
+
+    /// Returns `true` if `plugin` is enabled and declared `"permissions": true` in its manifest.
+    pub fn permissions_allowed(&self, plugin: &str) -> bool {
+        self.plugins
+            .iter()
+            .any(|p| p.name == plugin && p.is_enabled() && p.permissions)
     }
 
     /// Returns `true` if `plugin` is enabled and lists `host` (case-insensitive) in its `http` allowlist.
@@ -756,6 +806,21 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
         },
         Event::Enable { .. } => EventMeta {
             name: "enable",
+            command: None,
+            channel: None,
+        },
+        Event::Disable { .. } => EventMeta {
+            name: "disable",
+            command: None,
+            channel: None,
+        },
+        Event::ServerStatus { .. } => EventMeta {
+            name: "server_status",
+            command: None,
+            channel: None,
+        },
+        Event::PlayerCommand { .. } => EventMeta {
+            name: "player_command",
             command: None,
             channel: None,
         },
@@ -983,6 +1048,7 @@ mod tests {
                 name: "hello".to_string(),
                 description: "Say hello".to_string(),
                 permission: Some("welcome.hello".to_string()),
+                aliases: Vec::new(),
                 plugin: "welcome".to_string(),
             }]
         );
@@ -2594,5 +2660,119 @@ mod tests {
             &host,
         );
         assert_eq!(host.failures.lock().unwrap().as_slice(), ["crasher"]);
+    }
+
+    #[test]
+    fn api_1_8_events_serialize_and_dispatch() {
+        assert_eq!(API_VERSION, "1.8");
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let sub = echo_event_wat(
+            r#"{"abi":1,"name":"sub","version":"1.0","events":["disable","server_status","player_command"]}"#,
+        );
+        let unsub = echo_event_wat(r#"{"abi":1,"name":"unsub","version":"1.0","events":["login"]}"#);
+        plugins.load_bytes("a.wasm", &sub, &host).unwrap();
+        plugins.load_bytes("b.wasm", &unsub, &host).unwrap();
+
+        let _ = plugins.dispatch_to(
+            "sub",
+            &Event::Disable {
+                reason: DisableReason::Unload,
+            },
+            &host,
+        );
+        let _ = plugins.dispatch(
+            &Event::Disable {
+                reason: DisableReason::Shutdown,
+            },
+            &host,
+        );
+        let _ = plugins.dispatch(
+            &Event::ServerStatus {
+                server: "survival".into(),
+                online: false,
+                players: 0,
+            },
+            &host,
+        );
+        let _ = plugins.dispatch(
+            &Event::PlayerCommand {
+                player: json!({"name": "Alex"}),
+                command: "gamemode".into(),
+                args: vec!["creative".into()],
+            },
+            &host,
+        );
+
+        assert_eq!(
+            host.recorded(),
+            vec![
+                (
+                    "sub".to_string(),
+                    json!({"event": "disable", "reason": "unload"}),
+                ),
+                (
+                    "sub".to_string(),
+                    json!({"event": "disable", "reason": "shutdown"}),
+                ),
+                (
+                    "sub".to_string(),
+                    json!({"event": "server_status", "server": "survival", "online": false, "players": 0}),
+                ),
+                (
+                    "sub".to_string(),
+                    json!({"event": "player_command", "player": {"name": "Alex"}, "command": "gamemode", "args": ["creative"]}),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn api_1_8_command_aliases_collision_and_reserved_checks() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let p1 = simple_plugin_wat(
+            r#"{"abi":1,"name":"one","version":"1.0","events":["command"],"commands":[{"name":"hub","description":"Go to hub","aliases":["h","server","h","bad alias","lobby"]}]}"#,
+            Some(r#"{"reply":"ok"}"#),
+        );
+        let p2 = simple_plugin_wat(
+            r#"{"abi":1,"name":"two","version":"1.0","events":["command"],"commands":[{"name":"lobby","description":"clashes with p1 alias"},{"name":"spawn","description":"ok","aliases":["h","s"]}]}"#,
+            Some(r#"{"reply":"ok2"}"#),
+        );
+        plugins.load_bytes("a.wasm", &p1, &host).unwrap();
+        plugins.load_bytes("b.wasm", &p2, &host).unwrap();
+
+        let cmds = plugins.commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].name, "hub");
+        assert_eq!(cmds[0].aliases, vec!["h", "lobby"]);
+        assert!(cmds[0].matches("HUB"));
+        assert!(cmds[0].matches("H"));
+        assert!(cmds[0].matches("lobby"));
+        assert!(!cmds[0].matches("server"));
+
+        assert_eq!(cmds[1].name, "spawn");
+        assert_eq!(cmds[1].aliases, vec!["s"]);
+    }
+
+    #[test]
+    fn api_1_8_permissions_capability_defaults_false() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let with_perm = simple_plugin_wat(
+            r#"{"abi":1,"name":"p_yes","version":"1.0","permissions":true}"#,
+            None,
+        );
+        let without_perm = simple_plugin_wat(
+            r#"{"abi":1,"name":"p_no","version":"1.0"}"#,
+            None,
+        );
+        plugins.load_bytes("a.wasm", &with_perm, &host).unwrap();
+        plugins.load_bytes("b.wasm", &without_perm, &host).unwrap();
+
+        assert!(plugins.permissions_allowed("p_yes"));
+        assert!(!plugins.permissions_allowed("p_no"));
+        assert!(!plugins.permissions_allowed("missing"));
     }
 }

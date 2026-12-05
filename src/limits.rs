@@ -274,14 +274,15 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// An IP address or CIDR range (IPv4 or IPv6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cidr {
+pub enum Cidr {
     V4 { net: u32, mask: u32 },
     V6 { net: u128, mask: u128 },
 }
 
 impl Cidr {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         let s = raw.trim();
         if let Some((addr_str, prefix_str)) = s.split_once('/') {
             let ip: IpAddr = addr_str
@@ -338,12 +339,17 @@ impl Cidr {
         }
     }
 
-    fn contains(&self, ip: IpAddr) -> bool {
+    pub fn contains(&self, ip: IpAddr) -> bool {
         match (*self, ip) {
             (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
             (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
             _ => false,
         }
+    }
+
+    /// Returns `true` if `ip` (or its IPv4-mapped canonical form) falls inside this CIDR.
+    pub fn matches(&self, ip: IpAddr) -> bool {
+        self.contains(ip) || self.contains(canonicalize_ip(ip))
     }
 }
 
@@ -545,10 +551,7 @@ impl Limiter {
 
 impl State {
     fn is_exempt(&self, ip: IpAddr) -> bool {
-        let canonical = canonicalize_ip(ip);
-        self.exempt
-            .iter()
-            .any(|cidr| cidr.contains(ip) || cidr.contains(canonical))
+        self.exempt.iter().any(|cidr| cidr.matches(ip))
     }
 
     fn next_seq(&mut self) -> u64 {

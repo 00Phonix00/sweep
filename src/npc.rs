@@ -671,12 +671,14 @@ mod tests {
     }
 
     #[test]
-    fn constructor_allocates_sequential_even_ids_and_valid_names() {
+    fn constructor_allocates_increasing_even_ids_and_valid_names() {
         let a = sample_npc(false, vec![]);
         let b = sample_npc(false, vec![]);
         assert!(a.entity_id >= ENTITY_ID_BASE);
         assert_eq!((a.entity_id - ENTITY_ID_BASE) % 2, 0);
-        assert_eq!(b.entity_id, a.entity_id + 2);
+        // Other tests allocate NPCs in parallel, so `b` is later but not necessarily next.
+        assert!(b.entity_id > a.entity_id);
+        assert_eq!((b.entity_id - ENTITY_ID_BASE) % 2, 0);
         assert_eq!(a.hologram_entity_id(), a.entity_id + 1);
         assert_ne!(a.uuid, b.uuid);
         assert!(a.profile_name.starts_with("npc_"));

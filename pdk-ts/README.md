@@ -1,6 +1,6 @@
 # @sweep/pdk
 
-TypeScript (AssemblyScript) Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI v1, API 1.6).
+TypeScript (AssemblyScript) Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI v1, API 1.7).
 
 ## Scripts
 

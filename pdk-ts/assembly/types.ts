@@ -95,6 +95,7 @@ export enum EventKind {
   GuiClose = 13,
   ServerList = 14,
   NpcClick = 15,
+  Enable = 16,
   Unknown = 255,
 }
 
@@ -132,6 +133,8 @@ export function eventKindToString(kind: EventKind): string {
       return "server_list";
     case EventKind.NpcClick:
       return "npc_click";
+    case EventKind.Enable:
+      return "enable";
     default:
       return "unknown";
   }
@@ -154,6 +157,7 @@ export function parseEventKind(name: string): EventKind {
   if (name == "gui_close") return EventKind.GuiClose;
   if (name == "server_list") return EventKind.ServerList;
   if (name == "npc_click") return EventKind.NpcClick;
+  if (name == "enable") return EventKind.Enable;
   return EventKind.Unknown;
 }
 
@@ -452,6 +456,9 @@ export class Event {
         ev.click = val.getStringOr("click", "");
         ev.npcClick = parseNpcClick(ev.click);
         ev.sneaking = val.getBool("sneaking", false);
+        break;
+      case EventKind.Enable:
+        ev.reason = val.getStringOr("reason", "");
         break;
       default:
         break;

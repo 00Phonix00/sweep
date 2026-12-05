@@ -40,7 +40,7 @@ use crate::npc;
 use crate::packets::{self, PlayPackets};
 use crate::perms::Permissions;
 use crate::ping;
-use crate::plugins::{Event, Host, MessageSide, PluginInfo, Plugins};
+use crate::plugins::{EnableReason, Event, Host, MessageSide, PluginInfo, Plugins};
 use crate::protocol::{Packet, Reader, Writer};
 use crate::proxy_protocol;
 use crate::seamless::{self as swap, EntityMap, LayoutTable, WorldTracker};
@@ -62,6 +62,7 @@ pub struct Proxy {
     pub limiter: Limiter,
     pub metrics: Arc<Metrics>,
     plugins: std::sync::RwLock<Arc<Plugins>>,
+    startup_enabled: AtomicBool,
     plugin_op_lock: tokio::sync::Mutex<()>,
     init_instances: Mutex<HashMap<String, u64>>,
     seen_plugin_files: Mutex<HashMap<String, (SystemTime, u64)>>,
@@ -307,6 +308,7 @@ impl Proxy {
             limiter,
             metrics: Arc::new(Metrics::new()),
             plugins: std::sync::RwLock::new(Arc::new(Plugins::none())),
+            startup_enabled: AtomicBool::new(false),
             plugin_op_lock: tokio::sync::Mutex::new(()),
             init_instances: Mutex::new(HashMap::new()),
             seen_plugin_files: Mutex::new(HashMap::new()),
@@ -354,6 +356,20 @@ impl Proxy {
 
     pub fn plugins(&self) -> Arc<Plugins> {
         self.plugins.read().unwrap().clone()
+    }
+
+    /// Delivers `{"event":"enable","reason":"startup"}` once to all subscribed plugins
+    /// in load order after proxy startup is ready.
+    pub fn dispatch_startup_enable(&self) {
+        if self.startup_enabled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.plugins().dispatch(
+            &Event::Enable {
+                reason: EnableReason::Startup,
+            },
+            self,
+        );
     }
 
     fn current_instance_id(&self, plugin: &str) -> Option<u64> {
@@ -494,6 +510,17 @@ impl Proxy {
             self.broadcast(|| Control::RefreshCommands);
         }
         tracing::info!("loaded plugin {} {} ({file_name})", info.name, info.version);
+        drop(_op_guard);
+        let plugins = self.plugins();
+        if plugins.instance_id(&info.name) == Some(new_id) {
+            plugins.dispatch_to(
+                &info.name,
+                &Event::Enable {
+                    reason: EnableReason::Load,
+                },
+                self,
+            );
+        }
         Ok(info)
     }
 
@@ -548,6 +575,17 @@ impl Proxy {
             info.name,
             info.version
         );
+        drop(_op_guard);
+        let plugins = self.plugins();
+        if plugins.instance_id(&info.name) == Some(new_id) {
+            plugins.dispatch_to(
+                &info.name,
+                &Event::Enable {
+                    reason: EnableReason::Reload,
+                },
+                self,
+            );
+        }
         Ok(info)
     }
 

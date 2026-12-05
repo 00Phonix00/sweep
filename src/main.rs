@@ -93,6 +93,8 @@ async fn main() -> Result<()> {
     tokio::spawn(ping::run(proxy.clone()));
     tokio::spawn(console::run(proxy.clone()));
 
+    proxy.dispatch_startup_enable();
+
     loop {
         tokio::select! {
             res = listener.accept() => {

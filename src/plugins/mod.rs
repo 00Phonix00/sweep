@@ -48,6 +48,15 @@ pub enum MessageSide {
     Client,
 }
 
+/// Reason a plugin's `enable` event fired (added in 1.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnableReason {
+    Startup,
+    Load,
+    Reload,
+}
+
 /// An event for plugins (serialized as the event JSON of docs/plugins.md).
 /// `player` values are the player JSON object described there.
 #[derive(Clone, Debug, Serialize)]
@@ -145,6 +154,10 @@ pub enum Event {
         id: String,
         click: String,
         sneaking: bool,
+    },
+    /// Delivered when the plugin becomes active on the proxy (added in 1.7).
+    Enable {
+        reason: EnableReason,
     },
 }
 
@@ -730,6 +743,11 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
         },
         Event::NpcClick { .. } => EventMeta {
             name: "npc_click",
+            command: None,
+            channel: None,
+        },
+        Event::Enable { .. } => EventMeta {
+            name: "enable",
             command: None,
             channel: None,
         },
@@ -2439,5 +2457,63 @@ mod tests {
             Some("b_srv")
         );
         assert!(unloaded.without_plugin("alpha").is_err());
+    }
+
+    #[test]
+    fn enable_event_dispatches_in_order_and_respects_subscription() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+
+        let p_b = echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.0","events":["enable"]}"#);
+        let p_a = echo_event_wat(r#"{"abi":1,"name":"alpha","version":"1.0","events":["enable"]}"#);
+        let p_c =
+            echo_event_wat(r#"{"abi":1,"name":"gamma","version":"1.0","events":["connected"]}"#);
+
+        plugins.load_bytes("02_b.wasm", &p_b, &host).unwrap();
+        plugins.load_bytes("01_a.wasm", &p_a, &host).unwrap();
+        plugins.load_bytes("03_c.wasm", &p_c, &host).unwrap();
+
+        let _ = plugins.dispatch(
+            &Event::Enable {
+                reason: EnableReason::Startup,
+            },
+            &host,
+        );
+        assert_eq!(
+            host.recorded(),
+            vec![
+                (
+                    "alpha".to_string(),
+                    json!({"event": "enable", "reason": "startup"}),
+                ),
+                (
+                    "beta".to_string(),
+                    json!({"event": "enable", "reason": "startup"}),
+                ),
+            ]
+        );
+
+        host.calls.lock().unwrap().clear();
+        let _ = plugins.dispatch_to(
+            "beta",
+            &Event::Enable {
+                reason: EnableReason::Reload,
+            },
+            &host,
+        );
+        let _ = plugins.dispatch_to(
+            "gamma",
+            &Event::Enable {
+                reason: EnableReason::Load,
+            },
+            &host,
+        );
+        assert_eq!(
+            host.recorded(),
+            vec![(
+                "beta".to_string(),
+                json!({"event": "enable", "reason": "reload"}),
+            )]
+        );
     }
 }

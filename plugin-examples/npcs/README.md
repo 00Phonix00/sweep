@@ -1,6 +1,6 @@
 # npcs
 
-Sweep plugin (API 1.6) for proxy-side NPCs with dynamic holograms, player-tracking heads, click actions, and in-game `/npc` management.
+Sweep plugin (API 1.7) for proxy-side NPCs with dynamic holograms, player-tracking heads, click actions, and in-game `/npc` management.
 
 ## Features
 
@@ -12,7 +12,7 @@ Sweep plugin (API 1.6) for proxy-side NPCs with dynamic holograms, player-tracki
 ## Install
 
 1. Copy `plugin-npcs.wasm` (or build from source below and copy `target/wasm32-unknown-unknown/release/npcs.wasm`) into Sweep's `plugins/` folder next to `sweep.toml`.
-2. Start Sweep. On the first player connection or `/npc` command, Sweep writes `plugins/npcs.toml` with the default configuration below if it does not already exist.
+2. Start Sweep. On startup or reload (via `enable`), Sweep loads `plugins/npcs.toml` (writing the default configuration below if missing) and spawns all configured/saved NPCs immediately.
 
 > **Note:** Proxy NPCs work on Minecraft 1.20.2–26.1 clients. Minecraft 26.2 clients do not display proxy NPCs yet.
 

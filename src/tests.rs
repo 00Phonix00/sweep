@@ -6695,3 +6695,337 @@ async fn plugin_reload_keeps_sweep_init_timers_npcs_and_http_while_releasing_old
         "timer must stop after unload"
     );
 }
+
+fn wat_enable_tracker_plugin(
+    manifest_json: &str,
+    tag: &str,
+    extra_enable_req: Option<&str>,
+    response_json: Option<&str>,
+) -> Vec<u8> {
+    let m_len = manifest_json.len();
+    let m_esc = wat_escape(manifest_json);
+
+    let r_startup = format!(r#"{{"op":"data_set","key":"{tag}_reason","value":"startup"}}"#);
+    let r_load = format!(r#"{{"op":"data_set","key":"{tag}_reason","value":"load"}}"#);
+    let r_reload = format!(r#"{{"op":"data_set","key":"{tag}_reason","value":"reload"}}"#);
+    let c1 = format!(r#"{{"op":"data_set","key":"{tag}_count","value":1}}"#);
+    let c2 = format!(r#"{{"op":"data_set","key":"{tag}_count","value":2}}"#);
+    let c3 = format!(r#"{{"op":"data_set","key":"{tag}_count","value":3}}"#);
+    let t_req = format!(r#"{{"op":"data_set","key":"{tag}_timer","value":true}}"#);
+
+    let mut data_defs = String::new();
+    let mut off = 256usize;
+    let mut alloc_str = |s: &str| -> (usize, usize) {
+        let pos = off;
+        let len = s.len();
+        data_defs.push_str(&format!("(data (i32.const {pos}) \"{}\")\n", wat_escape(s)));
+        off += len + 16;
+        (pos, len)
+    };
+
+    let (p_s, l_s) = alloc_str(&r_startup);
+    let (p_l, l_l) = alloc_str(&r_load);
+    let (p_r, l_r) = alloc_str(&r_reload);
+    let (p_c1, l_c1) = alloc_str(&c1);
+    let (p_c2, l_c2) = alloc_str(&c2);
+    let (p_c3, l_c3) = alloc_str(&c3);
+    let (p_t, l_t) = alloc_str(&t_req);
+
+    let extra_call = if let Some(req) = extra_enable_req {
+        let (p_ex, l_ex) = alloc_str(req);
+        format!("(drop (call $host_call (i32.const {p_ex}) (i32.const {l_ex})))")
+    } else {
+        String::new()
+    };
+
+    let ret_expr = if let Some(resp) = response_json {
+        let (p_resp, l_resp) = alloc_str(resp);
+        format!("(call $pack (i32.const {p_resp}) (i32.const {l_resp}))")
+    } else {
+        "(i64.const 0)".to_string()
+    };
+
+    let src = format!(
+        r#"
+        (module
+            (import "sweep" "host_call" (func $host_call (param i32 i32) (result i64)))
+            (import "sweep" "log" (func $log (param i32 i32 i32)))
+            (memory (export "memory") 2)
+            (global $heap (mut i32) (i32.const 8192))
+            (global $count (mut i32) (i32.const 0))
+            (data (i32.const 16) "{m_esc}")
+            {data_defs}
+            (func $pack (param $ptr i32) (param $len i32) (result i64)
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.extend_i32_u (local.get $len))
+                )
+            )
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_free") (param $ptr i32) (param $len i32))
+            (func (export "sweep_init") (result i64)
+                (call $pack (i32.const 16) (i32.const {m_len}))
+            )
+            (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                (local $ch i32)
+                (if (i32.and
+                        (i32.ge_u (local.get $len) (i32.const 30))
+                        (i32.and
+                            (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 101))
+                            (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 11))) (i32.const 110))
+                        )
+                    )
+                    (then
+                        (global.set $count (i32.add (global.get $count) (i32.const 1)))
+                        (if (i32.eq (global.get $count) (i32.const 1))
+                            (then (drop (call $host_call (i32.const {p_c1}) (i32.const {l_c1}))))
+                            (else
+                                (if (i32.eq (global.get $count) (i32.const 2))
+                                    (then (drop (call $host_call (i32.const {p_c2}) (i32.const {l_c2}))))
+                                    (else (drop (call $host_call (i32.const {p_c3}) (i32.const {l_c3}))))
+                                )
+                            )
+                        )
+                        (local.set $ch (i32.load8_u (i32.add (local.get $ptr) (i32.const 28))))
+                        (if (i32.eq (local.get $ch) (i32.const 115))
+                            (then (drop (call $host_call (i32.const {p_s}) (i32.const {l_s}))))
+                        )
+                        (if (i32.eq (local.get $ch) (i32.const 108))
+                            (then (drop (call $host_call (i32.const {p_l}) (i32.const {l_l}))))
+                        )
+                        (if (i32.eq (local.get $ch) (i32.const 114))
+                            (then (drop (call $host_call (i32.const {p_r}) (i32.const {l_r}))))
+                        )
+                        {extra_call}
+                        (return {ret_expr})
+                    )
+                )
+                (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 10))) (i32.const 116))
+                    (then
+                        (drop (call $host_call (i32.const {p_t}) (i32.const {l_t})))
+                        (return (i64.const 0))
+                    )
+                )
+                {ret_expr}
+            )
+        )
+        "#
+    );
+    wat::parse_str(&src).expect("valid enable tracker wat")
+}
+
+#[tokio::test]
+async fn plugin_enable_event_startup_load_reload_and_subscription() {
+    use crate::plugins::{Host, Plugins};
+
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", ev_tx).await;
+    let (_addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            plugins_auto_reload: true,
+            ..Default::default()
+        },
+        &[("a", a)],
+    )
+    .await;
+    std::fs::create_dir_all(proxy.plugins_dir()).unwrap();
+
+    // 1) Startup: `sub` subscribes to `enable` (and schedules a timer + creates an NPC);
+    //    `unsub` does not subscribe to `enable`.
+    let sub_v1 = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"sub","version":"1.0.0","events":["enable","timer"]}"#,
+        "v1",
+        Some(r#"{"op":"schedule","id":"startup_t","after_ms":50}"#),
+        Some(r#"{"deny":"should be ignored"}"#),
+    );
+    let unsub_wasm = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"unsub","version":"1.0.0","events":["connected"]}"#,
+        "unsub",
+        None,
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_sub.wasm"), &sub_v1).unwrap();
+    std::fs::write(proxy.plugins_dir().join("02_unsub.wasm"), &unsub_wasm).unwrap();
+
+    let loaded = Plugins::load_dir(&proxy.plugins_dir(), proxy.as_ref()).unwrap();
+    proxy.set_plugins(loaded);
+
+    // Calling dispatch_startup_enable twice delivers "startup" only once.
+    proxy.dispatch_startup_enable();
+    proxy.dispatch_startup_enable();
+
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v1_reason"}),
+        ),
+        serde_json::json!("startup")
+    );
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v1_count"}),
+        ),
+        serde_json::json!(1)
+    );
+    assert_eq!(wait_for_data(&proxy, "sub", "v1_timer").await, true);
+    assert!(
+        proxy
+            .call(
+                "unsub",
+                &serde_json::json!({"op": "data_get", "key": "unsub_reason"}),
+            )
+            .is_null(),
+        "unsubscribed plugin must not receive enable"
+    );
+
+    // 2) `plugin load` delivers "load" only to the newly loaded plugin.
+    let dyn_v1 = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"dyn","version":"1.0.0","events":["enable"]}"#,
+        "d1",
+        Some(r#"{"op":"npc_create","id":"gate","server":"a","x":1.0,"y":64.0,"z":1.0}"#),
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("03_dyn.wasm"), &dyn_v1).unwrap();
+    let Outcome::Lines(load_out) = console::execute(&proxy, "plugin load 03_dyn.wasm").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        load_out[0].contains("Loaded plugin dyn 1.0.0"),
+        "{load_out:?}"
+    );
+    assert_eq!(
+        proxy.call(
+            "dyn",
+            &serde_json::json!({"op": "data_get", "key": "d1_reason"}),
+        ),
+        serde_json::json!("load")
+    );
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v1_count"}),
+        ),
+        serde_json::json!(1),
+        "loading another plugin must not re-fire enable on existing plugins"
+    );
+    let npcs = proxy.call("dyn", &serde_json::json!({"op": "npc_list"}));
+    assert_eq!(npcs.as_array().unwrap().len(), 1);
+
+    // 3) `plugin reload <name>` delivers "reload" to the NEW instance.
+    let sub_v2 = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"sub","version":"2.0.0","events":["enable"]}"#,
+        "v2",
+        None,
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_sub.wasm"), &sub_v2).unwrap();
+    let Outcome::Lines(rel_out) = console::execute(&proxy, "plugin reload sub").await else {
+        panic!("expected lines");
+    };
+    assert!(
+        rel_out[0].contains("Reloaded plugin sub 2.0.0"),
+        "{rel_out:?}"
+    );
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v2_reason"}),
+        ),
+        serde_json::json!("reload")
+    );
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v2_count"}),
+        ),
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v1_count"}),
+        ),
+        serde_json::json!(1),
+        "old instance must not receive reload"
+    );
+
+    // 4) `plugin reload all` delivers "reload" to each subscribed reloaded plugin.
+    let sub_v3 = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"sub","version":"3.0.0","events":["enable"]}"#,
+        "v3",
+        None,
+        None,
+    );
+    let dyn_v2 = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"dyn","version":"2.0.0","events":["enable"]}"#,
+        "d2",
+        None,
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_sub.wasm"), &sub_v3).unwrap();
+    std::fs::write(proxy.plugins_dir().join("03_dyn.wasm"), &dyn_v2).unwrap();
+    let Outcome::Lines(rel_all) = console::execute(&proxy, "plugin reload all").await else {
+        panic!("expected lines");
+    };
+    assert_eq!(rel_all.len(), 3, "{rel_all:?}");
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v3_reason"}),
+        ),
+        serde_json::json!("reload")
+    );
+    assert_eq!(
+        proxy.call(
+            "dyn",
+            &serde_json::json!({"op": "data_get", "key": "d2_reason"}),
+        ),
+        serde_json::json!("reload")
+    );
+    assert!(
+        proxy
+            .call(
+                "unsub",
+                &serde_json::json!({"op": "data_get", "key": "unsub_reason"}),
+            )
+            .is_null()
+    );
+
+    // 5) Auto-reload delivers "reload" on modified plugin and "load" on new plugin.
+    let sub_v4 = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"sub","version":"4.0.0","events":["enable"]}"#,
+        "v4",
+        None,
+        None,
+    );
+    let autonew = wat_enable_tracker_plugin(
+        r#"{"abi":1,"name":"autonew","version":"1.0.0","events":["enable"]}"#,
+        "an1",
+        None,
+        None,
+    );
+    std::fs::write(proxy.plugins_dir().join("01_sub.wasm"), &sub_v4).unwrap();
+    std::fs::write(proxy.plugins_dir().join("04_autonew.wasm"), &autonew).unwrap();
+    proxy.check_plugins_auto_reload_once().await;
+
+    assert_eq!(
+        proxy.call(
+            "sub",
+            &serde_json::json!({"op": "data_get", "key": "v4_reason"}),
+        ),
+        serde_json::json!("reload")
+    );
+    assert_eq!(
+        proxy.call(
+            "autonew",
+            &serde_json::json!({"op": "data_get", "key": "an1_reason"}),
+        ),
+        serde_json::json!("load")
+    );
+}

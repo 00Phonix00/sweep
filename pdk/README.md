@@ -1,6 +1,6 @@
 # sweep-pdk
 
-Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.6, see `../docs/plugins.md`).
+Rust Plugin Development Kit for [Sweep](https://github.com/00Phonix00/sweep) WebAssembly plugins (ABI version 1, API 1.7, see `../docs/plugins.md`).
 
 ## Setup
 
@@ -143,6 +143,10 @@ fn on_player_connected(player: &str, server: &str) {
 - **Proxy-side NPCs:** build fake player entities with `Npc::new(id, server).world(...).position(x, y, z).rotation(yaw, pitch).skin_player("Notch").hologram([...]).look_at_players(true)`, spawn or replace them with `sweep_pdk::npc_create(&npc)`, update them in place with `sweep_pdk::npc_update(&NpcUpdate::new(id).hologram([...]))`, remove with `sweep_pdk::npc_remove(id)`, and list with `sweep_pdk::npc_list()`.
 - **NPC clicks:** subscribe to `EventKind::NpcClick` and match `Event::NpcClick { player, id, click, sneaking }` (`NpcClick::Left` / `NpcClick::Right`).
 - **Player position:** query a player's current server, dimension, coordinates, and look angles with `sweep_pdk::player_position(&player.uuid)`.
+
+## API 1.7 features
+
+- **Lifecycle enable event:** subscribe to `EventKind::Enable` and match `Event::Enable { reason }` (`EnableReason::Startup`, `Load`, or `Reload`) to initialize timers, NPCs, or data right after the proxy starts or the plugin is loaded/reloaded.
 
 ## Building and Installing
 

@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.6) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.7) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -60,8 +60,8 @@ pub use npc::{
 };
 pub use serde_json;
 pub use types::{
-    Cancel, ClickType, Command, Event, EventKind, Manifest, MessageSide, NpcClick, Player,
-    Response, ServerInfo, ServerListResponse,
+    Cancel, ClickType, Command, EnableReason, Event, EventKind, Manifest, MessageSide, NpcClick,
+    Player, Response, ServerInfo, ServerListResponse,
 };
 pub use ui::{
     Menu, MenuItem, Sound, SoundCategory, Title, actionbar, clear_title, gui_close, gui_open,
@@ -308,6 +308,10 @@ mod tests {
                 "id": "survival",
                 "click": "right",
                 "sneaking": false
+            }),
+            json!({
+                "event": "enable",
+                "reason": "startup"
             }),
         ];
 
@@ -677,8 +681,6 @@ mod tests {
 
     #[test]
     fn api_v1_6_version_and_npc_click_event() {
-        assert_eq!(API_VERSION, "1.6");
-
         let manifest = Manifest::new("npcs", "0.1.0").event(EventKind::NpcClick);
         assert_eq!(
             serde_json::to_value(&manifest).unwrap(),
@@ -725,6 +727,45 @@ mod tests {
                 }
                 other => panic!("unexpected event: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn api_v1_7_version_and_enable_event() {
+        assert_eq!(API_VERSION, "1.7");
+
+        let manifest = Manifest::new("starter", "0.1.0").event(EventKind::Enable);
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap(),
+            json!({
+                "abi": 1,
+                "name": "starter",
+                "version": "0.1.0",
+                "events": ["enable"],
+                "commands": []
+            })
+        );
+
+        for (wire, expected_reason) in [
+            ("startup", EnableReason::Startup),
+            ("load", EnableReason::Load),
+            ("reload", EnableReason::Reload),
+        ] {
+            let parsed: Event = serde_json::from_value(json!({
+                "event": "enable",
+                "reason": wire,
+            }))
+            .expect("deserialize enable");
+            assert_eq!(
+                parsed,
+                Event::Enable {
+                    reason: expected_reason,
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap(),
+                json!({ "event": "enable", "reason": wire })
+            );
         }
     }
 }

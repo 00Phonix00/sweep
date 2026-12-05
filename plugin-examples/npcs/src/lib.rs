@@ -1,4 +1,4 @@
-//! Proxy-side NPCs with dynamic holograms, click actions, and `/npc` management (API 1.6).
+//! Proxy-side NPCs with dynamic holograms, click actions, and `/npc` management (API 1.7).
 
 mod config;
 mod logic;
@@ -55,6 +55,7 @@ impl Plugin for NpcsPlugin {
         Manifest::new(PLUGIN_NAME, PLUGIN_VERSION)
             .console(true)
             .events([
+                EventKind::Enable,
                 EventKind::Connected,
                 EventKind::Disconnect,
                 EventKind::NpcClick,
@@ -71,7 +72,7 @@ impl Plugin for NpcsPlugin {
 
     fn on_event(event: Event) -> Option<Response> {
         match event {
-            Event::Connected { .. } => {
+            Event::Enable { .. } | Event::Connected { .. } => {
                 with_state(ensure_initialized);
                 None
             }

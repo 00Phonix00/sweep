@@ -69,6 +69,7 @@ pub enum EventKind {
     GuiClose,
     ServerList,
     NpcClick,
+    Enable,
 }
 
 impl EventKind {
@@ -91,6 +92,7 @@ impl EventKind {
             EventKind::GuiClose => "gui_close",
             EventKind::ServerList => "server_list",
             EventKind::NpcClick => "npc_click",
+            EventKind::Enable => "enable",
         }
     }
 }
@@ -259,6 +261,15 @@ pub enum NpcClick {
     Right,
 }
 
+/// Reason an [`Event::Enable`] fired (added in 1.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnableReason {
+    Startup,
+    Load,
+    Reload,
+}
+
 /// Events dispatched from Sweep into `sweep_event`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -353,6 +364,10 @@ pub enum Event {
         click: NpcClick,
         #[serde(default)]
         sneaking: bool,
+    },
+    /// Delivered once when the plugin becomes active on the proxy (added in 1.7).
+    Enable {
+        reason: EnableReason,
     },
 }
 

@@ -12,8 +12,8 @@ For TypeScript (via [AssemblyScript](https://www.assemblyscript.org/)), there is
 plugin kit, `@sweep/pdk` (in `pdk-ts/`), providing typed events, responses, and host
 helpers for this ABI.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.6**).
-All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5** or **1.6** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.7**).
+All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6** or **1.7** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -127,6 +127,7 @@ file names and the **first** one that sets a field wins.
 | `gui_close` *(added in 1.4)* | `player`, `id`, `reason` (`"player"`, `"replaced"`, or `"switch"`) | none |
 | `server_list` *(added in 1.5)* | `address`, `protocol`, `host` (lowercased virtual host without port) | `{"motd": "...", "online": N, "max": N, "players": [...], "version_name": "...", "version_protocol": -1, "favicon": "data:image/png;base64,..."}` (all fields optional). See [Server list](#server-list-added-in-15). |
 | `npc_click` *(added in 1.6)* | `player`, `id`, `click` (`"left"` or `"right"`), `sneaking` (boolean) | none |
+| `enable` *(added in 1.7)* | `reason`: `"startup"`, `"load"` or `"reload"` | none |
 
 Notes on events:
 
@@ -150,6 +151,10 @@ Notes on events:
   open menu, provided it lists `"gui_click"` / `"gui_close"` in `events`. `gui_close` is
   not sent on disconnect (`disconnect` covers it) or when the plugin itself calls
   `gui_close`.
+- `enable` *(added in 1.7)* is sent once the plugin is registered and may use every
+  operation (timers, `data_*`, NPCs...): `"startup"` after all plugins are loaded and the
+  proxy listens, `"load"` after `plugin load`, `"reload"` to the new instance after
+  `plugin reload`. Use it to set things up instead of waiting for the first `connected`.
 - `npc_click` *(added in 1.6)* is sent only to the plugin that owns the NPC, provided it
   lists `"npc_click"` in `events`. Right clicks fire once per click (main hand only), and
   clicks on proxy NPCs are never forwarded to the backend.

@@ -67,6 +67,7 @@ async function compileTestModule(sourceText) {
 
 const HARNESS_SOURCE = `
 import {
+  API_VERSION,
   Animation,
   BarColor,
   BarStyle,
@@ -176,6 +177,7 @@ export function manifest(): Manifest {
       EventKind.GuiClose,
       EventKind.ServerList,
       EventKind.NpcClick,
+      EventKind.Enable,
     ])
     .command(new Command("cmd"))
     .channel("test:chan")
@@ -230,6 +232,8 @@ export function onEvent(e: Event): Response | null {
       const side = e.npcClick == NpcClick.Right ? "R" : "L";
       return Response.reply(e.id + ":" + side + ":" + (e.sneaking ? "1" : "0"));
     }
+    case EventKind.Enable:
+      return Response.reply("enable:" + e.reason + ":" + API_VERSION);
     case EventKind.HttpResponse:
       return Response.reply(
         e.httpId.toString() + ":" + e.status.toString() + ":" + e.body + ":" + (e.error !== null ? e.error! : "ok")
@@ -573,6 +577,13 @@ test("PDK parses all Event variants and builds all Response variants", async () 
     plugin.sweepEvent({ event: "npc_click", player: playerJson, id: "guide", click: "right", sneaking: true }),
     { reply: "guide:R:1" }
   );
+  assert.ok(manifest.events.includes("enable"));
+  for (const reason of ["startup", "load", "reload"]) {
+    assert.deepEqual(
+      plugin.sweepEvent({ event: "enable", reason }),
+      { reply: `enable:${reason}:1.7` }
+    );
+  }
   assert.deepEqual(
     plugin.sweepEvent({ event: "http_response", id: 7, status: 200, body: "ok", error: null }),
     { reply: "7:200:ok:ok" }

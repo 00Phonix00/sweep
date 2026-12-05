@@ -5,7 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import asc from "assemblyscript/asc";
 
-import { instantiateSweepPlugin } from "./helpers.mjs";
+import { instantiateSweepPlugin } from "@sweep/pdk/testing";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PDK_ROOT = path.resolve(__dirname, "..");
@@ -75,6 +75,7 @@ import {
   BossBarUpdate,
   ClickType,
   Command,
+  EnableReason,
   Event,
   EventKind,
   GuiSlotUpdate,
@@ -235,8 +236,17 @@ export function onEvent(e: Event): Response | null {
       const side = e.npcClick == NpcClick.Right ? "R" : "L";
       return Response.reply(e.id + ":" + side + ":" + (e.sneaking ? "1" : "0"));
     }
-    case EventKind.Enable:
-      return Response.reply("enable:" + e.reason + ":" + API_VERSION);
+    case EventKind.Enable: {
+      const code =
+        e.enableReason == EnableReason.Startup
+          ? "S"
+          : e.enableReason == EnableReason.Load
+          ? "L"
+          : e.enableReason == EnableReason.Reload
+          ? "R"
+          : "U";
+      return Response.reply("enable:" + e.reason + ":" + code + ":" + API_VERSION);
+    }
     case EventKind.HttpResponse:
       return Response.reply(
         e.httpId.toString() + ":" + e.status.toString() + ":" + e.body + ":" + (e.error !== null ? e.error! : "ok")
@@ -605,10 +615,15 @@ test("PDK parses all Event variants and builds all Response variants", async () 
     { reply: "guide:R:1" }
   );
   assert.ok(manifest.events.includes("enable"));
-  for (const reason of ["startup", "load", "reload"]) {
+  for (const [reason, code] of [
+    ["startup", "S"],
+    ["load", "L"],
+    ["reload", "R"],
+    ["other", "U"],
+  ]) {
     assert.deepEqual(
       plugin.sweepEvent({ event: "enable", reason }),
-      { reply: `enable:${reason}:1.7` }
+      { reply: `enable:${reason}:${code}:1.7` }
     );
   }
   assert.deepEqual(

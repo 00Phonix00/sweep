@@ -379,6 +379,21 @@ export function parseNpcClick(wire: string): NpcClick {
   return NpcClick.Unknown;
 }
 
+/** Reason an `enable` event fired (added in 1.7). */
+export enum EnableReason {
+  Startup = 0,
+  Load = 1,
+  Reload = 2,
+  Unknown = 255,
+}
+
+export function parseEnableReason(wire: string): EnableReason {
+  if (wire == "startup") return EnableReason.Startup;
+  if (wire == "load") return EnableReason.Load;
+  if (wire == "reload") return EnableReason.Reload;
+  return EnableReason.Unknown;
+}
+
 /** Event dispatched from Sweep into `onEvent`. */
 export class Event {
   readonly kind: EventKind;
@@ -407,6 +422,7 @@ export class Event {
   click: string = "";
   clickType: ClickType = ClickType.Unknown;
   npcClick: NpcClick = NpcClick.Unknown;
+  enableReason: EnableReason = EnableReason.Unknown;
   /** Hotbar slot (`0..8`) for `number_key` clicks, or `-1` when absent. */
   key: i32 = -1;
   address: string = "";
@@ -504,6 +520,7 @@ export class Event {
         break;
       case EventKind.Enable:
         ev.reason = val.getStringOr("reason", "");
+        ev.enableReason = parseEnableReason(ev.reason);
         break;
       default:
         break;

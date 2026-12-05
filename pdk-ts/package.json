@@ -7,14 +7,21 @@
   "ascMain": "./assembly/index.ts",
   "exports": {
     "./assembly": "./assembly/index.ts",
-    "./assembly/*": "./assembly/*.ts"
+    "./assembly/*": "./assembly/*.ts",
+    "./testing": {
+      "types": "./testing/index.d.ts",
+      "import": "./testing/index.mjs",
+      "default": "./testing/index.mjs"
+    }
   },
   "scripts": {
     "build:example": "asc examples/hello/assembly/index.ts --config asconfig.json --outFile examples/hello/build/hello.wasm",
-    "test": "npm run build:example && node --test test/*.test.mjs"
+    "build:examples": "npm run build:example && asc examples/hub/assembly/index.ts --config asconfig.json --outFile examples/hub/build/hub.wasm && asc examples/motd/assembly/index.ts --config asconfig.json --outFile examples/motd/build/motd.wasm",
+    "test": "npm run build:examples && node --test test/*.test.mjs"
   },
   "files": [
     "assembly/",
+    "testing/",
     "asconfig.json",
     "README.md"
   ],

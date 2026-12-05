@@ -83,6 +83,7 @@ export {
   BedrockInfo,
   ClickType,
   Command,
+  EnableReason,
   Event,
   EventKind,
   Manifest,

@@ -35,6 +35,8 @@ pub mod base64;
 pub mod host;
 pub mod hud;
 pub mod npc;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod testing;
 pub mod types;
 pub mod ui;
 

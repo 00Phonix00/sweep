@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 pub use meta::Meta;
 pub use node::Node;
-pub use resolve::Resolved;
+pub use resolve::{CheckExplanation, MatchSource, MatchedNode, Resolved};
 
 /// The group every user is in unless told otherwise (LuckPerms' name for it).
 pub const DEFAULT_GROUP: &str = "default";
@@ -225,6 +225,19 @@ impl Permissions {
         };
         let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
         Resolved::build(&user, &groups, server, now_unix()).check(permission)
+    }
+
+    /// Evaluates `permission` for `user` (online or offline) on `server` at `now`
+    /// (unix seconds), returning the effective result and the matching node.
+    pub fn explain_user_at(
+        &self,
+        user: &User,
+        permission: &str,
+        server: Option<&str>,
+        now: i64,
+    ) -> CheckExplanation {
+        let groups = self.groups.read().unwrap_or_else(|e| e.into_inner());
+        resolve::explain(user, &groups, permission, server, now)
     }
 
     /// Prefix/suffix/primary group/weight of an online (cached) user on `server`

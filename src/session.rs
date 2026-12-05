@@ -7758,6 +7758,12 @@ impl Session<'_> {
         if self.has_perm("sweep.command.alert", false) {
             cmds.push("alert".into());
         }
+        if self.has_perm("sweep.command.kick", false) {
+            cmds.push("kick".into());
+        }
+        if self.has_perm("sweep.command.reload", false) {
+            cmds.push("reload".into());
+        }
         if self.has_perm("sweep.command.perm", false) {
             cmds.push("perm".into());
         }
@@ -7795,6 +7801,8 @@ impl Session<'_> {
             Send,
             Glist,
             Alert,
+            Kick,
+            Reload,
             Perm,
             PluginAdmin,
             Restart,
@@ -7806,6 +7814,8 @@ impl Session<'_> {
             "send" => Kind::Send,
             "glist" => Kind::Glist,
             "alert" => Kind::Alert,
+            "kick" => Kind::Kick,
+            "reload" => Kind::Reload,
             "perm" => Kind::Perm,
             "plugin" => Kind::PluginAdmin,
             "restart" => Kind::Restart,
@@ -7909,6 +7919,26 @@ impl Session<'_> {
                     return Ok(true);
                 }
                 let lines = console::cmd_alert(self.proxy, rest);
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Kick => {
+                if !self.has_perm("sweep.command.kick", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let lines = console::cmd_kick(self.proxy, rest);
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Reload => {
+                if !self.has_perm("sweep.command.reload", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let lines = console::cmd_reload(self.proxy);
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
                 }
@@ -8117,6 +8147,31 @@ impl Session<'_> {
                 }
                 Some(admin::plugin_suggestions(self.proxy, &args))
             }
+            "kick" => {
+                if !self.has_perm("sweep.command.kick", false) {
+                    return Ok(false);
+                }
+                let prefix = args.last().copied().unwrap_or("").to_ascii_lowercase();
+                let list = match args.len() {
+                    1 => {
+                        let mut candidates: Vec<String> = self
+                            .proxy
+                            .player_list()
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect();
+                        candidates.sort();
+                        candidates.dedup();
+                        candidates
+                            .into_iter()
+                            .filter(|c| c.to_ascii_lowercase().starts_with(&prefix))
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
+                Some(list)
+            }
+            "reload" => self.has_perm("sweep.command.reload", false).then(Vec::new),
             "glist" => self.has_perm("sweep.command.glist", false).then(Vec::new),
             "alert" => self.has_perm("sweep.command.alert", false).then(Vec::new),
             "restart" => self.has_perm("sweep.command.restart", false).then(Vec::new),

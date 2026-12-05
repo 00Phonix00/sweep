@@ -5,7 +5,9 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::perms::{DEFAULT_GROUP, Group, Node, Permissions, User, meta};
+use crate::perms::{
+    CheckExplanation, DEFAULT_GROUP, Group, MatchSource, Node, Permissions, Tristate, User, meta,
+};
 use crate::plugins::PluginInfo;
 use crate::session::Proxy;
 
@@ -19,6 +21,7 @@ pub async fn perm_command(perms: &Permissions, args: &[&str]) -> Vec<String> {
 
     match args[0].to_ascii_lowercase().as_str() {
         "groups" => cmd_groups(perms, &args[1..]),
+        "sync" => cmd_sync(perms, &args[1..]).await,
         "user" => cmd_user(perms, &args[1..]).await,
         "group" => cmd_group(perms, &args[1..]).await,
         other => vec![format!(
@@ -256,6 +259,7 @@ fn usage_lines() -> Vec<String> {
         "  perm user <player> info".into(),
         "  perm user <player> permission set <node> [true|false] [server=<name>] [expiry=<duration>]".into(),
         "  perm user <player> permission unset <node> [server=<name>]".into(),
+        "  perm user <player> permission check <node> [server=<name>]".into(),
         "  perm user <player> parent add <group>".into(),
         "  perm user <player> parent remove <group>".into(),
         "  perm user <player> parent set <group>".into(),
@@ -276,6 +280,7 @@ fn usage_lines() -> Vec<String> {
         "  perm group <group> meta removeprefix <priority>".into(),
         "  perm group <group> meta removesuffix <priority>".into(),
         "  perm groups".into(),
+        "  perm sync".into(),
     ]
 }
 
@@ -358,6 +363,16 @@ fn parse_unset_options(args: &[&str]) -> Result<Option<String>, String> {
     Ok(server)
 }
 
+async fn cmd_sync(perms: &Permissions, rest: &[&str]) -> Vec<String> {
+    if !rest.is_empty() {
+        return err("usage: perm sync");
+    }
+    match perms.refresh().await {
+        Ok(()) => vec!["Synced permissions from storage.".into()],
+        Err(e) => err(format!("failed to sync permissions: {e:#}")),
+    }
+}
+
 fn cmd_groups(perms: &Permissions, rest: &[&str]) -> Vec<String> {
     if !rest.is_empty() {
         return err("usage: perm groups");
@@ -392,7 +407,7 @@ async fn cmd_user(perms: &Permissions, rest: &[&str]) -> Vec<String> {
             }
         }
         "permission" => {
-            if let Err(msg) = validate_permission_args(tail, "user <player>") {
+            if let Err(msg) = validate_permission_args(tail, "user <player>", true) {
                 return err(msg);
             }
         }
@@ -534,7 +549,7 @@ async fn cmd_group(perms: &Permissions, rest: &[&str]) -> Vec<String> {
             }
         }
         "permission" => {
-            if let Err(msg) = validate_permission_args(tail, "group <group>") {
+            if let Err(msg) = validate_permission_args(tail, "group <group>", false) {
                 return err(msg);
             }
             if perms.group(&group).is_none() {
@@ -638,10 +653,19 @@ async fn cmd_group_parent(
     }
 }
 
-fn validate_permission_args(tail: &[&str], subject_usage: &str) -> Result<(), String> {
+fn validate_permission_args(
+    tail: &[&str],
+    subject_usage: &str,
+    allow_check: bool,
+) -> Result<(), String> {
     if tail.is_empty() {
+        let ops = if allow_check {
+            "set|unset|check"
+        } else {
+            "set|unset"
+        };
         return Err(format!(
-            "usage: perm {subject_usage} permission <set|unset> <node> ..."
+            "usage: perm {subject_usage} permission <{ops}> <node> ..."
         ));
     }
     match tail[0].to_ascii_lowercase().as_str() {
@@ -663,9 +687,25 @@ fn validate_permission_args(tail: &[&str], subject_usage: &str) -> Result<(), St
             parse_unset_options(&tail[2..])?;
             Ok(())
         }
-        other => Err(format!(
-            "unknown permission subcommand '{other}'. Expected set or unset."
-        )),
+        "check" if allow_check => {
+            if tail.len() < 2 || tail[1].is_empty() {
+                return Err(format!(
+                    "usage: perm {subject_usage} permission check <node> [server=<name>]"
+                ));
+            }
+            parse_unset_options(&tail[2..])?;
+            Ok(())
+        }
+        other => {
+            let expected = if allow_check {
+                "set, unset, or check"
+            } else {
+                "set or unset"
+            };
+            Err(format!(
+                "unknown permission subcommand '{other}'. Expected {expected}."
+            ))
+        }
     }
 }
 
@@ -900,8 +940,81 @@ async fn run_permission_cmd(
                 Err(e) => err(format!("{e:#}")),
             }
         }
+        "check" => {
+            let Target::User(user) = target else {
+                unreachable!();
+            };
+            let server = match parse_unset_options(&tail[2..]) {
+                Ok(s) => s,
+                Err(e) => return err(e),
+            };
+            let explanation = perms.explain_user_at(user, &key, server.as_deref(), now);
+            format_permission_check(user, &key, server.as_deref(), &explanation, now)
+        }
         _ => unreachable!(),
     }
+}
+
+fn format_permission_check(
+    user: &User,
+    key: &str,
+    server: Option<&str>,
+    explanation: &CheckExplanation,
+    now: i64,
+) -> Vec<String> {
+    let result_str = match explanation.result {
+        Tristate::True => "true",
+        Tristate::False => "false",
+        Tristate::Undefined => "unset",
+    };
+    let header = match server {
+        Some(s) => format!(
+            "Check {key} for {} (server={s}): {result_str}",
+            user.username
+        ),
+        None => format!("Check {key} for {}: {result_str}", user.username),
+    };
+
+    let detail = match &explanation.matched {
+        None => "  No matching node found.".to_string(),
+        Some(m) => {
+            let kind = if m.is_wildcard {
+                "wildcard node"
+            } else {
+                "node"
+            };
+            let mut parts = Vec::new();
+            if !m.node.value {
+                parts.push("negated".to_string());
+            }
+            match &m.source {
+                MatchSource::User => parts.push("direct user node".to_string()),
+                MatchSource::Group(group) => {
+                    parts.push(format!("inherited from group {group}"));
+                }
+            }
+            match &m.node.server {
+                Some(s) => parts.push(format!("server={s}")),
+                None => parts.push("global".to_string()),
+            }
+            if let Some(expiry) = m.node.expiry {
+                let remaining = expiry - now;
+                if remaining > 0 {
+                    parts.push(format!("expires in {}", format_duration(remaining)));
+                } else {
+                    parts.push("expired".into());
+                }
+            }
+            format!(
+                "  Matched {kind} '{}' = {} ({})",
+                m.node.key,
+                m.node.value,
+                parts.join(", ")
+            )
+        }
+    };
+
+    vec![header, detail]
 }
 
 fn format_user_info(user: &User, now: i64) -> Vec<String> {
@@ -1145,7 +1258,7 @@ fn suggest_with(
     };
 
     if prev.is_empty() {
-        return filter_prefix(["user", "group", "groups", "help"], prefix);
+        return filter_prefix(["user", "group", "groups", "sync", "help"], prefix);
     }
 
     match prev[0].to_ascii_lowercase().as_str() {
@@ -1165,7 +1278,7 @@ fn suggest_user(
         0 => filter_prefix(online.iter().map(String::as_str), prefix),
         1 => filter_prefix(["info", "permission", "parent", "meta"], prefix),
         _ => match prev[1].to_ascii_lowercase().as_str() {
-            "permission" => suggest_permission(&prev[2..], prefix),
+            "permission" => suggest_permission(&prev[2..], prefix, true),
             "meta" => suggest_meta(&prev[2..], prefix),
             "parent" if prev.len() == 2 => filter_prefix(["add", "remove", "set"], prefix),
             "parent"
@@ -1202,7 +1315,7 @@ fn suggest_group(
             prefix,
         ),
         _ => match prev[1].to_ascii_lowercase().as_str() {
-            "permission" => suggest_permission(&prev[2..], prefix),
+            "permission" => suggest_permission(&prev[2..], prefix, false),
             "meta" => suggest_meta(&prev[2..], prefix),
             "parent" if prev.len() == 2 => filter_prefix(["add", "remove"], prefix),
             "parent"
@@ -1233,9 +1346,15 @@ fn suggest_meta(prev: &[&str], prefix: &str) -> Vec<String> {
     }
 }
 
-fn suggest_permission(prev: &[&str], prefix: &str) -> Vec<String> {
+fn suggest_permission(prev: &[&str], prefix: &str, allow_check: bool) -> Vec<String> {
     match prev.len() {
-        0 => filter_prefix(["set", "unset"], prefix),
+        0 => {
+            if allow_check {
+                filter_prefix(["set", "unset", "check"], prefix)
+            } else {
+                filter_prefix(["set", "unset"], prefix)
+            }
+        }
         1 => Vec::new(), // typing <node>
         _ => match prev[0].to_ascii_lowercase().as_str() {
             "set" => {
@@ -1264,6 +1383,17 @@ fn suggest_permission(prev: &[&str], prefix: &str) -> Vec<String> {
                 filter_prefix(candidates, prefix)
             }
             "unset" => {
+                let rest = &prev[2..];
+                let has_server = rest
+                    .iter()
+                    .any(|a| a.to_ascii_lowercase().starts_with("server="));
+                if has_server {
+                    Vec::new()
+                } else {
+                    filter_prefix(["server="], prefix)
+                }
+            }
+            "check" if allow_check => {
                 let rest = &prev[2..];
                 let has_server = rest
                     .iter()
@@ -1463,7 +1593,7 @@ mod tests {
 
         assert_eq!(
             suggest_with(groups, &online, &[""]),
-            vec!["user", "group", "groups", "help"]
+            vec!["user", "group", "groups", "sync", "help"]
         );
         assert_eq!(
             suggest_with(groups, &online, &["GR"]),
@@ -1837,5 +1967,217 @@ mod tests {
         let remove_missing =
             perm_command(&perms, &["user", "Notch", "meta", "removesuffix", "50"]).await;
         assert!(remove_missing[0].starts_with("Error: "));
+    }
+
+    #[test]
+    fn suggestions_check_and_sync() {
+        let groups = || vec!["default".to_string(), "staff".to_string()];
+        let online = vec!["Notch".to_string()];
+
+        assert_eq!(suggest_with(groups, &online, &["sy"]), vec!["sync"]);
+        assert!(suggest_with(groups, &online, &["sync", ""]).is_empty());
+
+        assert_eq!(
+            suggest_with(groups, &online, &["user", "Notch", "permission", ""]),
+            vec!["set", "unset", "check"]
+        );
+        assert_eq!(
+            suggest_with(groups, &online, &["group", "staff", "permission", ""]),
+            vec!["set", "unset"]
+        );
+        assert_eq!(
+            suggest_with(
+                groups,
+                &online,
+                &["user", "Notch", "permission", "check", "sweep.test", ""]
+            ),
+            vec!["server="]
+        );
+        assert!(
+            suggest_with(
+                groups,
+                &online,
+                &[
+                    "user",
+                    "Notch",
+                    "permission",
+                    "check",
+                    "sweep.test",
+                    "server=lobby",
+                    ""
+                ]
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn e2e_permission_check_explanations() {
+        let (_dir, perms) = open_temp_perms().await;
+        let uuid = Uuid::new_v4();
+        perms.load_user(uuid, "Notch").await.unwrap();
+
+        // Unset permission.
+        let out = perm_command(
+            &perms,
+            &["user", "Notch", "permission", "check", "sweep.command.kick"],
+        )
+        .await;
+        assert_eq!(
+            out,
+            vec![
+                "Check sweep.command.kick for notch: unset",
+                "  No matching node found.",
+            ]
+        );
+
+        // Inherited wildcard from group.
+        perm_command(&perms, &["group", "staff", "create"]).await;
+        perm_command(
+            &perms,
+            &[
+                "group",
+                "staff",
+                "permission",
+                "set",
+                "sweep.command.*",
+                "true",
+            ],
+        )
+        .await;
+        perm_command(&perms, &["user", "Notch", "parent", "add", "staff"]).await;
+
+        let out = perm_command(
+            &perms,
+            &["user", "Notch", "permission", "check", "sweep.command.kick"],
+        )
+        .await;
+        assert_eq!(
+            out,
+            vec![
+                "Check sweep.command.kick for notch: true",
+                "  Matched wildcard node 'sweep.command.*' = true (inherited from group staff, global)",
+            ]
+        );
+
+        // Negated, server-scoped, temporary direct user node.
+        perm_command(
+            &perms,
+            &[
+                "user",
+                "Notch",
+                "permission",
+                "set",
+                "sweep.command.kick",
+                "false",
+                "server=lobby",
+                "expiry=2h",
+            ],
+        )
+        .await;
+
+        let out_lobby = perm_command(
+            &perms,
+            &[
+                "user",
+                "Notch",
+                "permission",
+                "check",
+                "sweep.command.kick",
+                "server=lobby",
+            ],
+        )
+        .await;
+        assert_eq!(
+            out_lobby[0],
+            "Check sweep.command.kick for notch (server=lobby): false"
+        );
+        assert!(
+            out_lobby[1].starts_with(
+                "  Matched node 'sweep.command.kick' = false (negated, direct user node, server=lobby, expires in "
+            ),
+            "unexpected detail: {}",
+            out_lobby[1]
+        );
+
+        // Checking on a different server falls back to the inherited wildcard.
+        let out_survival = perm_command(
+            &perms,
+            &[
+                "user",
+                "Notch",
+                "permission",
+                "check",
+                "sweep.command.kick",
+                "server=survival",
+            ],
+        )
+        .await;
+        assert_eq!(
+            out_survival,
+            vec![
+                "Check sweep.command.kick for notch (server=survival): true",
+                "  Matched wildcard node 'sweep.command.*' = true (inherited from group staff, global)",
+            ]
+        );
+
+        // Works for offline (unloaded) users too.
+        perms.unload_user(uuid);
+        let out_offline = perm_command(
+            &perms,
+            &["user", "Notch", "permission", "check", "sweep.command.kick"],
+        )
+        .await;
+        assert_eq!(out_offline[0], "Check sweep.command.kick for notch: true");
+
+        // Group permission check is rejected.
+        let bad_group = perm_command(
+            &perms,
+            &["group", "staff", "permission", "check", "sweep.command.kick"],
+        )
+        .await;
+        assert!(bad_group[0].starts_with("Error: "));
+
+        // Missing node argument is rejected.
+        let missing = perm_command(&perms, &["user", "Notch", "permission", "check"]).await;
+        assert!(missing[0].starts_with("Error: "));
+    }
+
+    #[tokio::test]
+    async fn e2e_perm_sync_reloads_external_changes() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("perms.db");
+        let cfg = PermissionsConfig {
+            storage: format!("sqlite:{}", db_path.display()),
+            ..Default::default()
+        };
+        let perms = Permissions::open(&cfg, dir.path()).await.unwrap();
+        let other = Permissions::open(&cfg, dir.path()).await.unwrap();
+
+        let uuid = Uuid::new_v4();
+        perms.load_user(uuid, "Notch").await.unwrap();
+
+        // Another process/proxy writes a new group and user permission directly to SQLite.
+        other.create_group("mods").await.unwrap();
+        other
+            .set_group_node("mods", Node::new("sweep.command.kick"))
+            .await
+            .unwrap();
+        other.set_primary_group(uuid, "mods").await.unwrap();
+
+        // Before sync, cached state doesn't see the change yet.
+        assert_eq!(
+            perms.check(uuid, "sweep.command.kick", None),
+            Tristate::Undefined
+        );
+
+        // Extra arguments to `perm sync` are rejected.
+        let bad = perm_command(&perms, &["sync", "extra"]).await;
+        assert!(bad[0].starts_with("Error: "));
+
+        // `perm sync` immediately reloads from SQL storage.
+        let out = perm_command(&perms, &["sync"]).await;
+        assert_eq!(out, vec!["Synced permissions from storage."]);
+        assert_eq!(perms.check(uuid, "sweep.command.kick", None), Tristate::True);
     }
 }

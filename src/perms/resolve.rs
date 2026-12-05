@@ -4,6 +4,98 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{Group, Node, Tristate, User};
 
+/// Where a matched permission node came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatchSource {
+    /// Directly on the user.
+    User,
+    /// Inherited from a group (lowercase group name).
+    Group(String),
+}
+
+/// The specific node that decided a permission check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchedNode {
+    pub node: Node,
+    pub source: MatchSource,
+    /// True if `node.key` matched via a wildcard (`a.b.*` or `*`) rather than exact key.
+    pub is_wildcard: bool,
+}
+
+/// Effective result of a permission check together with the winning node, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckExplanation {
+    pub result: Tristate,
+    pub matched: Option<MatchedNode>,
+}
+
+/// Evaluates `permission` for `user` on `server` at time `now` (unix seconds) and
+/// returns both the effective [`Tristate`] and the exact node that decided it.
+///
+/// Uses the exact same precedence and wildcard rules as [`Resolved::build`] +
+/// [`Resolved::check`].
+pub fn explain(
+    user: &User,
+    groups: &HashMap<String, Group>,
+    permission: &str,
+    server: Option<&str>,
+    now: i64,
+) -> CheckExplanation {
+    let mut map: HashMap<String, (MatchSource, &Node)> = HashMap::new();
+    visit_holders_with_source(user, groups, server, now, |source, effective| {
+        for &node in effective {
+            map.entry(node.key.to_lowercase())
+                .or_insert_with(|| (source.clone(), node));
+        }
+    });
+
+    let key = permission.to_lowercase();
+    if let Some((source, node)) = map.get(&key) {
+        return CheckExplanation {
+            result: tristate(node.value),
+            matched: Some(MatchedNode {
+                node: (*node).clone(),
+                source: source.clone(),
+                is_wildcard: false,
+            }),
+        };
+    }
+
+    let mut prefix = key.as_str();
+    while let Some(dot) = prefix.rfind('.') {
+        prefix = &prefix[..dot];
+        let wildcard = format!("{prefix}.*");
+        if let Some((source, node)) = map.get(&wildcard) {
+            return CheckExplanation {
+                result: tristate(node.value),
+                matched: Some(MatchedNode {
+                    node: (*node).clone(),
+                    source: source.clone(),
+                    is_wildcard: true,
+                }),
+            };
+        }
+    }
+
+    if key != "*"
+        && let Some((source, node)) = map.get("*")
+    {
+        return CheckExplanation {
+            result: tristate(node.value),
+            matched: Some(MatchedNode {
+                node: (*node).clone(),
+                source: source.clone(),
+                is_wildcard: true,
+            }),
+        };
+    }
+
+    CheckExplanation {
+        result: Tristate::Undefined,
+        matched: None,
+    }
+}
+
 /// A user's effective permissions on one server, ready for fast lookups.
 #[derive(Clone, Debug, Default)]
 pub struct Resolved {
@@ -100,10 +192,21 @@ pub(crate) fn visit_holders<'a>(
     now: i64,
     mut visit: impl FnMut(&[&'a Node]),
 ) {
+    visit_holders_with_source(user, groups, server, now, |_, effective| visit(effective));
+}
+
+fn visit_holders_with_source<'a>(
+    user: &'a User,
+    groups: &'a HashMap<String, Group>,
+    server: Option<&str>,
+    now: i64,
+    mut visit: impl FnMut(&MatchSource, &[&'a Node]),
+) {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
 
     visit_one_holder(
+        &MatchSource::User,
         &user.nodes,
         server,
         now,
@@ -116,7 +219,9 @@ pub(crate) fn visit_holders<'a>(
         let Some(group) = groups.get(&group_name) else {
             continue;
         };
+        let source = MatchSource::Group(group.name.clone());
         visit_one_holder(
+            &source,
             &group.nodes,
             server,
             now,
@@ -128,19 +233,20 @@ pub(crate) fn visit_holders<'a>(
 }
 
 fn visit_one_holder<'a>(
+    source: &MatchSource,
     nodes: &'a [Node],
     server: Option<&str>,
     now: i64,
     visited: &mut HashSet<String>,
     queue: &mut VecDeque<String>,
-    visit: &mut impl FnMut(&[&'a Node]),
+    visit: &mut impl FnMut(&MatchSource, &[&'a Node]),
 ) {
     let applicable: Vec<&Node> = nodes
         .iter()
         .filter(|n| !n.is_expired(now) && n.applies_on(server))
         .collect();
     let (effective, holder_values) = dedup_holder_nodes(&applicable);
-    visit(&effective);
+    visit(source, &effective);
 
     // Enqueue inherited groups in the order their `group.<name>` nodes appear.
     for node in applicable {
@@ -359,5 +465,103 @@ mod tests {
 
         let on_other = Resolved::build(&user, &groups, Some("survival"), 100);
         assert_eq!(on_other.check("sweep.secret"), Tristate::True);
+    }
+
+    #[test]
+    fn explain_covers_direct_inherited_wildcard_negated_server_expiry_and_unset() {
+        let groups = HashMap::from([
+            group(
+                "staff",
+                vec![
+                    Node::inherit("helper"),
+                    node("sweep.command.*", true),
+                    Node {
+                        server: Some("lobby".into()),
+                        ..node("sweep.command.alert", false)
+                    },
+                ],
+            ),
+            group(
+                "helper",
+                vec![Node {
+                    expiry: Some(500),
+                    ..node("sweep.helper.mute", true)
+                }],
+            ),
+        ]);
+        let user = user_with(vec![
+            Node::inherit("staff"),
+            node("sweep.direct", true),
+            Node {
+                expiry: Some(50), // expired at now=100
+                ..node("sweep.expired", true)
+            },
+            Node {
+                server: Some("survival".into()),
+                expiry: Some(300),
+                ..node("sweep.command.kick", false)
+            },
+        ]);
+
+        // Direct user node.
+        let direct = explain(&user, &groups, "Sweep.Direct", None, 100);
+        assert_eq!(direct.result, Tristate::True);
+        let m = direct.matched.unwrap();
+        assert_eq!(m.source, MatchSource::User);
+        assert_eq!(m.node.key, "sweep.direct");
+        assert!(!m.is_wildcard);
+
+        // Inherited wildcard from group `staff`.
+        let wild = explain(&user, &groups, "sweep.command.send", None, 100);
+        assert_eq!(wild.result, Tristate::True);
+        let m = wild.matched.unwrap();
+        assert_eq!(m.source, MatchSource::Group("staff".into()));
+        assert_eq!(m.node.key, "sweep.command.*");
+        assert!(m.is_wildcard);
+
+        // Exact negated node on user with server scope beats inherited wildcard on survival.
+        let negated_survival = explain(&user, &groups, "sweep.command.kick", Some("survival"), 100);
+        assert_eq!(negated_survival.result, Tristate::False);
+        let m = negated_survival.matched.unwrap();
+        assert_eq!(m.source, MatchSource::User);
+        assert_eq!(m.node.key, "sweep.command.kick");
+        assert!(!m.node.value);
+        assert_eq!(m.node.server.as_deref(), Some("survival"));
+        assert_eq!(m.node.expiry, Some(300));
+        assert!(!m.is_wildcard);
+
+        // On lobby, survival-scoped user negation doesn't apply -> falls back to staff wildcard.
+        let kick_lobby = explain(&user, &groups, "sweep.command.kick", Some("lobby"), 100);
+        assert_eq!(kick_lobby.result, Tristate::True);
+        let m = kick_lobby.matched.unwrap();
+        assert_eq!(m.source, MatchSource::Group("staff".into()));
+        assert_eq!(m.node.key, "sweep.command.*");
+        assert!(m.is_wildcard);
+
+        // Server-scoped negated node in group `staff` on lobby.
+        let alert_lobby = explain(&user, &groups, "sweep.command.alert", Some("lobby"), 100);
+        assert_eq!(alert_lobby.result, Tristate::False);
+        let m = alert_lobby.matched.unwrap();
+        assert_eq!(m.source, MatchSource::Group("staff".into()));
+        assert_eq!(m.node.key, "sweep.command.alert");
+        assert_eq!(m.node.server.as_deref(), Some("lobby"));
+        assert!(!m.is_wildcard);
+
+        // Multi-hop inherited temporary node from `helper`.
+        let helper_mute = explain(&user, &groups, "sweep.helper.mute", None, 100);
+        assert_eq!(helper_mute.result, Tristate::True);
+        let m = helper_mute.matched.unwrap();
+        assert_eq!(m.source, MatchSource::Group("helper".into()));
+        assert_eq!(m.node.expiry, Some(500));
+
+        // Expired node is ignored -> Undefined.
+        let expired = explain(&user, &groups, "sweep.expired", None, 100);
+        assert_eq!(expired.result, Tristate::Undefined);
+        assert_eq!(expired.matched, None);
+
+        // Unset node -> Undefined.
+        let unset = explain(&user, &groups, "sweep.unknown", None, 100);
+        assert_eq!(unset.result, Tristate::Undefined);
+        assert_eq!(unset.matched, None);
     }
 }

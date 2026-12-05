@@ -10245,3 +10245,255 @@ async fn limbo_auto_reconnect_disabled_by_config() {
     );
     assert_eq!(p["server"], "limbo");
 }
+
+#[tokio::test]
+async fn ingame_kick_permission_execution_and_tab_complete() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let (mut admin, _) = join_as(addr, "Admin", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Admin@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    let (mut victim, _) = join_as(addr, "Victim", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Victim@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    // Without sweep.command.kick, `/kick` is denied.
+    command(&mut admin, "kick Victim spamming").await;
+    let denied = expect(&mut admin, 0x6C).await;
+    assert!(contains(
+        &denied.data,
+        "You don't have permission to use this command."
+    ));
+
+    // Grant sweep.command.kick via console.
+    let Outcome::Lines(lines) = console::execute(
+        &proxy,
+        "perm user admin permission set sweep.command.kick true",
+    )
+    .await
+    else {
+        panic!("expected lines");
+    };
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Set sweep.command.kick = true"))
+    );
+
+    // Tab-completion for `/kick ` suggests online players sorted alphabetically.
+    let mut w = Writer::new();
+    w.varint(42).string("/kick ");
+    admin.send(&w.packet(0x0B)).await.unwrap();
+    let sugg = expect(&mut admin, 0x10).await;
+    let mut r = sugg.reader();
+    assert_eq!(r.varint().unwrap(), 42);
+    assert_eq!(r.varint().unwrap(), 6);
+    assert_eq!(r.varint().unwrap(), 0);
+    assert_eq!(r.varint().unwrap(), 2);
+    assert_eq!(r.string(16).unwrap(), "Admin");
+    assert!(!r.bool().unwrap());
+    assert_eq!(r.string(16).unwrap(), "Victim");
+    assert!(!r.bool().unwrap());
+
+    // Prefix filtering works (`Vi` -> `Victim`).
+    let mut w = Writer::new();
+    w.varint(43).string("/kick Vi");
+    admin.send(&w.packet(0x0B)).await.unwrap();
+    let sugg = expect(&mut admin, 0x10).await;
+    let mut r = sugg.reader();
+    assert_eq!(r.varint().unwrap(), 43);
+    assert_eq!(r.varint().unwrap(), 6);
+    assert_eq!(r.varint().unwrap(), 2);
+    assert_eq!(r.varint().unwrap(), 1);
+    assert_eq!(r.string(16).unwrap(), "Victim");
+
+    // `/kick` with no args reports usage.
+    command(&mut admin, "kick").await;
+    let usage = expect(&mut admin, 0x6C).await;
+    assert!(contains(&usage.data, "usage: kick <player> [reason]"));
+
+    // `/kick` on unknown player reports not online.
+    command(&mut admin, "kick Ghost").await;
+    let offline = expect(&mut admin, 0x6C).await;
+    assert!(contains(&offline.data, "Ghost is not online"));
+
+    // `/kick Victim bad behavior` disconnects Victim with the reason and confirms to Admin.
+    command(&mut admin, "kick Victim bad behavior").await;
+    let reply = expect(&mut admin, 0x6C).await;
+    assert!(contains(&reply.data, "kicked Victim"));
+
+    let disconnect = expect(&mut victim, 0x1D).await;
+    assert!(contains(&disconnect.data, "bad behavior"));
+}
+
+#[tokio::test]
+async fn ingame_reload_permission_and_execution() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("sweep.toml");
+    let toml_v1 = format!(
+        r#"
+bind = "127.0.0.1:0"
+motd = "before reload"
+max_players = 10
+online_mode = false
+compression_threshold = 64
+forwarding = "modern"
+forwarding_secret = "{SECRET}"
+try = ["a"]
+
+[servers]
+a = "{a}"
+"#
+    );
+    std::fs::write(&cfg_path, &toml_v1).unwrap();
+    let cfg = Config::load(&cfg_path).unwrap();
+    let perms = test_perms(dir.path()).await;
+    let proxy = Arc::new(Proxy::new(cfg, Some(cfg_path.clone()), perms).unwrap());
+    proxy.spawn_background();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let p_accept = proxy.clone();
+    tokio::spawn(async move {
+        loop {
+            let (s, a) = listener.accept().await.unwrap();
+            let p = p_accept.clone();
+            tokio::spawn(async move {
+                let _ = session::handle(p, s, a).await;
+            });
+        }
+    });
+
+    let (mut admin, _) = join_as(addr, "Admin", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Admin@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    // Without sweep.command.reload, `/reload` is denied.
+    command(&mut admin, "reload").await;
+    let denied = expect(&mut admin, 0x6C).await;
+    assert!(contains(
+        &denied.data,
+        "You don't have permission to use this command."
+    ));
+
+    // Grant sweep.command.reload via console.
+    console::execute(
+        &proxy,
+        "perm user admin permission set sweep.command.reload true",
+    )
+    .await;
+
+    // Update sweep.toml on disk and run `/reload` in game.
+    let toml_v2 = toml_v1.replace("before reload", "after reload");
+    std::fs::write(&cfg_path, &toml_v2).unwrap();
+
+    command(&mut admin, "reload").await;
+    let reply = expect(&mut admin, 0x6C).await;
+    assert!(contains(&reply.data, "config reloaded"));
+    assert_eq!(proxy.cfg().motd, "after reload");
+}
+
+#[tokio::test]
+async fn ingame_perm_check_and_perm_sync() {
+    let (tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx.clone()).await;
+    let (addr, proxy, dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+
+    let (mut admin, _) = join_as(addr, "Admin", "localhost", None).await;
+    assert_eq!(next_event(&mut ev).await, "a:forwarded:Admin@127.0.0.1");
+    assert_eq!(next_event(&mut ev).await, "a:client_info:[1, 2, 3]");
+
+    // Grant sweep.command.perm via console.
+    console::execute(
+        &proxy,
+        "perm user admin permission set sweep.command.perm true",
+    )
+    .await;
+
+    // In-game `/perm user admin permission check sweep.command.perm`.
+    command(&mut admin, "perm user admin permission check sweep.command.perm").await;
+    let reply = expect(&mut admin, 0x6C).await;
+    assert!(contains(
+        &reply.data,
+        "Check sweep.command.perm for admin: true"
+    ));
+    assert!(contains(&reply.data, "direct user node"));
+
+    // Write a new permission through a separate Permissions instance pointing at the same SQLite DB.
+    let external_cfg = crate::perms::PermissionsConfig {
+        storage: format!("sqlite:{}", dir.path().join("perms.db").display()),
+        ..Default::default()
+    };
+    let external = crate::perms::Permissions::open(&external_cfg, dir.path())
+        .await
+        .unwrap();
+    let admin_user = external.find_user("admin").await.unwrap().unwrap();
+    external
+        .set_user_node(
+            admin_user.uuid,
+            crate::perms::Node::new("sweep.command.kick"),
+        )
+        .await
+        .unwrap();
+
+    // Before `/perm sync`, check still sees unset.
+    command(&mut admin, "perm user admin permission check sweep.command.kick").await;
+    let before = expect(&mut admin, 0x6C).await;
+    assert!(contains(
+        &before.data,
+        "Check sweep.command.kick for admin: unset"
+    ));
+
+    // In-game `/perm sync` reloads immediately.
+    command(&mut admin, "perm sync").await;
+    let synced = expect(&mut admin, 0x6C).await;
+    assert!(contains(&synced.data, "Synced permissions from storage."));
+
+    // After `/perm sync`, check sees true!
+    command(&mut admin, "perm user admin permission check sweep.command.kick").await;
+    let after = expect(&mut admin, 0x6C).await;
+    assert!(contains(
+        &after.data,
+        "Check sweep.command.kick for admin: true"
+    ));
+}
+
+#[tokio::test]
+async fn plugins_cannot_register_kick_or_reload() {
+    let (tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend("a", tx).await;
+    let (_addr, proxy, dir) = start_proxy_with(ProxyOpts::default(), &[("a", a)]).await;
+    for reserved in ["kick", "reload"] {
+        let plugin_dir = dir.path().join(reserved);
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let manifest = format!(
+            r#"{{"abi":1,"name":"bad_{reserved}","commands":[{{"name":"{reserved}"}}]}}"#
+        );
+        let escaped = wat_escape(&manifest);
+        let wat = format!(
+            r#"(module
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{escaped}")
+                (func (export "sweep_alloc") (param i32) (result i32) (i32.const 4096))
+                (func (export "sweep_init") (result i64)
+                    (i64.or (i64.shl (i64.const 0) (i64.const 32)) (i64.const {})))
+                (func (export "sweep_event") (param i32 i32) (result i64) (i64.const 0))
+            )"#,
+            manifest.len()
+        );
+        let wasm = wat::parse_str(&wat).unwrap();
+        std::fs::write(plugin_dir.join("bad.wasm"), wasm).unwrap();
+
+        let mgr = Plugins::load_dir(&plugin_dir, proxy.as_ref()).unwrap();
+        assert!(
+            mgr.commands().is_empty(),
+            "plugin should not be allowed to register reserved command `{reserved}`"
+        );
+    }
+}

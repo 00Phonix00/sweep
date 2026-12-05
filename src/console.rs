@@ -50,7 +50,9 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
         "alert" => Outcome::Lines(cmd_alert(proxy, rest)),
         "perm" => {
             let args: Vec<&str> = rest.split_whitespace().collect();
-            Outcome::Lines(admin::perm_command(&proxy.perms, &args).await)
+            let lines = admin::perm_command(&proxy.perms, &args).await;
+            proxy.mark_hud_dirty();
+            Outcome::Lines(lines)
         }
         "plugin" => {
             let args: Vec<&str> = rest.split_whitespace().collect();
@@ -172,7 +174,7 @@ pub fn cmd_send(proxy: &Proxy, rest: &str) -> Vec<String> {
     }
 }
 
-fn cmd_kick(proxy: &Proxy, rest: &str) -> Vec<String> {
+pub fn cmd_kick(proxy: &Proxy, rest: &str) -> Vec<String> {
     if rest.is_empty() {
         return vec!["usage: kick <player> [reason]".into()];
     }
@@ -214,7 +216,7 @@ fn cmd_plugins(proxy: &Proxy) -> Vec<String> {
     lines
 }
 
-fn cmd_reload(proxy: &Proxy) -> Vec<String> {
+pub fn cmd_reload(proxy: &Proxy) -> Vec<String> {
     match proxy.reload() {
         Ok(warnings) => {
             let mut lines = vec!["config reloaded".to_string()];

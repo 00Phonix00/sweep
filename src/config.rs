@@ -280,6 +280,7 @@ send_floodgate_data = false
 [anticheat]
 enabled = false
 action = "alert"
+setback = true
 kick_message = "&cKicked for unfair advantage (<check>)"
 vl_kick = 15
 vl_decay_secs = 60
@@ -290,7 +291,10 @@ bad_packets = true
 fly = true
 nofall = true
 speed = true
-max_horizontal_speed = 1.25
+max_horizontal_speed = 0.95
+click_tp = true
+max_teleport_distance = 4.0
+blink = true
 timer = true
 max_packets_per_sec = 26
 "#

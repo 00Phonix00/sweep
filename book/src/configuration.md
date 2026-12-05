@@ -150,6 +150,7 @@ send_floodgate_data = false
 [anticheat]
 enabled = false
 action = "alert"
+setback = true
 kick_message = "&cKicked for unfair advantage (<check>)"
 vl_kick = 15
 vl_decay_secs = 60
@@ -160,7 +161,10 @@ bad_packets = true
 fly = true
 nofall = true
 speed = true
-max_horizontal_speed = 1.25
+max_horizontal_speed = 0.95
+click_tp = true
+max_teleport_distance = 4.0
+blink = true
 timer = true
 max_packets_per_sec = 26
 ```
@@ -288,6 +292,7 @@ Configures Sweep's integrated, lightweight proxy-level anti-cheat. Hot-reloadabl
 | --- | --- | --- |
 | `enabled` | `false` | Enable proxy-level anti-cheat checks. |
 | `action` | `"alert"` | Action when a player reaches `vl_kick`: `"alert"` (log and notify staff only) or `"kick"` (disconnect with `kick_message`). |
+| `setback` | `true` | Rubberband players back to their last valid position via a synthesized `play_cb_position` packet and drop cheated movement packets on `fly`, `speed`, `clicktp`, `blink`, and `timer` violations. |
 | `kick_message` | `"&cKicked for unfair advantage (<check>)"` | Disconnect message used when `action = "kick"`. Supports `&` color codes and `<check>`. |
 | `vl_kick` | `15` | Violation level threshold before kicking when `action = "kick"`. |
 | `vl_decay_secs` | `60` | Seconds between decaying 1 violation level (`0` disables decay). |
@@ -295,9 +300,12 @@ Configures Sweep's integrated, lightweight proxy-level anti-cheat. Hot-reloadabl
 | `bypass_permission` | `"sweep.anticheat.bypass"` | Permission node that exempts a player from all anti-cheat checks. |
 | `alert_permission` | `"sweep.anticheat.alerts"` | Permission node required to receive in-game anti-cheat alert messages. |
 | `bad_packets` | `true` | Flag impossible pitch (`\|pitch\| > 90`), `NaN`/infinite values, and out-of-bounds coordinates (`> 3e7`). |
-| `fly` | `true` | Flag sustained airborne hovering or climbing outside creative/spectator mode, flight abilities, or teleport/velocity grace. |
-| `nofall` | `true` | Flag spoofed `on_ground = true` while falling. |
-| `speed` | `true` | Flag horizontal movement exceeding `max_horizontal_speed` blocks/tick outside grace. |
-| `max_horizontal_speed` | `1.25` | Generous horizontal speed limit in blocks per movement packet. |
-| `timer` | `true` | Flag sustained movement packet rates exceeding `max_packets_per_sec` over a 1-second sliding window. |
-| `max_packets_per_sec` | `26` | Maximum allowed movement packets per second. |
+| `fly` | `true` | Flag vertical gravity prediction violations, hovering, climbing, anti-kick bobbing, and ground-spoofed climbs outside creative/spectator mode, flight abilities, or grace. |
+| `nofall` | `true` | Flag spoofed `on_ground = true` while falling, including off-`1/64`-grid ground spoofing. |
+| `speed` | `true` | Flag single-tick horizontal speed spikes, sustained high speed, and mid-air horizontal air-drag violations (`bhop`/`strafe`) outside grace. |
+| `max_horizontal_speed` | `0.95` | Single-tick horizontal speed limit in blocks per movement packet. |
+| `click_tp` | `true` | Flag sudden client-side teleports exceeding `max_teleport_distance` without a server teleport. |
+| `max_teleport_distance` | `4.0` | Maximum 3D distance (blocks) allowed in a single movement packet outside grace. |
+| `blink` | `true` | Flag Blink (withholding movement packets for `>= 600ms` then bursting position updates). |
+| `timer` | `true` | Flag Timer hacks and Blink packet flushes using a Grim-style 50ms balance clock with `TimerLimit` drift clamping. |
+| `max_packets_per_sec` | `26` | Legacy config option retained for backward compatibility. |

@@ -4,7 +4,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use super::helpers::*;
-use crate::anticheat::AntiCheatConfig;
+use crate::anticheat::{self, AntiCheatConfig};
 use crate::auth;
 use crate::codec::Conn;
 use crate::perms::Node;
@@ -374,4 +374,225 @@ async fn anticheat_fly_nofall_kicked_and_allow_flying_exempt() {
     let rendered = proxy.metrics.render(proxy.as_ref());
     assert!(rendered.contains(r#"sweep_anticheat_flags_total{check="fly"}"#));
     assert!(rendered.contains(r#"sweep_anticheat_flags_total{check="nofall"}"#));
+}
+
+/// Fake backend that records every Play packet received from the proxy and echoes chat.
+async fn recording_backend(tx: mpsc::UnboundedSender<Packet>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = recording_backend_conn(s, tx).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn recording_backend_conn(
+    s: TcpStream,
+    tx: mpsc::UnboundedSender<Packet>,
+) -> anyhow::Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let mut c = Conn::new(s);
+    let _hs = c.read().await?;
+    let _start = c.read().await?;
+
+    let mut w = Writer::new();
+    w.varint(16);
+    c.send(&w.packet(0x03)).await?;
+    c.set_compression(16);
+
+    let mut w = Writer::new();
+    w.varint(7).string("velocity:player_info").bytes(&[4]);
+    c.send(&w.packet(0x04)).await?;
+    let resp = c.read().await?;
+    let mut r = resp.reader();
+    let _ = r.varint()?;
+    let _ = r.bytes(1)?;
+    let (sig, payload) = r.remaining().split_at(32);
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(payload);
+    mac.verify_slice(sig).unwrap();
+
+    c.send(&Packet::new(0x02, vec![])).await?;
+    assert_eq!(c.read().await?.id, 0x03);
+
+    // Config phase
+    let mut w = Writer::new();
+    w.string("sweep:server").bytes(b"lobby");
+    c.send(&w.packet(0x01)).await?;
+    c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+        .await?;
+    loop {
+        let p = c.read().await?;
+        if p.id == 0x00 {
+            break;
+        }
+    }
+    c.send(&Packet::new(0x03, vec![])).await?;
+    loop {
+        if c.read().await?.id == 0x03 {
+            break;
+        }
+    }
+
+    // Play phase: Welcome + Commands + Login (survival).
+    let ids = versions::ids(PROTO).unwrap();
+    let mut w = Writer::new();
+    w.bytes(
+        &crate::component::Text::new()
+            .push("welcome to lobby", "white")
+            .encode(PROTO),
+    )
+    .bytes(&[0]);
+    c.send(&w.packet(ids.play_cb_system_chat)).await?;
+
+    let mut w = Writer::new();
+    w.varint(2)
+        .bytes(&[0x00])
+        .varint(1)
+        .varint(1)
+        .bytes(&[0x05])
+        .varint(0)
+        .string("spawn")
+        .varint(0);
+    c.send(&w.packet(ids.play_cb_commands)).await?;
+
+    let mut w = Writer::new();
+    w.bytes(&42i32.to_be_bytes())
+        .bool(false)
+        .varint(1)
+        .string("minecraft:overworld")
+        .varint(20)
+        .varint(10)
+        .varint(10)
+        .bool(false)
+        .bool(true)
+        .bool(false)
+        .varint(0)
+        .string("minecraft:overworld")
+        .bytes(&0i64.to_be_bytes())
+        .bytes(&[0u8]);
+    c.send(&w.packet(ids.play_cb_login)).await?;
+
+    loop {
+        let p = c.read().await?;
+        let _ = tx.send(p.clone());
+        if p.id == ids.play_sb_chat {
+            let mut r = p.reader();
+            let msg = r.string(256).unwrap_or_default();
+            let mut w = Writer::new();
+            w.string(&format!("echo:{msg}")).bool(false);
+            c.send(&w.packet(ids.play_cb_system_chat)).await?;
+        }
+    }
+}
+
+#[tokio::test]
+async fn anticheat_setback_drops_cheated_move_and_absorbs_teleport_confirm() {
+    let (pkt_tx, mut pkt_rx) = mpsc::unbounded_channel();
+    let lobby = recording_backend(pkt_tx).await;
+    let ac_cfg = AntiCheatConfig {
+        enabled: true,
+        action: "alert".into(),
+        setback: true,
+        ..Default::default()
+    };
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            anticheat: ac_cfg,
+            ..Default::default()
+        },
+        &[("lobby", lobby)],
+    )
+    .await;
+
+    let ids = versions::ids(PROTO).unwrap();
+    let (mut cheater, _) = join_as(addr, "ClickTPUser", "localhost", None).await;
+
+    // Wait past the 3-second join grace period.
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+
+    // 1. Send a valid initial position (forwarded to backend).
+    cheater
+        .send(&move_pos_rot_packet(&ids, 1.0, 64.0, 2.0, 30.0, 5.0, true))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(55)).await;
+
+    // 2. Send a cheated 24-block ClickTP move (must be dropped and rubberbanded).
+    cheater
+        .send(&move_pos_packet(&ids, 25.0, 64.0, 2.0, true))
+        .await
+        .unwrap();
+
+    // 3. Client receives synthesized play_cb_position snapping back to (1.0, 64.0, 2.0).
+    let setback_pkt = read_until(&mut cheater, ids.play_cb_position).await;
+    let sp = anticheat::parse_cb_position(&setback_pkt.data, PROTO)
+        .expect("setback play_cb_position should parse");
+    assert_eq!((sp.x, sp.y, sp.z), (1.0, 64.0, 2.0));
+    let tid = anticheat::parse_cb_position_teleport_id(&setback_pkt.data, PROTO)
+        .expect("setback teleport_id should parse");
+    assert!(
+        tid >= anticheat::SETBACK_TELEPORT_ID_BASE,
+        "expected setback teleport ID >= {:#x}, got {tid:#x}",
+        anticheat::SETBACK_TELEPORT_ID_BASE
+    );
+
+    // 4. Client confirms the setback teleport ID (proxy must absorb it, NOT forward to backend).
+    let mut w = Writer::new();
+    w.varint(tid);
+    cheater
+        .send(&w.packet(ids.play_sb_teleport_confirm))
+        .await
+        .unwrap();
+
+    // 5. Synchronization barrier: send chat and await echo from backend.
+    let mut w = Writer::new();
+    w.string("sync-after-setback");
+    cheater.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    let echo = read_until(&mut cheater, ids.play_cb_system_chat).await;
+    assert!(contains(&echo.data, "echo:sync-after-setback"));
+
+    // 6. Verify backend received the valid move, did NOT receive the ClickTP move,
+    //    and did NOT receive the absorbed setback teleport_confirm.
+    let mut saw_valid_move = false;
+    while let Ok(p) = pkt_rx.try_recv() {
+        if p.id == ids.play_sb_move_pos || p.id == ids.play_sb_move_pos_rot {
+            let mv = if p.id == ids.play_sb_move_pos {
+                anticheat::parse_move_pos(&p.data, PROTO).unwrap()
+            } else {
+                anticheat::parse_move_pos_rot(&p.data, PROTO).unwrap()
+            };
+            if mv.pos == Some((1.0, 64.0, 2.0)) {
+                saw_valid_move = true;
+            }
+            assert_ne!(
+                mv.pos,
+                Some((25.0, 64.0, 2.0)),
+                "cheated ClickTP move must be dropped and not forwarded to backend"
+            );
+        }
+        if p.id == ids.play_sb_teleport_confirm {
+            let confirmed = anticheat::parse_sb_teleport_confirm(&p.data);
+            assert_ne!(
+                confirmed,
+                Some(tid),
+                "setback teleport_confirm must be absorbed by the proxy"
+            );
+        }
+    }
+    assert!(
+        saw_valid_move,
+        "valid move before ClickTP should have reached backend"
+    );
+
+    let rendered = proxy.metrics.render(proxy.as_ref());
+    assert!(rendered.contains(r#"sweep_anticheat_flags_total{check="clicktp"} 1"#));
 }

@@ -5701,6 +5701,12 @@ enum Flow {
     Stop,
 }
 
+enum AntiCheatAction {
+    Allow,
+    Drop,
+    Disconnect,
+}
+
 struct Session<'a> {
     proxy: &'a Proxy,
     ids: Ids,
@@ -6891,12 +6897,15 @@ impl Session<'_> {
         true
     }
 
-    async fn check_client_anticheat(&mut self, p: &Packet) -> Result<bool> {
+    async fn check_client_anticheat(&mut self, p: &Packet) -> Result<AntiCheatAction> {
         let ids = self.ids;
         let now = Instant::now();
         if p.id == ids.play_sb_teleport_confirm {
-            self.anticheat.on_teleport_confirm(now);
-            return Ok(false);
+            let tid = anticheat::parse_sb_teleport_confirm(&p.data);
+            if self.anticheat.on_teleport_confirm(tid, now) {
+                return Ok(AntiCheatAction::Drop);
+            }
+            return Ok(AntiCheatAction::Allow);
         }
         let mv = if p.id == ids.play_sb_move_pos {
             anticheat::parse_move_pos(&p.data, self.player.protocol)
@@ -6907,14 +6916,14 @@ impl Session<'_> {
         } else if p.id == ids.play_sb_move_ground {
             anticheat::parse_move_ground(&p.data, self.player.protocol)
         } else {
-            return Ok(false);
+            return Ok(AntiCheatAction::Allow);
         };
         let Some(mv) = mv else {
-            return Ok(false);
+            return Ok(AntiCheatAction::Allow);
         };
         let cfg = self.proxy.cfg();
         let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) else {
-            return Ok(false);
+            return Ok(AntiCheatAction::Allow);
         };
         self.proxy.metrics.anticheat_flag(v.check);
         tracing::warn!(
@@ -6934,9 +6943,23 @@ impl Session<'_> {
         if v.should_kick {
             let reason = messages::legacy(&cfg.anticheat.kick_reason(v.check));
             self.disconnect(&reason).await?;
-            return Ok(true);
+            return Ok(AntiCheatAction::Disconnect);
         }
-        Ok(false)
+        if let Some(sb) = v.setback {
+            let pkt = anticheat::encode_cb_position(
+                ids.play_cb_position,
+                self.player.protocol,
+                sb.x,
+                sb.y,
+                sb.z,
+                sb.yaw,
+                sb.pitch,
+                sb.teleport_id,
+            );
+            self.send_client(&pkt).await?;
+            return Ok(AntiCheatAction::Drop);
+        }
+        Ok(AntiCheatAction::Allow)
     }
 
     fn observe_backend_anticheat(&mut self, p: &Packet) {
@@ -7077,11 +7100,15 @@ impl Session<'_> {
                 {
                     return Ok(Flow::Continue);
                 }
+                if self.anticheat_active() {
+                    match self.check_client_anticheat(&p).await? {
+                        AntiCheatAction::Allow => {}
+                        AntiCheatAction::Drop => return Ok(Flow::Continue),
+                        AntiCheatAction::Disconnect => return Ok(Flow::Stop),
+                    }
+                }
                 if p.id == ids.play_sb_move_pos || p.id == ids.play_sb_move_pos_rot {
                     self.record_player_move(&p).await?;
-                }
-                if self.anticheat_active() && self.check_client_anticheat(&p).await? {
-                    return Ok(Flow::Stop);
                 }
                 if let Some(t) = &self.play
                     && let Some(layout) = t.sb.get(p.id)

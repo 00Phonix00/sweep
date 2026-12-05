@@ -190,11 +190,73 @@ fn parse_ctl_args(args: &[OsString]) -> Result<CliAction> {
     })
 }
 
+fn format_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        // SAFETY: `localtime_r` writes into our valid `tm` pointer and is thread-safe.
+        let ok = unsafe { !libc::localtime_r(&t, tm.as_mut_ptr()).is_null() };
+        if ok {
+            // SAFETY: initialized by `localtime_r` on non-null return.
+            let tm = unsafe { tm.assume_init() };
+            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    let day = secs % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+}
+
+struct ConsoleFormat {
+    ansi: bool,
+}
+
+impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for ConsoleFormat
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let hms = format_hms();
+        let level = *event.metadata().level();
+        let (label, color) = match level {
+            tracing::Level::ERROR => ("ERROR", "\x1b[1;31m"),
+            tracing::Level::WARN => ("WARN ", "\x1b[1;33m"),
+            tracing::Level::INFO => ("INFO ", "\x1b[1;32m"),
+            tracing::Level::DEBUG => ("DEBUG", "\x1b[34m"),
+            tracing::Level::TRACE => ("TRACE", "\x1b[35m"),
+        };
+
+        if self.ansi {
+            write!(writer, "\x1b[90m{hms}\x1b[0m {color}{label}\x1b[0m ")?;
+        } else {
+            write!(writer, "{hms} {label} ")?;
+        }
+
+        ctx.field_format().format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
 fn init_logging(format: LogFormat) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     match format {
         LogFormat::Text => {
-            tracing_subscriber::fmt().with_env_filter(filter).init();
+            use std::io::IsTerminal;
+            let ansi = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            tracing_subscriber::fmt()
+                .event_format(ConsoleFormat { ansi })
+                .with_env_filter(filter)
+                .init();
         }
         LogFormat::Json => {
             tracing_subscriber::fmt()
@@ -756,5 +818,51 @@ lobby = "127.0.0.1:30066"
         let invalid = dir.path().join("invalid.toml");
         std::fs::write(&invalid, "not valid toml = [").unwrap();
         assert!(run_check(&invalid).is_err());
+    }
+
+    #[test]
+    fn console_format_outputs_time_level_message() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .event_format(ConsoleFormat { ansi: false })
+            .with_writer(buf.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("loaded plugin proxycore 0.1.0");
+            tracing::warn!("server survival is offline");
+        });
+
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // Format: HH:MM:SS LEVEL Message
+        assert!(lines[0].len() >= 15);
+        assert_eq!(&lines[0][2..3], ":");
+        assert_eq!(&lines[0][5..6], ":");
+        assert!(lines[0].ends_with(" INFO  loaded plugin proxycore 0.1.0"));
+        assert!(lines[1].ends_with(" WARN  server survival is offline"));
+        assert!(!lines[0].contains("sweep::"));
     }
 }

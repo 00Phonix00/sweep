@@ -48,7 +48,7 @@ pub use host::{
     data_get, data_set, has_permission, http, kick, log_debug, log_error, log_info, log_warn,
     login_decision, message, message_permission, message_server, message_with, player, players,
     plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
-    schedule_every_ms, send, servers, time_ms,
+    schedule_every_ms, send, servers, time_ms, transfer,
 };
 pub use hud::{
     Animation, BarColor, BarStyle, BossBarUpdate, HudSettings, NameTagColor, NameTagUpdate, Order,
@@ -60,8 +60,8 @@ pub use npc::{
 };
 pub use serde_json;
 pub use types::{
-    Cancel, ClickType, Command, EnableReason, Event, EventKind, Manifest, MessageSide, NpcClick,
-    Player, Response, ServerInfo, ServerListResponse,
+    BedrockInfo, Cancel, ClickType, Command, EnableReason, Event, EventKind, Manifest, MessageSide,
+    NpcClick, Player, Response, ServerInfo, ServerListResponse,
 };
 pub use ui::{
     Menu, MenuItem, Sound, SoundCategory, Title, actionbar, clear_title, gui_close, gui_open,
@@ -767,5 +767,99 @@ mod tests {
                 json!({ "event": "enable", "reason": wire })
             );
         }
+
+        let limbo_manifest = Manifest::new("queue", "0.1.0").limbo(true);
+        assert_eq!(
+            serde_json::to_value(&limbo_manifest).unwrap(),
+            json!({
+                "abi": 1,
+                "name": "queue",
+                "version": "0.1.0",
+                "events": [],
+                "commands": [],
+                "limbo": true
+            })
+        );
+        let non_limbo = Manifest::new("queue", "0.1.0").limbo(false);
+        assert!(
+            serde_json::to_value(&non_limbo)
+                .unwrap()
+                .get("limbo")
+                .is_none()
+        );
+
+        let backend_srv: ServerInfo = serde_json::from_value(json!({
+            "name": "lobby",
+            "address": "127.0.0.1:30066",
+            "online": true,
+            "players": 3
+        }))
+        .expect("deserialize backend server");
+        assert!(!backend_srv.limbo);
+
+        let limbo_srv: ServerInfo = serde_json::from_value(json!({
+            "name": "limbo",
+            "address": "",
+            "online": true,
+            "players": 2,
+            "limbo": true
+        }))
+        .expect("deserialize limbo server");
+        assert!(limbo_srv.limbo);
+        assert_eq!(limbo_srv.address, "");
+        assert_eq!(limbo_srv.players, 2);
+
+        let java_player: Player = serde_json::from_value(json!({
+            "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+            "name": "Notch",
+            "ip": "203.0.113.7",
+            "server": "lobby",
+            "protocol": 774,
+            "ping": 23,
+            "group": "default",
+            "prefix": null,
+            "suffix": null,
+            "weight": 0,
+            "bedrock": null
+        }))
+        .expect("deserialize java player with null bedrock");
+        assert_eq!(java_player.bedrock, None);
+
+        let bedrock_player: Player = serde_json::from_value(json!({
+            "uuid": "00000000-0000-0000-0009-01f1b0392c35",
+            "name": ".Steve_Bed",
+            "ip": "198.51.100.42",
+            "server": "lobby",
+            "protocol": 774,
+            "ping": 40,
+            "group": "default",
+            "prefix": null,
+            "suffix": null,
+            "weight": 0,
+            "bedrock": {
+                "xuid": "2535412345678901",
+                "gamertag": "Steve Bed",
+                "version": "1.21.50",
+                "device_os": 7,
+                "language": "en_US",
+                "ui_profile": 0,
+                "input_mode": 1,
+                "linked": false
+            }
+        }))
+        .expect("deserialize bedrock player");
+        assert_eq!(
+            bedrock_player.bedrock,
+            Some(BedrockInfo {
+                xuid: "2535412345678901".into(),
+                gamertag: "Steve Bed".into(),
+                version: "1.21.50".into(),
+                device_os: 7,
+                language: "en_US".into(),
+                ui_profile: 0,
+                input_mode: 1,
+                linked: false,
+            })
+        );
     }
 }

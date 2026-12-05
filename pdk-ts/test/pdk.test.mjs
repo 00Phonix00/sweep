@@ -71,6 +71,7 @@ import {
   Animation,
   BarColor,
   BarStyle,
+  BedrockInfo,
   BossBarUpdate,
   ClickType,
   Command,
@@ -153,6 +154,7 @@ import {
   tabGlobal,
   timeMs,
   title,
+  transfer,
   warn,
 } from "./assembly";
 
@@ -182,7 +184,8 @@ export function manifest(): Manifest {
     .command(new Command("cmd"))
     .channel("test:chan")
     .console(true)
-    .http(["example.com"]);
+    .http(["example.com"])
+    .limbo(true);
 }
 
 export function onEvent(e: Event): Response | null {
@@ -305,11 +308,33 @@ export function testAllHostCalls(): bool {
   error("e");
 
   const ps = players();
-  if (ps.length != 1 || ps[0].name != "Notch" || ps[0].hasPing || ps[0].weight != 100) return false;
+  if (ps.length != 2 || ps[0].name != "Notch" || ps[0].hasPing || ps[0].weight != 100 || ps[0].bedrock !== null) return false;
+  const bed = ps[1].bedrock;
+  if (
+    bed === null ||
+    bed.xuid != "2535412345678901" ||
+    bed.gamertag != "Steve Bed" ||
+    bed.version != "1.21.50" ||
+    bed.deviceOs != 7 ||
+    bed.language != "en_US" ||
+    bed.uiProfile != 0 ||
+    bed.inputMode != 1 ||
+    bed.linked
+  ) return false;
   const p = player("Notch");
-  if (p === null || p.ping != 23 || p.group != "admin") return false;
+  if (p === null || p.ping != 23 || p.group != "admin" || p.bedrock !== null) return false;
   const svs = servers();
-  if (svs.length != 2 || svs[0].onlineKnown || !svs[1].onlineKnown || !svs[1].online) return false;
+  if (
+    svs.length != 3 ||
+    svs[0].onlineKnown ||
+    svs[0].limbo ||
+    !svs[1].onlineKnown ||
+    !svs[1].online ||
+    svs[1].limbo ||
+    !svs[2].online ||
+    !svs[2].limbo ||
+    svs[2].name != "limbo"
+  ) return false;
 
   if (!message("Notch", "&aHi")) return false;
   if (!broadcast("&aAll")) return false;
@@ -317,6 +342,7 @@ export function testAllHostCalls(): bool {
   if (messageServer("lobby", "&aLobby") != 2) return false;
   if (messagePermission("perm.a", "&aPerm") != 1) return false;
   if (!send("Notch", "survival")) return false;
+  if (!transfer("Notch", "play.other.net", 25565)) return false;
   if (!kick("Notch", "&cBye")) return false;
   if (!hasPermission("Notch", "x.y")) return false;
 
@@ -495,6 +521,7 @@ test("PDK parses all Event variants and builds all Response variants", async () 
   const plugin = await instantiateSweepPlugin(wasm);
   const manifest = plugin.sweepInit();
   assert.equal(manifest.console, true);
+  assert.equal(manifest.limbo, true);
   assert.deepEqual(manifest.channels, ["test:chan"]);
   assert.deepEqual(manifest.http, ["example.com"]);
 
@@ -615,6 +642,29 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
             prefix: "&c",
             suffix: null,
             weight: 100,
+            bedrock: null,
+          },
+          {
+            uuid: "00000000-0000-0000-0009-01f1b0392c35",
+            name: ".Steve_Bed",
+            ip: "198.51.100.42",
+            server: "lobby",
+            protocol: 774,
+            ping: 40,
+            group: "default",
+            prefix: null,
+            suffix: null,
+            weight: 0,
+            bedrock: {
+              xuid: "2535412345678901",
+              gamertag: "Steve Bed",
+              version: "1.21.50",
+              device_os: 7,
+              language: "en_US",
+              ui_profile: 0,
+              input_mode: 1,
+              linked: false,
+            },
           },
         ];
       case "player":
@@ -629,11 +679,13 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
           prefix: "&c",
           suffix: null,
           weight: 100,
+          bedrock: null,
         };
       case "servers":
         return [
           { name: "lobby", address: "127.0.0.1:25565", online: null, players: 0 },
           { name: "survival", address: "127.0.0.1:25566", online: true, players: 4 },
+          { name: "limbo", address: "", online: true, players: 1, limbo: true },
         ];
       case "message":
         if (req.player === "*" && req.server && req.permission) return { ok: true, sent: 3 };
@@ -752,6 +804,12 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
     skin_player: "Notch",
     hologram: ["&bGuide"],
     look_at_players: true,
+  });
+  assert.deepEqual(byOp.get("transfer")[0], {
+    op: "transfer",
+    player: "Notch",
+    host: "play.other.net",
+    port: 25565,
   });
   assert.deepEqual(byOp.get("custom_ping")[0], { op: "custom_ping" });
 });

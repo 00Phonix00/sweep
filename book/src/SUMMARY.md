@@ -4,6 +4,8 @@
 - [Getting Started](./getting-started.md)
 - [Configuration](./configuration.md)
 - [Server Switching](./server-switching.md)
+- [Integrated Limbo](./limbo.md)
+- [Bedrock (Geyser + Floodgate)](./bedrock.md)
 - [Commands](./commands.md)
 - [Permissions](./permissions.md)
 - [Plugins](./plugins.md)

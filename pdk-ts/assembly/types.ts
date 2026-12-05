@@ -1,6 +1,32 @@
 import { ABI_VERSION } from "./abi";
 import { JsonKind, JsonValue } from "./json";
 
+/** Floodgate metadata for a Bedrock Edition player (added in 1.7). */
+export class BedrockInfo {
+  xuid: string = "";
+  gamertag: string = "";
+  version: string = "";
+  deviceOs: i32 = 0;
+  language: string = "";
+  uiProfile: i32 = 0;
+  inputMode: i32 = 0;
+  linked: bool = false;
+
+  static fromJson(val: JsonValue): BedrockInfo | null {
+    if (!val.isObject()) return null;
+    const b = new BedrockInfo();
+    b.xuid = val.getStringOr("xuid", "");
+    b.gamertag = val.getStringOr("gamertag", "");
+    b.version = val.getStringOr("version", "");
+    b.deviceOs = val.getI32("device_os", 0);
+    b.language = val.getStringOr("language", "");
+    b.uiProfile = val.getI32("ui_profile", 0);
+    b.inputMode = val.getI32("input_mode", 0);
+    b.linked = val.getBool("linked", false);
+    return b;
+  }
+}
+
 /** A Minecraft player connected to (or joining) Sweep. */
 export class Player {
   uuid: string = "";
@@ -19,6 +45,8 @@ export class Player {
   suffix: string | null = null;
   /** `weight.<n>` of the primary group, `0` if none. */
   weight: i32 = 0;
+  /** Bedrock metadata from Floodgate, or `null` for Java players (added in 1.7). */
+  bedrock: BedrockInfo | null = null;
 
   get hasPing(): bool {
     return this.ping >= 0;
@@ -38,6 +66,10 @@ export class Player {
     p.prefix = val.getString("prefix");
     p.suffix = val.getString("suffix");
     p.weight = val.getI32("weight", 0);
+    const bedrockVal = val.get("bedrock");
+    if (bedrockVal !== null && bedrockVal.isObject()) {
+      p.bedrock = BedrockInfo.fromJson(bedrockVal);
+    }
     return p;
   }
 }
@@ -51,6 +83,8 @@ export class ServerInfo {
   /** `false` before Sweep completes its first status ping (`"online": null`). */
   onlineKnown: bool = false;
   players: i32 = 0;
+  /** `true` for Sweep's integrated virtual limbo (added in 1.7). */
+  limbo: bool = false;
 
   static fromJson(val: JsonValue): ServerInfo | null {
     if (!val.isObject()) return null;
@@ -63,6 +97,7 @@ export class ServerInfo {
       s.online = on.asBool(false);
     }
     s.players = val.getI32("players", 0);
+    s.limbo = val.getBool("limbo", false);
     return s;
   }
 }
@@ -204,6 +239,7 @@ export class Manifest {
   private _channels: Array<string> = [];
   private _console: bool = false;
   private _http: Array<string> = [];
+  private _limbo: bool = false;
 
   constructor(name: string, version: string) {
     this.name = name;
@@ -268,6 +304,12 @@ export class Manifest {
     return this;
   }
 
+  /** Activates Sweep's integrated limbo while this plugin is enabled (added in 1.7). */
+  limbo(enabled: bool = true): Manifest {
+    this._limbo = enabled;
+    return this;
+  }
+
   toJson(): JsonValue {
     const cmdArr = JsonValue.array();
     for (let i = 0; i < this._commands.length; i++) {
@@ -287,6 +329,9 @@ export class Manifest {
     }
     if (this._http.length > 0) {
       obj.set("http", JsonValue.stringArray(this._http));
+    }
+    if (this._limbo) {
+      obj.setBool("limbo", true);
     }
     return obj;
   }

@@ -569,6 +569,25 @@ pub fn message_permission(permission: &str, text: &str) -> Result<usize, Error> 
     message_with(text, &MessageFilter::new().permission(permission))
 }
 
+// ---------------------------------------------------------------- added in 1.7
+
+fn transfer_request(player: &str, host: &str, port: u16) -> Value {
+    json!({
+        "op": "transfer",
+        "player": player,
+        "host": host,
+        "port": port,
+    })
+}
+
+/// Transfers `player` (Minecraft 1.20.5+ only) to another server at `host:port` (added in 1.7).
+///
+/// Returns `false` if the player is offline or on an older client version.
+pub fn transfer(player: &str, host: &str, port: u16) -> Result<bool, Error> {
+    let val = host_call(&transfer_request(player, host, port))?;
+    parse_ok(val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,6 +845,25 @@ mod tests {
         assert!(matches!(
             parse_sent(json!({ "ok": true })),
             Err(Error::UnexpectedResponse(_))
+        ));
+    }
+
+    #[test]
+    fn v1_7_transfer_request_and_response() {
+        assert_eq!(
+            transfer_request("Notch", "play.other.net", 25565),
+            json!({
+                "op": "transfer",
+                "player": "Notch",
+                "host": "play.other.net",
+                "port": 25565
+            })
+        );
+        assert!(parse_ok(json!({ "ok": true })).unwrap());
+        assert!(!parse_ok(json!({ "ok": false })).unwrap());
+        assert!(matches!(
+            parse_ok(json!({ "error": "invalid 'port'" })),
+            Err(Error::Host(msg)) if msg == "invalid 'port'"
         ));
     }
 }

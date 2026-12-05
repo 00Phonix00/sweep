@@ -65,6 +65,9 @@ All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6*
 - `http` *(added in 1.3)*: optional array of host names the plugin may send HTTP requests
   to (for example `["proxycheck.io", "ip-api.com"]`). Exact, case-insensitive match on the
   URL's host; no wildcards. Without it the `http` operation is refused.
+- `limbo` *(added in 1.7)*: optional boolean (`false` by default). When `true`, activates
+  Sweep's integrated limbo while this plugin is enabled, even if `[limbo].enabled` is
+  `false` in `sweep.toml`.
 
 Do not call `schedule` or `data_*` inside `sweep_init`: the plugin's manifest `name` is
 not registered until `sweep_init` returns.
@@ -85,7 +88,8 @@ Wherever a player appears it is this object:
 ```json
 { "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch", "ip": "203.0.113.7",
   "server": "lobby", "protocol": 774,
-  "ping": 23, "group": "admin", "prefix": "&c[Admin] ", "suffix": null, "weight": 100 }
+  "ping": 23, "group": "admin", "prefix": "&c[Admin] ", "suffix": null, "weight": 100,
+  "bedrock": null }
 ```
 
 `server` is `null` while the player is still joining.
@@ -103,6 +107,15 @@ Wherever a player appears it is this object:
 - `weight`: the `weight.<n>` node of the primary group (highest `n` if several), `0` if none.
   Useful for sorting.
 
+*Added in 1.7:*
+
+- `bedrock`: `null` for Java players, or an object with Floodgate metadata for Bedrock
+  players connecting through Geyser (`auth-type: floodgate`):
+  `{"xuid": "2535412345678901", "gamertag": "Steve Bed", "version": "1.21.50", "device_os": 7, "language": "en_US", "ui_profile": 0, "input_mode": 1, "linked": false}`
+  (`xuid` Xbox XUID string, `gamertag` raw Bedrock gamertag, `version` Bedrock client version,
+  `device_os` / `ui_profile` / `input_mode` Floodgate integer codes, `language` locale
+  string, `linked` whether the player is linked to a Java account).
+
 ## Events (`sweep_event` input)
 
 Every event has an `"event"` field. Responses are optional; a field that does not apply is
@@ -112,9 +125,9 @@ file names and the **first** one that sets a field wins.
 | Event | Fields | Response |
 | --- | --- | --- |
 | `login` | `player` (with `server: null`) | `{"deny": "message"}` refuses the login with that message. `{"hold": ms}` *(added in 1.3)* pauses the login until the plugin calls `login_decision` (see below). |
-| `choose_server` | `player`, `server`: where Sweep would send them first | `{"server": "name"}` sends them there instead (must exist). |
+| `choose_server` | `player`, `server`: where Sweep would send them first | `{"server": "name"}` sends them there instead (must exist; accepts the limbo name while active *(added in 1.7)*). |
 | `switch` | `player`, `from`, `to`: before a `/server` or `send` switch | `{"cancel": "message"}` stops it and tells the player why (`{"cancel": true}` *(added in 1.5)* cancels silently). |
-| `kicked` | `player`, `server`, `reason` (plain text), `fallback`: where Sweep would move them, or `null` | `{"fallback": "name"}` moves them there instead; `{"disconnect": "message"}` disconnects them. |
+| `kicked` | `player`, `server`, `reason` (plain text), `fallback`: where Sweep would move them, or `null` | `{"fallback": "name"}` moves them there instead (accepts the limbo name while active *(added in 1.7)*); `{"disconnect": "message"}` disconnects them. |
 | `connected` | `player`, `server`, `previous` (`null` on join) | none |
 | `disconnect` | `player` | none |
 | `command` | `player` (`null` from the console), `command`, `args` (array of strings) | `{"reply": "text"}` is shown to the player (or printed on the console). |
@@ -167,9 +180,9 @@ Every request has an `"op"` field.
 | --- | --- |
 | `{"op": "players"}` | array of players |
 | `{"op": "player", "name": "Notch"}` (name or UUID) | a player or `null` |
-| `{"op": "servers"}` | `[{"name": "lobby", "address": "127.0.0.1:30066", "online": true, "players": 3}]` (`online` is `null` before the first ping; `players` counts players on it through Sweep) |
+| `{"op": "servers"}` | `[{"name": "lobby", "address": "127.0.0.1:30066", "online": true, "players": 3}]` (`online` is `null` before the first ping; `players` counts players on it through Sweep). While limbo is active, an extra entry is included with `"address": ""`, `"online": true`, `"players": N`, and `"limbo": true` *(added in 1.7)*. |
 | `{"op": "message", "player": "Notch", "text": "&aHi"}` (`"player": "*"` for everyone; optional `"server"` and `"permission"` filters with `"*"` *(added in 1.5)*) | `{"ok": true}` for a single player (`false` if not online), or `{"ok": true, "sent": N}` for `"*"` *(added in 1.5)*. See [Chat](#chat-added-in-15). |
-| `{"op": "send", "player": "Notch", "server": "survival"}` | `{"ok": true}` |
+| `{"op": "send", "player": "Notch", "server": "survival"}` | `{"ok": true}` (also accepts the limbo name while active *(added in 1.7)*) |
 | `{"op": "kick", "player": "Notch", "reason": "&cBye"}` | `{"ok": true}` |
 | `{"op": "has_permission", "player": "Notch", "permission": "x.y"}` | `true` / `false`. Works during `login` too (the player's permissions are loaded before that event). Unset permissions are `false`. |
 | `{"op": "data_get", "key": "k"}` | the stored JSON value or `null` |
@@ -200,6 +213,7 @@ Every request has an `"op"` field.
 | `{"op": "npc_remove", "id": "survival"}` *(added in 1.6)* | `{"ok": true}` (`false` if no NPC with that `id` belongs to this plugin). |
 | `{"op": "npc_list"}` *(added in 1.6)* | array of NPC objects owned by this plugin. |
 | `{"op": "player_position", "player": "Notch"}` *(added in 1.6)* | `{"server": "lobby", "world": "minecraft:overworld", "x": ..., "y": ..., "z": ..., "yaw": ..., "pitch": ...}` or `null` (offline, not in play, or position not known yet). |
+| `{"op": "transfer", "player": "Notch", "host": "play.other.net", "port": 25565}` *(added in 1.7)* | `{"ok": true}` (`false` if offline or the client is older than Minecraft 1.20.5; `{"error": "..."}` if `player`, `host`, or `port` is missing or invalid). Sends a Transfer packet (1.20.5+ only) to move the player to another server or proxy. |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -603,6 +617,31 @@ intercepts them at the proxy layer, the backend server never knows they exist.
 - **Client version support:** NPCs work on Minecraft **1.20.2–26.1** (protocols 764–775).
   Minecraft **26.2** (protocol 776) is not supported yet: NPCs are not shown to 26.2
   clients, though `npc_*` operations still succeed.
+
+## Limbo *(added in 1.7)*
+
+Sweep includes a built-in virtual server (limbo) with no backend connection. It is active
+when `[limbo].enabled` is `true` in `sweep.toml` or when any enabled plugin declares
+`"limbo": true` in its manifest.
+
+- **Discovery and routing:** while active, `servers` includes the limbo with
+  `"limbo": true` (`"address": ""`, `"online": true`), and `send`, `choose_server`, and
+  `kicked` `fallback` accept the configured limbo name (`[limbo].name`, `"limbo"` by
+  default). When inactive, the limbo name is unknown everywhere.
+- **Player state:** entering limbo fires `connected` with `server` set to the limbo name
+  (`previous` is the previous server or `null`), sets `player.server` to the limbo name,
+  and leaves the player with no backend connection.
+- **What works in limbo:**
+  - Proxy GUIs (`gui_open`, `gui_set`, `gui_close`, `gui_click`, `gui_close` events).
+  - Titles, action bars, sounds, messages, boss bars, sidebars, tab lists, and name tags.
+  - The `chat` event (including `{"cancel": true}` / `{"cancel": "..."}`); nothing is
+    forwarded to a backend.
+  - Proxy and plugin commands (`command`, `tab_complete`); unknown commands show
+    `&cUnknown command.`.
+  - Proxy NPCs (`npc_create`, `npc_update`, `npc_remove`, `npc_click`) whose `server` is
+    the limbo name, plus `player_position` tracking while moving in limbo.
+  - Client-to-proxy `plugin_message` events on declared channels (`"to": "server"` in
+    `plugin_message` has no backend while in limbo).
 
 ## Limits
 

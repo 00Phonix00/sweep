@@ -187,6 +187,22 @@ export function send(playerName: string, server: string): bool {
   return parseOk(val);
 }
 
+/**
+ * Transfers `player` (Minecraft 1.20.5+ only) to another server at `host:port` (added in 1.7).
+ * Returns `false` if the player is offline or on an older client version.
+ */
+export function transfer(playerName: string, host: string, port: i32): bool {
+  _lastError = null;
+  const val = hostCall(
+    JsonValue.object()
+      .setString("op", "transfer")
+      .setString("player", playerName)
+      .setString("host", host)
+      .setI32("port", port)
+  );
+  return parseOk(val);
+}
+
 /** Disconnects `player` from Sweep with `reason` (supporting `&` color codes). */
 export function kick(playerName: string, reason: string): bool {
   _lastError = null;

@@ -4,6 +4,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::abi::ABI_VERSION;
 
+/// Floodgate metadata for a Bedrock Edition player (added in 1.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BedrockInfo {
+    pub xuid: String,
+    pub gamertag: String,
+    pub version: String,
+    pub device_os: i32,
+    pub language: String,
+    pub ui_profile: i32,
+    pub input_mode: i32,
+    pub linked: bool,
+}
+
 /// A Minecraft player connected to (or joining) Sweep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Player {
@@ -28,6 +41,9 @@ pub struct Player {
     /// `weight.<n>` of the primary group, 0 if none (added in 1.2).
     #[serde(default)]
     pub weight: i32,
+    /// Bedrock metadata from Floodgate, or `None` for Java players (added in 1.7).
+    #[serde(default)]
+    pub bedrock: Option<BedrockInfo>,
 }
 
 /// Status of a backend server configured in Sweep.
@@ -39,6 +55,9 @@ pub struct ServerInfo {
     pub online: Option<bool>,
     /// Number of players currently routed to this server through Sweep.
     pub players: usize,
+    /// `true` for Sweep's integrated virtual limbo (added in 1.7).
+    #[serde(default)]
+    pub limbo: bool,
 }
 
 /// Origin or destination side for a plugin message (`"server"` or `"client"`).
@@ -156,6 +175,8 @@ pub struct Manifest {
     pub console: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub http: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub limbo: bool,
 }
 
 impl Manifest {
@@ -170,6 +191,7 @@ impl Manifest {
             channels: Vec::new(),
             console: false,
             http: Vec::new(),
+            limbo: false,
         }
     }
 
@@ -233,6 +255,12 @@ impl Manifest {
         S: Into<String>,
     {
         self.http.extend(hosts.into_iter().map(Into::into));
+        self
+    }
+
+    /// Activates Sweep's integrated limbo while this plugin is enabled (added in 1.7).
+    pub fn limbo(mut self, enabled: bool) -> Self {
+        self.limbo = enabled;
         self
     }
 }

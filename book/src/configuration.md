@@ -44,6 +44,9 @@ proxy_protocol = false
 # plugins on the backends (Connect, PlayerCount, GetServers, ...).
 bungee_plugin_channel = true
 
+# Accept clients transferred from another proxy or a restarting Sweep instance (1.20.5+).
+accept_transfers = true
+
 # Folder with .wasm plugins (see docs/plugins.md), relative to this file.
 plugins_dir = "plugins"
 
@@ -80,11 +83,28 @@ logins_per_ip_per_min = 10
 logins_per_sec = 50
 max_connections_per_ip = 8
 login_timeout_secs = 30
+# IPs or CIDR ranges that bypass limits (e.g. ["127.0.0.1", "10.0.0.0/8", "::1"]).
+exempt = []
 
 # Prometheus metrics at http://<bind>/metrics. Keep it private.
 [metrics]
 enabled = false
 bind = "127.0.0.1:9225"
+
+# Integrated virtual limbo (no backend needed once a protocol's registries are captured).
+[limbo]
+enabled = false
+name = "limbo"
+gamemode = "spectator"
+x = 0.5
+y = 100.0
+z = 0.5
+yaw = 0.0
+pitch = 0.0
+fallback = false
+join_when_down = false
+probe = true
+listed = false
 
 # Permissions are stored in LuckPerms' database format. Point this at the same
 # database as LuckPerms on your backends to share ranks across the whole network.
@@ -92,6 +112,14 @@ bind = "127.0.0.1:9225"
 storage = "sqlite:luckperms-sqlite.db"     # or "mysql://user:password@host:3306/luckperms"
 table_prefix = "luckperms_"
 sync_interval_secs = 30
+
+# Bedrock players connecting through Geyser with auth-type: floodgate.
+[floodgate]
+enabled = false
+key_file = "key.pem"
+username_prefix = "."
+replace_spaces = true
+send_floodgate_data = false
 ```
 
 ## Top-Level Options
@@ -108,6 +136,7 @@ sync_interval_secs = 30
 | `seamless_switch` | `true` (if omitted: `false`) | Switch between compatible servers without a loading screen. |
 | `proxy_protocol` | `false` | Expect a PROXY protocol v1 or v2 header on every incoming TCP connection. |
 | `bungee_plugin_channel` | `true` | Answer the BungeeCord plugin messaging channel, used by server selector and hub plugins on the backends (`Connect`, `PlayerCount`, `GetServers`, ...). |
+| `accept_transfers` | `true` | Accept clients transferred from another proxy or a restarting Sweep instance (1.20.5+). |
 | `plugins_dir` | `"plugins"` | Directory containing `.wasm` plugin files, resolved relative to `sweep.toml`. |
 | `plugins_auto_reload` | `false` | Check `plugins_dir` every 2 seconds and hot-reload changed `.wasm` files (and load new ones). Meant for plugin development. |
 | `favicon` | unset | Optional path to a 64x64 PNG file, resolved relative to `sweep.toml`, shown in the server list. |
@@ -150,6 +179,7 @@ Login protection settings. Setting any check to `0` disables that check.
 | `logins_per_sec` | `50` |
 | `max_connections_per_ip` | `8` |
 | `login_timeout_secs` | `30` |
+| `exempt` | `[]` |
 
 ## `[metrics]`
 
@@ -169,3 +199,31 @@ Configures LuckPerms-compatible SQL permission storage.
 | `storage` | `"sqlite:luckperms-sqlite.db"` | SQLite path (relative to `sweep.toml`, created if missing) or a MySQL/MariaDB URL such as `"mysql://user:password@host:3306/luckperms"`. |
 | `table_prefix` | `"luckperms_"` | Table name prefix shared with LuckPerms. |
 | `sync_interval_secs` | `30` | Interval in seconds at which Sweep re-reads groups and online players from the database. |
+
+## `[limbo]`
+
+Configures Sweep's built-in virtual limbo (see [Integrated Limbo](./limbo.md)).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Enable the integrated limbo (also activates automatically when any enabled plugin sets `"limbo": true`). |
+| `name` | `"limbo"` | Server name used by `/server`, `/send`, and plugins. Must not clash with `[servers]` or `[groups]`. |
+| `gamemode` | `"spectator"` | Game mode in limbo: `"spectator"`, `"adventure"`, `"survival"`, or `"creative"`. |
+| `x`, `y`, `z` | `0.5`, `100.0`, `0.5` | Spawn coordinates in limbo. |
+| `yaw`, `pitch` | `0.0`, `0.0` | Spawn look orientation in limbo. |
+| `fallback` | `false` | Move players to limbo instead of disconnecting when kicked or when a backend goes down and no other server is reachable. |
+| `join_when_down` | `false` | Send joining players to limbo instead of refusing them when all `try` servers are down. |
+| `probe` | `true` | At startup and `reload`, connect to backends as `SweepLimbo` once per missing protocol to capture registries. |
+| `listed` | `false` | Show the limbo in `/server` and `/server` tab completion. |
+
+## `[floodgate]`
+
+Configures Bedrock player logins through Geyser with `auth-type: floodgate` (see [Bedrock (Geyser + Floodgate)](./bedrock.md)).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Parse and verify Floodgate handshake tokens. |
+| `key_file` | `"key.pem"` | Path to Floodgate's 16-byte AES key, resolved relative to `sweep.toml`. |
+| `username_prefix` | `"."` | Prefix prepended to unlinked Bedrock gamertags. |
+| `replace_spaces` | `true` | Replace spaces with `_` in derived Bedrock usernames. |
+| `send_floodgate_data` | `false` | Re-encrypt and append Floodgate data to backend handshakes (for backends running Floodgate with the same key). |

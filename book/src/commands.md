@@ -15,6 +15,7 @@ Sweep injects permitted proxy commands into the client's command tree so they su
 | `/alert <message>` | Broadcast a message to all connected players. | `sweep.command.alert` | Denied unless granted |
 | `/perm <...>` | Manage users, groups, and permission nodes. | `sweep.command.perm` | Denied unless granted |
 | `/plugin <list\|load\|reload\|unload> ...` | Manage plugins without restarting (see the console command below). | `sweep.command.plugin` | Denied unless granted |
+| `/restart` | Restart Sweep without dropping 1.20.5+ clients (Unix only; Linux and macOS). | `sweep.command.restart` | Denied unless granted |
 
 Plugin commands check the `permission` field declared in the plugin's manifest (if any) and are denied unless granted.
 
@@ -37,6 +38,7 @@ Sweep reads commands from standard input while running. The console runs without
 | `plugin reload <name\|all>` | Re-read a plugin's `.wasm` from disk and swap it in. The old instance keeps running if the new one fails to load. |
 | `plugin unload <name>` | Unload a plugin. |
 | `reload` | Reload `sweep.toml` (every setting except `bind`). |
+| `restart` | Restart Sweep without dropping 1.20.5+ clients (Unix only; prints an error on Windows). |
 | `stop` | Shut down the proxy cleanly (`end` and `shutdown` are aliases). |
 | `<plugin command>` | Run any command registered by a loaded plugin. |
 

@@ -46,6 +46,7 @@ export {
   send,
   servers,
   timeMs,
+  transfer,
   warn,
 } from "./host";
 export {
@@ -79,6 +80,7 @@ export {
 } from "./npc";
 export { EventFn, ManifestFn, Plugin } from "./plugin";
 export {
+  BedrockInfo,
   ClickType,
   Command,
   Event,

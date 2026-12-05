@@ -147,6 +147,9 @@ fn on_player_connected(player: &str, server: &str) {
 ## API 1.7 features
 
 - **Lifecycle enable event:** subscribe to `EventKind::Enable` and match `Event::Enable { reason }` (`EnableReason::Startup`, `Load`, or `Reload`) to initialize timers, NPCs, or data right after the proxy starts or the plugin is loaded/reloaded.
+- **Integrated limbo:** opt in with `.limbo(true)` on `Manifest` to activate Sweep's virtual limbo; `sweep_pdk::servers()` marks the limbo entry with `limbo: true`, and `send` / `choose_server` / `kicked` fallback accept the limbo name while active.
+- **Bedrock player metadata:** `Player::bedrock` is `Some(BedrockInfo)` for players joining via Geyser + Floodgate (with `xuid`, `gamertag`, `version`, `device_os`, `language`, `ui_profile`, `input_mode`, and `linked`), or `None` for Java players.
+- **Client transfer:** send Minecraft 1.20.5+ players to another server or proxy with `sweep_pdk::transfer(&player.name, "play.other.net", 25565)`.
 
 ## Building and Installing
 

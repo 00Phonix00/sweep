@@ -144,12 +144,49 @@ struct TimerEntry {
     instance_id: Option<u64>,
 }
 
+/// Tracks a player placed in fallback limbo so they can be automatically reconnected
+/// when their previous/preferred backend or a `try` server recovers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LimboFallback {
+    target: Option<String>,
+    host: String,
+}
+
+/// Chooses which recovered backend (if any) a fallback-limbo player should reconnect to.
+/// Prefers the player's specific `target` (previous/preferred server), then falls back to
+/// their `forced_hosts` and `try` list (expanding server groups).
+fn pick_limbo_reconnect_target(
+    cfg: &Config,
+    fb: &LimboFallback,
+    recovered: &[String],
+) -> Option<String> {
+    if let Some(target) = &fb.target
+        && recovered.iter().any(|r| r == target)
+    {
+        return Some(target.clone());
+    }
+    for entry in cfg.servers_for(&fb.host) {
+        if recovered.iter().any(|r| r == &entry) {
+            return Some(entry);
+        }
+        if let Some(members) = balance::members(&cfg.groups, &entry) {
+            for member in members {
+                if recovered.iter().any(|r| r == member) {
+                    return Some(member.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 struct PlayerEntry {
     name: String,
     ip: String,
     addr: SocketAddr,
     protocol: i32,
     server: String,
+    limbo_fallback: Option<LimboFallback>,
     properties: Arc<Vec<Property>>,
     ping: Arc<AtomicU32>,
     in_play: Arc<AtomicBool>,
@@ -879,6 +916,78 @@ impl Proxy {
         for (name, addr) in &cfg.servers {
             self.spawn_probe_backend(name.clone(), addr.clone());
         }
+    }
+
+    /// Reconnects fallback-limbo players waiting on any server in `recovered` (or their
+    /// `forced_hosts` / `try` list), staggered by `limbo.reconnect_delay_ms`.
+    pub fn spawn_limbo_reconnect(&self, recovered: Vec<String>) {
+        if recovered.is_empty()
+            || !self.limbo_active()
+            || self.restarting.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let cfg = self.cfg();
+        if !cfg.limbo.reconnect {
+            return;
+        }
+        let limbo_name = cfg.limbo.name.clone();
+        let delay = Duration::from_millis(cfg.limbo.reconnect_delay_ms);
+        let mut plan: Vec<(u64, Uuid, String, mpsc::UnboundedSender<Control>)> = {
+            let players = self.players.lock().unwrap();
+            players
+                .iter()
+                .filter_map(|(&uuid, entry)| {
+                    if entry.server != limbo_name {
+                        return None;
+                    }
+                    let fb = entry.limbo_fallback.as_ref()?;
+                    let target = pick_limbo_reconnect_target(&cfg, fb, &recovered)?;
+                    Some((entry.session_seq, uuid, target, entry.control.clone()))
+                })
+                .collect()
+        };
+        if plan.is_empty() {
+            return;
+        }
+        // Reconnect longest-waiting players first.
+        plan.sort_by_key(|(seq, _, _, _)| *seq);
+
+        let proxy = self.self_ref.get().and_then(Weak::upgrade);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            for (_, _, target, tx) in plan {
+                let _ = tx.send(Control::Send(target));
+            }
+            return;
+        };
+        handle.spawn(async move {
+            for (idx, (_, uuid, target, fallback_tx)) in plan.into_iter().enumerate() {
+                if idx > 0 && !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if let Some(proxy) = &proxy {
+                    if proxy.restarting.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let cfg = proxy.cfg();
+                    if !proxy.limbo_active() || !cfg.limbo.reconnect {
+                        break;
+                    }
+                    let tx = {
+                        let players = proxy.players.lock().unwrap();
+                        players.get(&uuid).and_then(|entry| {
+                            (entry.server == cfg.limbo.name && entry.limbo_fallback.is_some())
+                                .then(|| entry.control.clone())
+                        })
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Control::Send(target));
+                    }
+                } else {
+                    let _ = fallback_tx.send(Control::Send(target));
+                }
+            }
+        });
     }
 
     pub fn cfg(&self) -> Arc<Config> {
@@ -4341,18 +4450,81 @@ async fn status(
                     proxy,
                 );
                 let cfg = proxy.cfg();
+                let passthrough = match cfg.ping_passthrough {
+                    crate::config::PingPassthrough::Disabled => None,
+                    crate::config::PingPassthrough::Description
+                    | crate::config::PingPassthrough::All => {
+                        let candidates = proxy.expand_targets(&cfg.servers_for(&host));
+                        let statuses = proxy.statuses.lock().unwrap();
+                        candidates.into_iter().find_map(|name| match statuses.get(&name) {
+                            Some(s @ ping::Status::Online { .. }) => Some(s.clone()),
+                            _ => None,
+                        })
+                    }
+                };
+                let pass_all = cfg.ping_passthrough == crate::config::PingPassthrough::All;
                 let version_name = resp
                     .version_name
                     .as_deref()
                     .map(legacy_codes_to_section)
+                    .or_else(|| {
+                        if pass_all {
+                            match &passthrough {
+                                Some(ping::Status::Online { version_name, .. }) => {
+                                    version_name.clone()
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
                     .unwrap_or_else(|| format!("Sweep {}", versions::VERSION_RANGE));
-                let version_protocol = resp.version_protocol.unwrap_or(if supported {
-                    protocol
-                } else {
-                    versions::MAX_PROTOCOL
-                });
-                let max_players = resp.max.unwrap_or_else(|| i64::from(cfg.max_players));
-                let online_players = resp.online.unwrap_or_else(|| proxy.online() as i64);
+                let version_protocol = resp
+                    .version_protocol
+                    .or(if pass_all {
+                        match &passthrough {
+                            Some(ping::Status::Online {
+                                version_protocol, ..
+                            }) => *version_protocol,
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    })
+                    .unwrap_or(if supported {
+                        protocol
+                    } else {
+                        versions::MAX_PROTOCOL
+                    });
+                let max_players = resp
+                    .max
+                    .or_else(|| {
+                        if pass_all {
+                            match &passthrough {
+                                Some(ping::Status::Online { max, .. }) => Some(i64::from(*max)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| i64::from(cfg.max_players));
+                let online_players = resp
+                    .online
+                    .or_else(|| {
+                        if pass_all {
+                            match &passthrough {
+                                Some(ping::Status::Online { players, .. }) => {
+                                    Some(i64::from(*players))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| proxy.online() as i64);
                 let sample = match resp.players {
                     Some(lines) => lines
                         .into_iter()
@@ -4364,6 +4536,10 @@ async fn status(
                             })
                         })
                         .collect(),
+                    None if pass_all => match &passthrough {
+                        Some(ping::Status::Online { sample, .. }) => sample.clone(),
+                        _ => proxy.sample_players(),
+                    },
                     None => proxy.sample_players(),
                 };
                 let description = match resp.motd {
@@ -4372,7 +4548,13 @@ async fn status(
                         serde_json::from_str::<Value>(&rendered)
                             .unwrap_or_else(|_| serde_json::json!({ "text": cfg.motd_text() }))
                     }
-                    None => serde_json::json!({ "text": cfg.motd_text() }),
+                    None => match &passthrough {
+                        Some(ping::Status::Online {
+                            description: Some(desc),
+                            ..
+                        }) => desc.clone(),
+                        _ => serde_json::json!({ "text": cfg.motd_text() }),
+                    },
                 };
                 let mut json = serde_json::json!({
                     "version": {
@@ -4394,6 +4576,16 @@ async fn status(
                             tracing::debug!("ignoring invalid plugin server_list favicon");
                         }
                         ok
+                    })
+                    .or_else(|| {
+                        if pass_all {
+                            match &passthrough {
+                                Some(ping::Status::Online { favicon, .. }) => favicon.clone(),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
                     })
                     .or_else(|| cfg.favicon_data.clone());
                 if let Some(f) = favicon {
@@ -4707,6 +4899,7 @@ async fn login_inner<'a>(
                             addr,
                             protocol,
                             server: String::new(),
+                            limbo_fallback: None,
                             properties,
                             ping: ping.clone(),
                             in_play: in_play.clone(),
@@ -4944,6 +5137,7 @@ async fn login(
         last_right_click: None,
         last_backend_commands: None,
         in_limbo: None,
+        limbo_fallback: None,
         has_been_in_play: false,
         limbo_teleport_id: 1,
         limbo_last_ack: tokio::time::Instant::now(),
@@ -5161,6 +5355,9 @@ struct Session<'a> {
     last_backend_commands: Option<Vec<u8>>,
     /// Set to the limbo server name while the session is hosted in the integrated limbo.
     in_limbo: Option<String>,
+    /// Set when the player entered limbo as a fallback (crash/kick/down) so backend recovery
+    /// can reconnect them automatically; `None` for manual or plugin-initiated limbo.
+    limbo_fallback: Option<LimboFallback>,
     /// True once the client has reached Play at least once (used to distinguish initial join
     /// failures from switch failures).
     has_been_in_play: bool,
@@ -5323,14 +5520,18 @@ impl Session<'_> {
             return Ok(());
         };
         if want_limbo {
-            if !self.enter_limbo_from_config(None).await? {
+            if !self.enter_limbo_from_config(None, None).await? {
                 self.disconnect(&messages::no_server_available()).await?;
                 return Ok(());
             }
             tracing::info!("{} -> {}", self.player.profile.name, self.current());
         } else if !connected {
             if self.proxy.limbo_active() && cfg.limbo.join_when_down {
-                if !self.enter_limbo_from_config(None).await? {
+                let fb = LimboFallback {
+                    target: preferred.filter(|s| !self.proxy.is_limbo_name(s)),
+                    host: self.host.clone(),
+                };
+                if !self.enter_limbo_from_config(None, Some(fb)).await? {
                     self.disconnect(&messages::no_server_available()).await?;
                     return Ok(());
                 }
@@ -5458,11 +5659,16 @@ impl Session<'_> {
     }
 
     /// Case A: moves an already-in-play player into limbo without a Login/Respawn screen.
-    async fn enter_limbo_from_play(&mut self, previous: Option<String>) -> Result<()> {
+    async fn enter_limbo_from_play(
+        &mut self,
+        previous: Option<String>,
+        fallback: Option<LimboFallback>,
+    ) -> Result<()> {
         let cfg = self.proxy.cfg();
         let limbo_name = cfg.limbo.name.clone();
         self.backend = None;
         self.in_limbo = Some(limbo_name.clone());
+        self.limbo_fallback = fallback;
         self.track_server();
         self.can_receive_chat = false;
         self.awaiting_login = true;
@@ -5533,7 +5739,11 @@ impl Session<'_> {
 
     /// Case B: replays captured configuration and Play Login for a client in `State::Config`.
     /// Returns `Ok(false)` if no capture exists for the client's protocol.
-    async fn enter_limbo_from_config(&mut self, previous: Option<String>) -> Result<bool> {
+    async fn enter_limbo_from_config(
+        &mut self,
+        previous: Option<String>,
+        fallback: Option<LimboFallback>,
+    ) -> Result<bool> {
         let Some(capture) = self.proxy.limbo.get(self.player.protocol) else {
             return Ok(false);
         };
@@ -5541,6 +5751,7 @@ impl Session<'_> {
         let limbo_name = cfg.limbo.name.clone();
         self.backend = None;
         self.in_limbo = Some(limbo_name.clone());
+        self.limbo_fallback = fallback;
         self.track_server();
         self.can_receive_chat = false;
         self.awaiting_login = true;
@@ -6746,7 +6957,7 @@ impl Session<'_> {
                 let to = self.proxy.cfg().limbo.name.clone();
                 self.message(&messages::kicked(&from, &reason, self.player.protocol, &to))
                     .await?;
-                self.enter_limbo_from_play(Some(from)).await?;
+                self.enter_limbo_from_play(Some(from), None).await?;
                 self.proxy.metrics.switch(SwitchKind::Fallback);
                 return Ok(Flow::Continue);
             }
@@ -6773,7 +6984,11 @@ impl Session<'_> {
                 let to = self.proxy.cfg().limbo.name.clone();
                 self.message(&messages::kicked(&from, &reason, self.player.protocol, &to))
                     .await?;
-                self.enter_limbo_from_play(Some(from)).await?;
+                let fb = LimboFallback {
+                    target: Some(from.clone()),
+                    host: self.host.clone(),
+                };
+                self.enter_limbo_from_play(Some(from), Some(fb)).await?;
                 self.proxy.metrics.switch(SwitchKind::Fallback);
                 return Ok(Flow::Continue);
             }
@@ -6813,7 +7028,11 @@ impl Session<'_> {
                     .unwrap_or_default();
                 let to = self.proxy.cfg().limbo.name.clone();
                 self.message(&messages::went_down(&from, &to)).await?;
-                if self.enter_limbo_from_config(Some(from)).await? {
+                let fb = LimboFallback {
+                    target: (!from.is_empty()).then(|| from.clone()),
+                    host: self.host.clone(),
+                };
+                if self.enter_limbo_from_config(Some(from), Some(fb)).await? {
                     self.proxy.metrics.switch(SwitchKind::Fallback);
                     return Ok(Flow::Continue);
                 }
@@ -7160,7 +7379,12 @@ impl Session<'_> {
                 let to = self.proxy.cfg().limbo.name.clone();
                 self.message(&messages::went_down(&backend.name, &to))
                     .await?;
-                self.enter_limbo_from_play(Some(backend.name)).await?;
+                let fb = LimboFallback {
+                    target: Some(backend.name.clone()),
+                    host: self.host.clone(),
+                };
+                self.enter_limbo_from_play(Some(backend.name), Some(fb))
+                    .await?;
                 self.proxy.metrics.switch(SwitchKind::Fallback);
                 return Ok(Flow::Continue);
             }
@@ -7173,8 +7397,12 @@ impl Session<'_> {
             let to = self.proxy.cfg().limbo.name.clone();
             self.message(&messages::went_down(&backend.name, &to))
                 .await?;
+            let fb = LimboFallback {
+                target: Some(backend.name.clone()),
+                host: self.host.clone(),
+            };
             if self
-                .enter_limbo_from_config(Some(backend.name.clone()))
+                .enter_limbo_from_config(Some(backend.name.clone()), Some(fb))
                 .await?
             {
                 self.proxy.metrics.switch(SwitchKind::Fallback);
@@ -7238,6 +7466,7 @@ impl Session<'_> {
                 Ok(b) => {
                     self.backend = Some(b);
                     self.in_limbo = None;
+                    self.limbo_fallback = None;
                     self.track_server();
                     return Ok(true);
                 }
@@ -7460,7 +7689,7 @@ impl Session<'_> {
                 "{} switched {current} -> {target}",
                 self.player.profile.name
             );
-            self.enter_limbo_from_play(Some(current)).await?;
+            self.enter_limbo_from_play(Some(current), None).await?;
             self.proxy.metrics.switch(SwitchKind::Seamless);
             return Ok(());
         }
@@ -7472,6 +7701,7 @@ impl Session<'_> {
                 );
                 self.backend = Some(b); // drops (disconnects) the old backend
                 self.in_limbo = None;
+                self.limbo_fallback = None;
                 self.track_server();
                 self.proxy.plugins().dispatch(
                     &Event::Connected {
@@ -7955,6 +8185,11 @@ impl Session<'_> {
             .get_mut(&self.player.profile.uuid)
         {
             entry.server = server;
+            entry.limbo_fallback = if self.in_limbo.is_some() {
+                self.limbo_fallback.clone()
+            } else {
+                None
+            };
         }
         self.proxy.mark_global_dirty();
         self.proxy.mark_hud_dirty();
@@ -8058,4 +8293,94 @@ fn compute_look_update(
 fn with_overlay(mut component: Vec<u8>) -> Vec<u8> {
     component.push(0);
     component
+}
+
+#[cfg(test)]
+mod limbo_reconnect_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_config() -> Config {
+        Config {
+            bind: String::new(),
+            motd: "test".into(),
+            max_players: 10,
+            online_mode: false,
+            prevent_proxy_connections: false,
+            kick_existing_player: false,
+            compression_threshold: 64,
+            forwarding: crate::config::Forwarding::None,
+            forwarding_secret: String::new(),
+            favicon: None,
+            ping_passthrough: Default::default(),
+            seamless_switch: false,
+            try_servers: vec!["lobbies".into()],
+            servers: BTreeMap::from([
+                ("lobby1".into(), "127.0.0.1:25566".into()),
+                ("lobby2".into(), "127.0.0.1:25567".into()),
+                ("survival".into(), "127.0.0.1:25568".into()),
+                ("creative".into(), "127.0.0.1:25569".into()),
+            ]),
+            forced_hosts: BTreeMap::from([("survival.example.com".into(), vec!["survival".into()])]),
+            proxy_protocol: false,
+            proxy_protocol_trusted: Vec::new(),
+            proxy_protocol_trusted_cidrs: Vec::new(),
+            permissions: Default::default(),
+            plugins_dir: "plugins".into(),
+            plugins_auto_reload: false,
+            control_socket: None,
+            read_timeout_secs: 30,
+            bungee_plugin_channel: true,
+            accept_transfers: true,
+            limits: Default::default(),
+            groups: crate::balance::GroupsConfig {
+                strategy: crate::balance::Strategy::First,
+                groups: BTreeMap::from([(
+                    "lobbies".into(),
+                    vec!["lobby1".into(), "lobby2".into()],
+                )]),
+            },
+            metrics: Default::default(),
+            limbo: Default::default(),
+            floodgate: Default::default(),
+            favicon_data: None,
+        }
+    }
+
+    #[test]
+    fn pick_reconnect_prefers_previous_target_then_forced_hosts_then_try_group() {
+        let cfg = test_config();
+
+        // Prefers explicit previous target even when a `try` server also recovers.
+        let fb = LimboFallback {
+            target: Some("survival".into()),
+            host: "play.example.com".into(),
+        };
+        assert_eq!(
+            pick_limbo_reconnect_target(&cfg, &fb, &["lobby1".into(), "survival".into()]),
+            Some("survival".into())
+        );
+
+        // Falls back to `try` group member when previous target is not in `recovered`.
+        assert_eq!(
+            pick_limbo_reconnect_target(&cfg, &fb, &["lobby2".into()]),
+            Some("lobby2".into())
+        );
+
+        // Unrelated server recovery does not trigger reconnect.
+        assert_eq!(
+            pick_limbo_reconnect_target(&cfg, &fb, &["creative".into()]),
+            None
+        );
+
+        // Respects forced_hosts when target is None (e.g. join_when_down).
+        let fb_forced = LimboFallback {
+            target: None,
+            host: "survival.example.com".into(),
+        };
+        assert_eq!(
+            pick_limbo_reconnect_target(&cfg, &fb_forced, &["lobby1".into(), "survival".into()]),
+            Some("survival".into())
+        );
+    }
 }

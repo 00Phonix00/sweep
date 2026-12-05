@@ -240,6 +240,7 @@ async fn full_session() {
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
         favicon: None,
+        ping_passthrough: Default::default(),
         seamless_switch: false,
         try_servers: vec!["a".into(), "b".into()],
         servers: BTreeMap::from([("a".into(), a), ("b".into(), b)]),
@@ -400,6 +401,7 @@ struct ProxyOpts {
     plugins_auto_reload: bool,
     limbo: crate::limbo::LimboConfig,
     accept_transfers: Option<bool>,
+    ping_passthrough: crate::config::PingPassthrough,
 }
 
 async fn start_proxy_with(
@@ -422,6 +424,7 @@ async fn start_proxy_with(
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
         favicon: None,
+        ping_passthrough: opts.ping_passthrough,
         seamless_switch: opts.seamless,
         try_servers: opts
             .try_servers
@@ -723,6 +726,7 @@ async fn console_commands() {
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
         favicon: None,
+        ping_passthrough: Default::default(),
         seamless_switch: false,
         try_servers: vec!["a".into()],
         servers: BTreeMap::from([("a".into(), "127.0.0.1:25566".into())]),
@@ -7597,6 +7601,7 @@ async fn limbo_capture_persisted_and_reloaded() {
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
         favicon: None,
+        ping_passthrough: Default::default(),
         seamless_switch: false,
         try_servers: vec!["a".into()],
         servers: BTreeMap::from([("a".into(), dead_addr)]),
@@ -9269,15 +9274,20 @@ async fn plugin_trap_increments_proxy_plugin_failure_metric() {
         motd: "test".into(),
         max_players: 10,
         online_mode: false,
+        prevent_proxy_connections: false,
+        kick_existing_player: false,
         compression_threshold: 64,
         forwarding: Forwarding::None,
         forwarding_secret: String::new(),
         favicon: None,
+        ping_passthrough: Default::default(),
         seamless_switch: false,
         try_servers: vec!["a".into()],
         servers: BTreeMap::from([("a".into(), "127.0.0.1:25566".into())]),
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
+        proxy_protocol_trusted: Vec::new(),
+        proxy_protocol_trusted_cidrs: Vec::new(),
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
@@ -9377,15 +9387,20 @@ async fn control_socket_round_trip_and_permissions() {
         motd: "test".into(),
         max_players: 10,
         online_mode: false,
+        prevent_proxy_connections: false,
+        kick_existing_player: false,
         compression_threshold: 64,
         forwarding: Forwarding::None,
         forwarding_secret: String::new(),
         favicon: None,
+        ping_passthrough: Default::default(),
         seamless_switch: false,
         try_servers: vec!["lobby".into()],
         servers: BTreeMap::from([("lobby".into(), "127.0.0.1:25566".into())]),
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
+        proxy_protocol_trusted: Vec::new(),
+        proxy_protocol_trusted_cidrs: Vec::new(),
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
@@ -9437,15 +9452,20 @@ async fn play_read_timeout_closes_silent_session() {
         motd: "test".into(),
         max_players: 10,
         online_mode: false,
+        prevent_proxy_connections: false,
+        kick_existing_player: false,
         compression_threshold: 64,
         forwarding: Forwarding::Modern,
         forwarding_secret: SECRET.into(),
         favicon: None,
+        ping_passthrough: Default::default(),
         seamless_switch: false,
         try_servers: vec!["a".into()],
         servers: BTreeMap::from([("a".into(), a)]),
         forced_hosts: BTreeMap::new(),
         proxy_protocol: false,
+        proxy_protocol_trusted: Vec::new(),
+        proxy_protocol_trusted_cidrs: Vec::new(),
         favicon_data: None,
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
@@ -9696,4 +9716,532 @@ async fn play_passthrough_preserves_compressed_frames_and_inspects_handled_packe
         .unwrap();
     let reply = expect(&mut c, ids.play_cb_system_chat).await;
     assert!(contains(&reply.data, "a"));
+}
+
+async fn fake_status_backend(payload: serde_json::Value) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let payload_str = payload.to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = listener.accept().await else {
+                break;
+            };
+            let body = payload_str.clone();
+            tokio::spawn(async move {
+                let mut c = Conn::new(s);
+                let Ok(hs) = c.read().await else {
+                    return;
+                };
+                if hs.id != 0x00 {
+                    return;
+                }
+                let Ok(req) = c.read().await else {
+                    return;
+                };
+                if req.id != 0x00 {
+                    return;
+                }
+                let mut w = Writer::new();
+                w.string(&body);
+                let _ = c.send(&w.packet(0x00)).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn ping_retains_full_status_metadata() {
+    let icon = "data:image/png;base64,iVBORw0KGgo=";
+    let addr = fake_status_backend(serde_json::json!({
+        "version": { "name": "Paper 1.21.4", "protocol": 769 },
+        "players": {
+            "online": 7,
+            "max": 50,
+            "sample": [{ "name": "Alice", "id": "00000000-0000-0000-0000-000000000001" }]
+        },
+        "description": { "text": "Welcome!", "color": "gold" },
+        "favicon": icon
+    }))
+    .await;
+
+    let status = ping::ping(&addr).await.unwrap();
+    match status {
+        Status::Online {
+            players,
+            max,
+            description,
+            favicon,
+            version_name,
+            version_protocol,
+            sample,
+            ..
+        } => {
+            assert_eq!(players, 7);
+            assert_eq!(max, 50);
+            assert_eq!(
+                description,
+                Some(serde_json::json!({ "text": "Welcome!", "color": "gold" }))
+            );
+            assert_eq!(favicon.as_deref(), Some(icon));
+            assert_eq!(version_name.as_deref(), Some("Paper 1.21.4"));
+            assert_eq!(version_protocol, Some(769));
+            assert_eq!(sample.len(), 1);
+            assert_eq!(sample[0]["name"], "Alice");
+        }
+        other => panic!("expected online status, got {other:?}"),
+    }
+
+    // Invalid favicon prefix is ignored.
+    let bad_icon_addr = fake_status_backend(serde_json::json!({
+        "players": { "online": 1, "max": 10 },
+        "favicon": "not-a-data-url"
+    }))
+    .await;
+    match ping::ping(&bad_icon_addr).await.unwrap() {
+        Status::Online { favicon, .. } => assert_eq!(favicon, None),
+        other => panic!("expected online status, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ping_passthrough_modes_forced_hosts_and_fallback() {
+    let lobby_icon = "data:image/png;base64,AAAA";
+    let survival_icon = "data:image/png;base64,BBBB";
+    let lobby = fake_status_backend(serde_json::json!({
+        "version": { "name": "Lobby 1.21.1", "protocol": PROTO },
+        "players": {
+            "online": 5,
+            "max": 40,
+            "sample": [{ "name": "LobbyPlayer", "id": "00000000-0000-0000-0000-000000000001" }]
+        },
+        "description": { "text": "Lobby MOTD", "color": "aqua" },
+        "favicon": lobby_icon
+    }))
+    .await;
+    let survival = fake_status_backend(serde_json::json!({
+        "version": { "name": "Survival 1.21.4", "protocol": 769 },
+        "players": {
+            "online": 12,
+            "max": 100,
+            "sample": [{ "name": "SurvPlayer", "id": "00000000-0000-0000-0000-000000000002" }]
+        },
+        "description": { "text": "Survival MOTD", "color": "green" },
+        "favicon": survival_icon
+    }))
+    .await;
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = dead_listener.local_addr().unwrap().to_string();
+    drop(dead_listener);
+
+    let forced_hosts = BTreeMap::from([
+        ("survival.example.com".into(), vec!["survival".into()]),
+        ("dead.example.com".into(), vec!["dead".into()]),
+    ]);
+
+    // 1. Disabled (default): always returns Sweep's static config.
+    let (addr_dis, proxy_dis, _d1) = start_proxy_with(
+        ProxyOpts {
+            ping_passthrough: crate::config::PingPassthrough::Disabled,
+            forced_hosts: forced_hosts.clone(),
+            try_servers: Some(vec!["lobby".into()]),
+            ..Default::default()
+        },
+        &[
+            ("lobby", lobby.clone()),
+            ("survival", survival.clone()),
+            ("dead", dead.clone()),
+        ],
+    )
+    .await;
+    ping::ping_all(&proxy_dis).await;
+    let resp = status_ping(addr_dis, PROTO, "survival.example.com").await;
+    assert_eq!(resp["description"]["text"], "test");
+    assert_eq!(resp["players"]["max"], 10);
+    assert_eq!(resp["players"]["online"], 0);
+    assert!(resp.get("favicon").is_none());
+
+    // 2. Description mode: passes through target description, keeps Sweep's players/version/favicon.
+    let (addr_desc, proxy_desc, _d2) = start_proxy_with(
+        ProxyOpts {
+            ping_passthrough: crate::config::PingPassthrough::Description,
+            forced_hosts: forced_hosts.clone(),
+            try_servers: Some(vec!["lobby".into()]),
+            ..Default::default()
+        },
+        &[
+            ("lobby", lobby.clone()),
+            ("survival", survival.clone()),
+            ("dead", dead.clone()),
+        ],
+    )
+    .await;
+    ping::ping_all(&proxy_desc).await;
+
+    let r_default = status_ping(addr_desc, PROTO, "localhost").await;
+    assert_eq!(
+        r_default["description"],
+        serde_json::json!({ "text": "Lobby MOTD", "color": "aqua" })
+    );
+    assert_eq!(r_default["players"]["max"], 10);
+    assert_eq!(r_default["players"]["online"], 0);
+    assert!(r_default.get("favicon").is_none());
+
+    let r_forced = status_ping(addr_desc, PROTO, "survival.example.com").await;
+    assert_eq!(
+        r_forced["description"],
+        serde_json::json!({ "text": "Survival MOTD", "color": "green" })
+    );
+
+    // Offline forced host falls back to online `try` server.
+    let r_dead_host = status_ping(addr_desc, PROTO, "dead.example.com").await;
+    assert_eq!(
+        r_dead_host["description"],
+        serde_json::json!({ "text": "Lobby MOTD", "color": "aqua" })
+    );
+
+    // 3. All mode: passes through description, favicon, players/sample, and version.
+    let (addr_all, proxy_all, _d3) = start_proxy_with(
+        ProxyOpts {
+            ping_passthrough: crate::config::PingPassthrough::All,
+            forced_hosts,
+            try_servers: Some(vec!["lobby".into()]),
+            ..Default::default()
+        },
+        &[
+            ("lobby", lobby),
+            ("survival", survival),
+            ("dead", dead.clone()),
+        ],
+    )
+    .await;
+    ping::ping_all(&proxy_all).await;
+
+    let r_all_lobby = status_ping(addr_all, PROTO, "localhost").await;
+    assert_eq!(
+        r_all_lobby["description"],
+        serde_json::json!({ "text": "Lobby MOTD", "color": "aqua" })
+    );
+    assert_eq!(r_all_lobby["favicon"], lobby_icon);
+    assert_eq!(r_all_lobby["players"]["online"], 5);
+    assert_eq!(r_all_lobby["players"]["max"], 40);
+    assert_eq!(r_all_lobby["players"]["sample"][0]["name"], "LobbyPlayer");
+    assert_eq!(r_all_lobby["version"]["name"], "Lobby 1.21.1");
+    assert_eq!(r_all_lobby["version"]["protocol"], PROTO);
+
+    let r_all_surv = status_ping(addr_all, PROTO, "survival.example.com").await;
+    assert_eq!(
+        r_all_surv["description"],
+        serde_json::json!({ "text": "Survival MOTD", "color": "green" })
+    );
+    assert_eq!(r_all_surv["favicon"], survival_icon);
+    assert_eq!(r_all_surv["players"]["online"], 12);
+    assert_eq!(r_all_surv["players"]["max"], 100);
+    assert_eq!(r_all_surv["players"]["sample"][0]["name"], "SurvPlayer");
+    assert_eq!(r_all_surv["version"]["name"], "Survival 1.21.4");
+    assert_eq!(r_all_surv["version"]["protocol"], 769);
+
+    // 4. All backends offline: falls back gracefully to Sweep's static config.
+    let (addr_off, proxy_off, _d4) = start_proxy_with(
+        ProxyOpts {
+            ping_passthrough: crate::config::PingPassthrough::All,
+            try_servers: Some(vec!["dead".into()]),
+            ..Default::default()
+        },
+        &[("dead", dead)],
+    )
+    .await;
+    ping::ping_all(&proxy_off).await;
+    let r_off = status_ping(addr_off, PROTO, "localhost").await;
+    assert_eq!(r_off["description"]["text"], "test");
+    assert_eq!(r_off["players"]["max"], 10);
+    assert_eq!(r_off["players"]["online"], 0);
+    assert!(r_off.get("favicon").is_none());
+}
+
+#[tokio::test]
+async fn ping_passthrough_respects_plugin_override() {
+    let icon = "data:image/png;base64,CCCC";
+    let lobby = fake_status_backend(serde_json::json!({
+        "version": { "name": "Backend 1.21.1", "protocol": PROTO },
+        "players": { "online": 9, "max": 99, "sample": [] },
+        "description": { "text": "Backend MOTD" },
+        "favicon": icon
+    }))
+    .await;
+
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            ping_passthrough: crate::config::PingPassthrough::All,
+            ..Default::default()
+        },
+        &[("lobby", lobby)],
+    )
+    .await;
+    let wasm = wat_event_recorder_with_response(
+        "motd_override",
+        &["server_list"],
+        Some(r#"{"motd":"&ePlugin MOTD"}"#),
+    );
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("motd_override.wasm", &wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+    ping::ping_all(&proxy).await;
+
+    let resp = status_ping(addr, PROTO, "localhost").await;
+    // Plugin MOTD overrides backend description, while non-overridden fields pass through.
+    assert_eq!(resp["description"]["extra"][0]["text"], "Plugin MOTD");
+    assert_eq!(resp["description"]["extra"][0]["color"], "yellow");
+    assert_eq!(resp["favicon"], icon);
+    assert_eq!(resp["players"]["online"], 9);
+    assert_eq!(resp["players"]["max"], 99);
+}
+
+async fn controllable_limbo_backend(
+    name: &'static str,
+    events: mpsc::UnboundedSender<String>,
+) -> (String, tokio::sync::watch::Sender<bool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (online_tx, online_rx) = tokio::sync::watch::channel(true);
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = listener.accept().await else {
+                break;
+            };
+            let mut rx = online_rx.clone();
+            if !*rx.borrow() {
+                drop(s);
+                continue;
+            }
+            let events = events.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = limbo_backend_conn(name, s, events) => {}
+                    _ = rx.wait_for(|&up| !up) => {}
+                }
+            });
+        }
+    });
+    (addr, online_tx)
+}
+
+async fn drain_client_to_reconnected_backend(c: &mut Conn, ids: &crate::versions::Ids) {
+    // Switching back from limbo may be seamless (respawn/login) or via reconfiguration.
+    loop {
+        let p = tokio::time::timeout(Duration::from_secs(3), c.read())
+            .await
+            .expect("timed out waiting for reconnect packets")
+            .unwrap();
+        if p.id == ids.play_cb_start_config {
+            c.send(&Packet::new(ids.play_sb_config_ack, vec![]))
+                .await
+                .unwrap();
+            limbo_client_configure(c, ids).await;
+            expect(c, ids.play_cb_login).await;
+            break;
+        }
+        if p.id == ids.play_cb_commands {
+            // Reached end of seamless switch packets from fake_limbo_backend.
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn limbo_auto_reconnect_on_backend_recovery() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let (a_addr, a_online) = controllable_limbo_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            limbo: crate::limbo::LimboConfig {
+                enabled: true,
+                fallback: true,
+                probe: false,
+                reconnect: true,
+                reconnect_delay_ms: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &[("a", a_addr)],
+    )
+    .await;
+    proxy.bind_self();
+    ping::ping_all(&proxy).await;
+
+    let ids = crate::versions::ids(PROTO).unwrap();
+    let mut c = limbo_client_join(addr, "RecoverMe").await;
+    assert_eq!(next_event(&mut ev).await, "a:login:RecoverMe");
+
+    // Crash backend `a` -> player falls back to limbo.
+    a_online.send(false).unwrap();
+    let _pos = read_until(&mut c, ids.play_cb_position).await;
+    expect(&mut c, ids.play_cb_abilities).await;
+    expect(&mut c, ids.play_cb_commands).await;
+    let p = proxy.call(
+        "test",
+        &serde_json::json!({"op": "player", "name": "RecoverMe"}),
+    );
+    assert_eq!(p["server"], "limbo");
+
+    // Ping sees `a` is offline.
+    ping::ping_all(&proxy).await;
+    assert!(proxy.status("a").unwrap().is_offline());
+
+    // Bring `a` back online and run ping -> player automatically reconnects to `a`.
+    a_online.send(true).unwrap();
+    ping::ping_all(&proxy).await;
+    assert!(!proxy.status("a").unwrap().is_offline());
+
+    let client_task = tokio::spawn(async move {
+        drain_client_to_reconnected_backend(&mut c, &ids).await;
+        c
+    });
+    assert_eq!(next_event(&mut ev).await, "a:login:RecoverMe");
+    let _c = client_task.await.unwrap();
+
+    let p = proxy.call(
+        "test",
+        &serde_json::json!({"op": "player", "name": "RecoverMe"}),
+    );
+    assert_eq!(p["server"], "a");
+}
+
+#[tokio::test]
+async fn limbo_auto_reconnect_stagger_and_manual_limbo_respected() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let (a_addr, a_online) = controllable_limbo_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            limbo: crate::limbo::LimboConfig {
+                enabled: true,
+                fallback: true,
+                probe: false,
+                listed: true,
+                reconnect: true,
+                reconnect_delay_ms: 120,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &[("a", a_addr)],
+    )
+    .await;
+    proxy.bind_self();
+    ping::ping_all(&proxy).await;
+
+    let ids = crate::versions::ids(PROTO).unwrap();
+
+    // ManualPlayer intentionally switches to limbo.
+    let mut c_manual = limbo_client_join(addr, "ManualPlayer").await;
+    assert_eq!(next_event(&mut ev).await, "a:login:ManualPlayer");
+    command(&mut c_manual, "server limbo").await;
+    let _pos = read_until(&mut c_manual, ids.play_cb_position).await;
+    expect(&mut c_manual, ids.play_cb_abilities).await;
+    expect(&mut c_manual, ids.play_cb_commands).await;
+    assert_eq!(next_event(&mut ev).await, "a:closed:ManualPlayer");
+
+    // Two fallback players join `a`.
+    let mut c1 = limbo_client_join(addr, "FallbackOne").await;
+    assert_eq!(next_event(&mut ev).await, "a:login:FallbackOne");
+    let mut c2 = limbo_client_join(addr, "FallbackTwo").await;
+    assert_eq!(next_event(&mut ev).await, "a:login:FallbackTwo");
+
+    // Crash `a` -> FallbackOne and FallbackTwo enter fallback limbo.
+    a_online.send(false).unwrap();
+    for c in [&mut c1, &mut c2] {
+        let _pos = read_until(c, ids.play_cb_position).await;
+        expect(c, ids.play_cb_abilities).await;
+        expect(c, ids.play_cb_commands).await;
+    }
+
+    ping::ping_all(&proxy).await;
+    assert!(proxy.status("a").unwrap().is_offline());
+
+    // Recover `a` and trigger ping.
+    a_online.send(true).unwrap();
+    ping::ping_all(&proxy).await;
+
+    let t1 = tokio::spawn(async move {
+        drain_client_to_reconnected_backend(&mut c1, &ids).await;
+        c1
+    });
+    let t2 = tokio::spawn(async move {
+        drain_client_to_reconnected_backend(&mut c2, &ids).await;
+        c2
+    });
+
+    let first_ev = next_event(&mut ev).await;
+    let t_first = std::time::Instant::now();
+    let second_ev = next_event(&mut ev).await;
+    let gap = t_first.elapsed();
+
+    assert_eq!(first_ev, "a:login:FallbackOne");
+    assert_eq!(second_ev, "a:login:FallbackTwo");
+    assert!(
+        gap >= Duration::from_millis(80),
+        "expected stagger between reconnects, got {gap:?}"
+    );
+
+    let (_c1, _c2) = (t1.await.unwrap(), t2.await.unwrap());
+
+    // ManualPlayer must remain in limbo and not be reconnected.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(ev.try_recv().is_err(), "manual limbo player was reconnected");
+    let p_manual = proxy.call(
+        "test",
+        &serde_json::json!({"op": "player", "name": "ManualPlayer"}),
+    );
+    assert_eq!(p_manual["server"], "limbo");
+}
+
+#[tokio::test]
+async fn limbo_auto_reconnect_disabled_by_config() {
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let (a_addr, a_online) = controllable_limbo_backend("a", ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            limbo: crate::limbo::LimboConfig {
+                enabled: true,
+                fallback: true,
+                probe: false,
+                reconnect: false,
+                reconnect_delay_ms: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &[("a", a_addr)],
+    )
+    .await;
+    proxy.bind_self();
+    ping::ping_all(&proxy).await;
+
+    let ids = crate::versions::ids(PROTO).unwrap();
+    let mut c = limbo_client_join(addr, "StayInLimbo").await;
+    assert_eq!(next_event(&mut ev).await, "a:login:StayInLimbo");
+
+    a_online.send(false).unwrap();
+    let _pos = read_until(&mut c, ids.play_cb_position).await;
+    expect(&mut c, ids.play_cb_abilities).await;
+    expect(&mut c, ids.play_cb_commands).await;
+
+    ping::ping_all(&proxy).await;
+    a_online.send(true).unwrap();
+    ping::ping_all(&proxy).await;
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(ev.try_recv().is_err());
+    let p = proxy.call(
+        "test",
+        &serde_json::json!({"op": "player", "name": "StayInLimbo"}),
+    );
+    assert_eq!(p["server"], "limbo");
 }

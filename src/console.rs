@@ -131,6 +131,7 @@ fn cmd_servers(proxy: &Proxy) -> Vec<String> {
                 players,
                 max,
                 ping_ms,
+                ..
             }) => format!("online, {players}/{max} players, {ping_ms} ms"),
             Some(ping::Status::Offline(reason)) => format!("offline: {reason}"),
             None => "not checked yet".to_string(),

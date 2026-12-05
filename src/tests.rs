@@ -48,6 +48,16 @@ async fn expect(conn: &mut Conn, id: i32) -> Packet {
     p
 }
 
+/// Reads until a packet with `id` arrives, skipping others (5 s per read).
+async fn read_until(conn: &mut Conn, id: i32) -> Packet {
+    loop {
+        let p = read(conn).await;
+        if p.id == id {
+            return p;
+        }
+    }
+}
+
 fn contains(hay: &[u8], needle: &str) -> bool {
     hay.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
@@ -3854,6 +3864,64 @@ async fn plugins_1_4_gui_open_set_click_resync_close_and_replaced() {
     let switch_ev: serde_json::Value =
         serde_json::from_str(&switch_raw.as_str().unwrap().replace('\'', "\"")).unwrap();
     assert_eq!(switch_ev["reason"], "switch");
+}
+
+#[tokio::test]
+async fn plugins_1_4_gui_closed_on_client_when_switching_servers() {
+    use crate::plugins::Host;
+
+    let proto = 774;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, _ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx.clone()).await;
+    let b = fake_backend_proto("b", proto, ev_tx).await;
+    let (addr, proxy, _dir) = start_proxy_with(ProxyOpts::default(), &[("a", a), ("b", b)]).await;
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes(
+            "01_owner.wasm",
+            &wat_gui_recorder_plugin("owner"),
+            proxy.as_ref(),
+        )
+        .unwrap();
+    proxy.set_plugins(plugins);
+    let mut c = join_proto(addr, "Tester", proto).await;
+
+    // A click in a proxy window nobody owns (left over on the client) is closed instead of ignored.
+    let mut w = Writer::new();
+    crate::gui::write_window_id(&mut w, proto, 127);
+    w.varint(0)
+        .bytes(&11i16.to_be_bytes())
+        .bytes(&[0])
+        .varint(0)
+        .varint(0)
+        .bytes(&[0]);
+    c.send(&w.packet(ids.play_sb_container_click))
+        .await
+        .unwrap();
+    let close = expect(&mut c, ids.play_cb_container_close).await;
+    assert_eq!(close.reader().varint().unwrap(), 127);
+
+    let ok = proxy.call(
+        "owner",
+        &serde_json::json!({"op": "gui_open", "player": "Tester", "id": "main",
+            "title": "&8Servers", "rows": 3, "items": [{"slot": 11, "item": "compass"}]}),
+    );
+    assert_eq!(ok, serde_json::json!({"ok": true}));
+    expect(&mut c, ids.play_cb_open_screen).await;
+    expect(&mut c, ids.play_cb_container_content).await;
+
+    // What a server selector does on a click: switch first, then close its menu.
+    proxy.call(
+        "owner",
+        &serde_json::json!({"op": "send", "player": "Tester", "server": "b"}),
+    );
+    proxy.call(
+        "owner",
+        &serde_json::json!({"op": "gui_close", "player": "Tester", "id": "main"}),
+    );
+    let close = read_until(&mut c, ids.play_cb_container_close).await;
+    assert_eq!(close.reader().varint().unwrap(), 127);
 }
 
 #[tokio::test]

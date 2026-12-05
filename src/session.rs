@@ -3442,8 +3442,18 @@ impl Session<'_> {
         }
     }
 
-    fn clear_gui_on_switch(&mut self) {
-        self.backend_window = None;
+    /// Forgets open windows when the player changes servers. `client_in_play` is true when the
+    /// client stays in the play state (a seamless switch), so screens are not closed for it:
+    /// close them, or the client keeps a window nobody handles any more.
+    async fn clear_gui_on_switch(&mut self, client_in_play: bool) -> Result<()> {
+        let backend_window = self.backend_window.take();
+        if client_in_play {
+            let proxy_open = self.open_menu.is_some().then_some(gui::PROXY_WINDOW_ID);
+            for wid in [proxy_open, backend_window].into_iter().flatten() {
+                let pkt = gui::encode_cb_container_close(&self.ids, self.player.protocol, wid);
+                self.send_client(&pkt).await?;
+            }
+        }
         if let Some(menu) = self.open_menu.take() {
             self.clear_proxy_open_gui(menu.seq);
             self.proxy.plugins().dispatch_to(
@@ -3456,6 +3466,7 @@ impl Session<'_> {
                 self.proxy,
             );
         }
+        Ok(())
     }
 
     fn handle_player_gui_close(&mut self) {
@@ -3475,7 +3486,13 @@ impl Session<'_> {
 
     async fn handle_gui_click(&mut self, click: gui::ParsedClick) -> Result<()> {
         let Some(menu) = self.open_menu.as_mut() else {
-            return Ok(());
+            // A proxy window the client still shows but no plugin owns: close it.
+            let pkt = gui::encode_cb_container_close(
+                &self.ids,
+                self.player.protocol,
+                gui::PROXY_WINDOW_ID,
+            );
+            return self.send_client(&pkt).await;
         };
         let rows = menu.rows;
         let max_slots = i16::from(rows) * 9;
@@ -3635,7 +3652,8 @@ impl Session<'_> {
                     self.config_hash = Sha256::new();
                     self.world.reset();
                     self.keepalives.clear();
-                    self.clear_gui_on_switch();
+                    // The client left play: it closes its screens itself.
+                    self.clear_gui_on_switch(false).await?;
                 } else if p.id == ids.play_sb_keepalive {
                     if let Ok(id) = p.reader().i64()
                         && let Some(pos) = self.keepalives.iter().position(|(k, _)| *k == id)
@@ -4162,7 +4180,8 @@ impl Session<'_> {
         self.can_receive_chat = false;
         self.pending_swap_metric = false;
         self.keepalives.clear();
-        self.clear_gui_on_switch();
+        let client_in_play = self.state == State::Play;
+        self.clear_gui_on_switch(client_in_play).await?;
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
             self.send_client(&p).await?;
         }

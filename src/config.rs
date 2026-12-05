@@ -297,6 +297,13 @@ max_teleport_distance = 4.0
 blink = true
 timer = true
 max_packets_per_sec = 26
+high_jump = true
+step = true
+spider = true
+reach = true
+max_reach = 3.4
+killaura = true
+hitboxes = true
 "#
     )
 }

@@ -314,7 +314,7 @@ async fn anticheat_fly_nofall_kicked_and_allow_flying_exempt() {
     // Wait past the 3-second join grace period.
     tokio::time::sleep(Duration::from_millis(3200)).await;
 
-    // 1. Flyer hovers in mid-air -> kicked for fly.
+    // 1. Flyer hovers in mid-air after a normal takeoff -> kicked for fly.
     flyer
         .send(&move_pos_packet(&ids, 0.0, 64.0, 0.0, true))
         .await
@@ -322,7 +322,7 @@ async fn anticheat_fly_nofall_kicked_and_allow_flying_exempt() {
     for i in 1..=22 {
         tokio::time::sleep(Duration::from_millis(55)).await;
         if flyer
-            .send(&move_pos_packet(&ids, i as f64 * 0.1, 65.0, 0.0, false))
+            .send(&move_pos_packet(&ids, i as f64 * 0.1, 64.42, 0.0, false))
             .await
             .is_err()
         {
@@ -595,4 +595,267 @@ async fn anticheat_setback_drops_cheated_move_and_absorbs_teleport_confirm() {
 
     let rendered = proxy.metrics.render(proxy.as_ref());
     assert!(rendered.contains(r#"sweep_anticheat_flags_total{check="clicktp"} 1"#));
+}
+
+fn spawn_entity_packet(ids: &versions::Ids, entity_id: i32, x: f64, y: f64, z: f64) -> Packet {
+    let mut w = Writer::new();
+    w.varint(entity_id)
+        .bytes(&[0u8; 16])
+        .varint(128)
+        .bytes(&x.to_be_bytes())
+        .bytes(&y.to_be_bytes())
+        .bytes(&z.to_be_bytes())
+        .bytes(&[0u8; 3])
+        .varint(0)
+        .bytes(&[0u8; 6]);
+    w.packet(ids.play_cb_spawn_entity)
+}
+
+fn rel_entity_move_packet(
+    ids: &versions::Ids,
+    entity_id: i32,
+    dx: i16,
+    dy: i16,
+    dz: i16,
+) -> Packet {
+    let mut w = Writer::new();
+    w.varint(entity_id)
+        .bytes(&dx.to_be_bytes())
+        .bytes(&dy.to_be_bytes())
+        .bytes(&dz.to_be_bytes())
+        .bool(true);
+    w.packet(ids.play_cb_rel_entity_move)
+}
+
+fn interact_attack_packet(ids: &versions::Ids, entity_id: i32) -> Packet {
+    let mut w = Writer::new();
+    w.varint(entity_id).varint(1).bool(false);
+    w.packet(ids.play_sb_interact)
+}
+
+/// Fake backend that spawns an entity, moves it on chat command `"move-far"`, and records received Play packets.
+async fn combat_backend(tx: mpsc::UnboundedSender<Packet>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = combat_backend_conn(s, tx).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn combat_backend_conn(
+    s: TcpStream,
+    tx: mpsc::UnboundedSender<Packet>,
+) -> anyhow::Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let mut c = Conn::new(s);
+    let _hs = c.read().await?;
+    let _start = c.read().await?;
+
+    let mut w = Writer::new();
+    w.varint(16);
+    c.send(&w.packet(0x03)).await?;
+    c.set_compression(16);
+
+    let mut w = Writer::new();
+    w.varint(7).string("velocity:player_info").bytes(&[4]);
+    c.send(&w.packet(0x04)).await?;
+    let resp = c.read().await?;
+    let mut r = resp.reader();
+    let _ = r.varint()?;
+    let _ = r.bytes(1)?;
+    let (sig, payload) = r.remaining().split_at(32);
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(payload);
+    mac.verify_slice(sig).unwrap();
+
+    c.send(&Packet::new(0x02, vec![])).await?;
+    assert_eq!(c.read().await?.id, 0x03);
+
+    // Config phase
+    let mut w = Writer::new();
+    w.string("sweep:server").bytes(b"lobby");
+    c.send(&w.packet(0x01)).await?;
+    c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+        .await?;
+    loop {
+        let p = c.read().await?;
+        if p.id == 0x00 {
+            break;
+        }
+    }
+    c.send(&Packet::new(0x03, vec![])).await?;
+    loop {
+        if c.read().await?.id == 0x03 {
+            break;
+        }
+    }
+
+    let ids = versions::ids(PROTO).unwrap();
+    let mut w = Writer::new();
+    w.bytes(
+        &crate::component::Text::new()
+            .push("welcome to lobby", "white")
+            .encode(PROTO),
+    )
+    .bytes(&[0]);
+    c.send(&w.packet(ids.play_cb_system_chat)).await?;
+
+    let mut w = Writer::new();
+    w.varint(2)
+        .bytes(&[0x00])
+        .varint(1)
+        .varint(1)
+        .bytes(&[0x05])
+        .varint(0)
+        .string("spawn")
+        .varint(0);
+    c.send(&w.packet(ids.play_cb_commands)).await?;
+
+    let mut w = Writer::new();
+    w.bytes(&42i32.to_be_bytes())
+        .bool(false)
+        .varint(1)
+        .string("minecraft:overworld")
+        .varint(20)
+        .varint(10)
+        .varint(10)
+        .bool(false)
+        .bool(true)
+        .bool(false)
+        .varint(0)
+        .string("minecraft:overworld")
+        .bytes(&0i64.to_be_bytes())
+        .bytes(&[0u8]);
+    c.send(&w.packet(ids.play_cb_login)).await?;
+
+    // Spawn entity 100 at (0.0, 64.0, 2.3), then move it +0.5 on Z -> (0.0, 64.0, 2.8).
+    // Minimum eye-to-AABB distance is 1.7 (> 1.5 for back-attack, <= 3.4 for reach).
+    c.send(&spawn_entity_packet(&ids, 100, 0.0, 64.0, 2.3))
+        .await?;
+    c.send(&rel_entity_move_packet(&ids, 100, 0, 0, 2048))
+        .await?;
+
+    // Spawn entity 200 far away at (0.0, 64.0, 6.0) for reach check.
+    c.send(&spawn_entity_packet(&ids, 200, 0.0, 64.0, 6.0))
+        .await?;
+
+    loop {
+        let p = c.read().await?;
+        let _ = tx.send(p.clone());
+        if p.id == ids.play_sb_chat {
+            let mut r = p.reader();
+            let msg = r.string(256).unwrap_or_default();
+            let mut w = Writer::new();
+            w.string(&format!("echo:{msg}")).bool(false);
+            c.send(&w.packet(ids.play_cb_system_chat)).await?;
+        }
+    }
+}
+
+#[tokio::test]
+async fn anticheat_combat_reach_killaura_hitboxes_drops_attacks_and_flags() {
+    let (pkt_tx, mut pkt_rx) = mpsc::unbounded_channel();
+    let lobby = combat_backend(pkt_tx).await;
+    let ac_cfg = AntiCheatConfig {
+        enabled: true,
+        action: "alert".into(),
+        ..Default::default()
+    };
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            anticheat: ac_cfg,
+            ..Default::default()
+        },
+        &[("lobby", lobby)],
+    )
+    .await;
+
+    let ids = versions::ids(PROTO).unwrap();
+    let (mut player, _) = join_as(addr, "CombatCheater", "localhost", None).await;
+
+    // Drain initial entity spawns from backend so we know proxy has observed them.
+    let _ = read_until(&mut player, ids.play_cb_spawn_entity).await;
+    let _ = read_until(&mut player, ids.play_cb_rel_entity_move).await;
+    let _ = read_until(&mut player, ids.play_cb_spawn_entity).await;
+
+    // 1. Valid position facing +Z (yaw = 0, pitch = 0) -> valid attack on entity 100 reaches backend.
+    player
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 0.0, 0.0, true))
+        .await
+        .unwrap();
+    player
+        .send(&interact_attack_packet(&ids, 100))
+        .await
+        .unwrap();
+
+    // 2. Reach attack on entity 200 (at z = 6.0) -> must be dropped and flag "reach".
+    player
+        .send(&interact_attack_packet(&ids, 200))
+        .await
+        .unwrap();
+
+    // 3. Turn 45 deg off-axis (yaw = 45 looks toward -X/+Z, misses entity 100 at x=0, z=2.5) -> flag "hitboxes" & drop.
+    player
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 45.0, 0.0, true))
+        .await
+        .unwrap();
+    player
+        .send(&interact_attack_packet(&ids, 100))
+        .await
+        .unwrap();
+
+    // 4. Turn 180 deg (yaw = 180 looks toward -Z, entity 100 is behind back) -> flag "killaura" & drop.
+    player
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 180.0, 0.0, true))
+        .await
+        .unwrap();
+    player
+        .send(&interact_attack_packet(&ids, 100))
+        .await
+        .unwrap();
+
+    // Synchronization barrier: chat echo confirms all prior packets were processed.
+    let mut w = Writer::new();
+    w.string("combat-sync");
+    player.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    let echo = read_until(&mut player, ids.play_cb_system_chat).await;
+    assert!(contains(&echo.data, "echo:combat-sync"));
+
+    // Verify backend received ONLY the 1 valid attack on entity 100 (none of the 3 cheated attacks).
+    let mut received_attacks = Vec::new();
+    while let Ok(p) = pkt_rx.try_recv() {
+        if p.id == ids.play_sb_interact
+            && let Some(eid) = anticheat::parse_sb_interact_attack(&p.data, PROTO)
+        {
+            received_attacks.push(eid);
+        }
+    }
+    assert_eq!(
+        received_attacks,
+        vec![100],
+        "only the 1 legitimate attack should reach the backend; cheated reach/hitboxes/killaura attacks must be dropped"
+    );
+
+    let rendered = proxy.metrics.render(proxy.as_ref());
+    assert!(
+        rendered.contains(r#"sweep_anticheat_flags_total{check="reach"} 1"#),
+        "expected reach flag in metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains(r#"sweep_anticheat_flags_total{check="hitboxes"} 1"#),
+        "expected hitboxes flag in metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains(r#"sweep_anticheat_flags_total{check="killaura"} 1"#),
+        "expected killaura flag in metrics: {rendered}"
+    );
 }

@@ -167,6 +167,13 @@ max_teleport_distance = 4.0
 blink = true
 timer = true
 max_packets_per_sec = 26
+high_jump = true
+step = true
+spider = true
+reach = true
+max_reach = 3.4
+killaura = true
+hitboxes = true
 ```
 
 ## Top-Level Options
@@ -292,7 +299,7 @@ Configures Sweep's integrated, lightweight proxy-level anti-cheat. Hot-reloadabl
 | --- | --- | --- |
 | `enabled` | `false` | Enable proxy-level anti-cheat checks. |
 | `action` | `"alert"` | Action when a player reaches `vl_kick`: `"alert"` (log and notify staff only) or `"kick"` (disconnect with `kick_message`). |
-| `setback` | `true` | Rubberband players back to their last valid position via a synthesized `play_cb_position` packet and drop cheated movement packets on `fly`, `speed`, `clicktp`, `blink`, and `timer` violations. |
+| `setback` | `true` | Rubberband players back to their last valid position via a synthesized `play_cb_position` packet and drop cheated movement packets on `fly`, `speed`, `clicktp`, `blink`, `timer`, `highjump`, `step`, and `spider` violations. |
 | `kick_message` | `"&cKicked for unfair advantage (<check>)"` | Disconnect message used when `action = "kick"`. Supports `&` color codes and `<check>`. |
 | `vl_kick` | `15` | Violation level threshold before kicking when `action = "kick"`. |
 | `vl_decay_secs` | `60` | Seconds between decaying 1 violation level (`0` disables decay). |
@@ -309,3 +316,10 @@ Configures Sweep's integrated, lightweight proxy-level anti-cheat. Hot-reloadabl
 | `blink` | `true` | Flag Blink (withholding movement packets for `>= 600ms` then bursting position updates). |
 | `timer` | `true` | Flag Timer hacks and Blink packet flushes using a Grim-style 50ms balance clock with `TimerLimit` drift clamping. |
 | `max_packets_per_sec` | `26` | Legacy config option retained for backward compatibility. |
+| `high_jump` | `true` | Flag impossible jump takeoff velocity (`dy > 0.65`) or mid-air height exceeding Jump Boost II (`> 2.65` blocks) outside grace/flight. |
+| `step` | `true` | Flag instant ground-to-ground vertical steps exceeding vanilla step height (`> 0.62` blocks) outside grace/flight. |
+| `spider` | `true` | Flag sustained straight-up wall climbing faster than vanilla ladders/vines outside grace/flight. |
+| `reach` | `true` | Drop and flag melee attacks exceeding `max_reach` blocks across lag-compensated entity positions (creative mode exempt). |
+| `max_reach` | `3.4` | Maximum allowed eye-to-hitbox melee attack reach in blocks. |
+| `killaura` | `true` | Drop and flag multi-target aura (`>= 3` distinct entities attacked within `100ms`) and back-attacks clearly behind the player's look direction. |
+| `hitboxes` | `true` | Drop and flag melee attacks whose look ray misses the target entity's generously expanded hitbox across recent positions. |

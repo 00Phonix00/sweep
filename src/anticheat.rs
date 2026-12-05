@@ -1,10 +1,11 @@
 //! Integrated, lightweight proxy-level anti-cheat.
 //!
-//! Inspects player movement and server state packets in Play to detect blatant
-//! movement anomalies (`bad_packets`, `fly`, `nofall`, `speed`, `timer`) with
+//! Inspects player movement, combat, and server state packets in Play to detect
+//! blatant anomalies (`bad_packets`, `fly`, `nofall`, `speed`, `clicktp`, `blink`,
+//! `timer`, `highjump`, `step`, `spider`, `reach`, `killaura`, `hitboxes`) with
 //! zero overhead when disabled, bypassed, or skipped for Bedrock players.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -21,6 +22,10 @@ const TIMER_TICK_MS: f64 = 50.0;
 const TIMER_DRIFT_MS: f64 = 120.0;
 const TIMER_THRESHOLD_MS: f64 = 120.0;
 const MAX_PENDING_SETBACKS: usize = 32;
+const MAX_TRACKED_ENTITIES: usize = 2048;
+const ENTITY_POS_HISTORY: usize = 4;
+const KILLAURA_WINDOW: Duration = Duration::from_millis(100);
+const MAX_RECENT_ATTACKS: usize = 32;
 
 /// Starting teleport ID for Sweep-synthesized anti-cheat setback packets.
 pub const SETBACK_TELEPORT_ID_BASE: i32 = 0x4000_0000;
@@ -67,6 +72,20 @@ pub struct AntiCheatConfig {
     pub timer: bool,
     /// Maximum allowed movement packets within a 1-second sliding window.
     pub max_packets_per_sec: u32,
+    /// Detect impossible jump takeoff velocity or mid-air jump height exceeding Jump Boost II.
+    pub high_jump: bool,
+    /// Detect instant ground-to-ground vertical steps exceeding vanilla step height (`0.62` blocks).
+    pub step: bool,
+    /// Detect sustained straight-up wall climbing faster than vanilla ladders/vines.
+    pub spider: bool,
+    /// Detect melee attacks exceeding `max_reach` blocks (creative mode exempt).
+    pub reach: bool,
+    /// Maximum allowed eye-to-hitbox attack reach in blocks.
+    pub max_reach: f64,
+    /// Detect multi-target aura (>= 3 distinct entities in 100ms) and back-attacks.
+    pub killaura: bool,
+    /// Detect attacks whose look ray misses the target entity's generously expanded hitbox.
+    pub hitboxes: bool,
 }
 
 impl Default for AntiCheatConfig {
@@ -91,6 +110,13 @@ impl Default for AntiCheatConfig {
             blink: true,
             timer: true,
             max_packets_per_sec: 26,
+            high_jump: true,
+            step: true,
+            spider: true,
+            reach: true,
+            max_reach: 3.4,
+            killaura: true,
+            hitboxes: true,
         }
     }
 }
@@ -114,6 +140,9 @@ impl AntiCheatConfig {
         }
         if self.max_packets_per_sec == 0 {
             bail!("anticheat.max_packets_per_sec must be at least 1");
+        }
+        if !self.max_reach.is_finite() || self.max_reach <= 0.0 {
+            bail!("anticheat.max_reach must be a positive finite number");
         }
         Ok(())
     }
@@ -372,6 +401,192 @@ pub fn parse_cb_respawn_gamemode(data: &[u8], protocol: i32) -> Option<u8> {
     Some(r.bytes(1).ok()?[0])
 }
 
+/// Parses `(entity_id, x, y, z)` from `play_cb_spawn_entity`.
+pub fn parse_cb_spawn_entity(data: &[u8]) -> Option<(i32, f64, f64, f64)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let _uuid = r.bytes(16).ok()?;
+    let _entity_type = r.varint().ok()?;
+    let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
+    Some((entity_id, x, y, z))
+}
+
+/// Parses `(entity_id, dx, dy, dz)` in blocks from `play_cb_rel_entity_move` or `play_cb_entity_move_look`.
+pub fn parse_cb_entity_rel_move(data: &[u8]) -> Option<(i32, f64, f64, f64)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let dx = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+    let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+    let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+    Some((entity_id, dx, dy, dz))
+}
+
+/// Parses `(entity_id, pos)` from `play_cb_entity_teleport` across 1.20.2–1.21.1 and 1.21.2+ layouts.
+pub fn parse_cb_entity_teleport(data: &[u8], protocol: i32) -> Option<(i32, ServerPosition)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
+    if protocol < p::V1_21_2 {
+        Some((
+            entity_id,
+            ServerPosition {
+                x,
+                y,
+                z,
+                rel_x: false,
+                rel_y: false,
+                rel_z: false,
+            },
+        ))
+    } else {
+        let _vx = r.bytes(8).ok()?;
+        let _vy = r.bytes(8).ok()?;
+        let _vz = r.bytes(8).ok()?;
+        let _yaw = r.bytes(4).ok()?;
+        let _pitch = r.bytes(4).ok()?;
+        let flags = u32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?);
+        Some((
+            entity_id,
+            ServerPosition {
+                x,
+                y,
+                z,
+                rel_x: (flags & 0x01) != 0,
+                rel_y: (flags & 0x02) != 0,
+                rel_z: (flags & 0x04) != 0,
+            },
+        ))
+    }
+}
+
+/// Parses `(entity_id, x, y, z)` from 1.21.2+ `play_cb_entity_position_sync`.
+pub fn parse_cb_entity_position_sync(data: &[u8]) -> Option<(i32, f64, f64, f64)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
+    Some((entity_id, x, y, z))
+}
+
+/// Parses entity IDs from `play_cb_remove_entities`.
+pub fn parse_cb_remove_entities(data: &[u8]) -> Option<Vec<i32>> {
+    let mut r = Reader::new(data);
+    let count = r.varint().ok()?;
+    if !(0..=65536).contains(&count) {
+        return None;
+    }
+    let mut ids = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        ids.push(r.varint().ok()?);
+    }
+    Some(ids)
+}
+
+/// Parses the target `entity_id` from a pre-26.1 `play_sb_interact` packet when `action == 1` (Attack).
+pub fn parse_sb_interact_attack(data: &[u8], protocol: i32) -> Option<i32> {
+    if protocol >= p::V26_1 {
+        return None;
+    }
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let action = r.varint().ok()?;
+    (action == 1).then_some(entity_id)
+}
+
+/// Parses the target `entity_id` from a 26.1+ `play_sb_attack` packet.
+pub fn parse_sb_attack(data: &[u8]) -> Option<i32> {
+    Reader::new(data).varint().ok()
+}
+
+#[derive(Debug, Clone)]
+struct EntityTrack {
+    positions: VecDeque<(f64, f64, f64)>,
+}
+
+impl EntityTrack {
+    fn new(x: f64, y: f64, z: f64) -> Self {
+        let mut positions = VecDeque::with_capacity(ENTITY_POS_HISTORY);
+        positions.push_back((x, y, z));
+        Self { positions }
+    }
+
+    fn current(&self) -> (f64, f64, f64) {
+        *self.positions.back().unwrap_or(&(0.0, 0.0, 0.0))
+    }
+
+    fn push(&mut self, x: f64, y: f64, z: f64) {
+        if self.positions.len() >= ENTITY_POS_HISTORY {
+            self.positions.pop_front();
+        }
+        self.positions.push_back((x, y, z));
+    }
+}
+
+fn look_vector(yaw_deg: f32, pitch_deg: f32) -> (f64, f64, f64) {
+    let yaw = (yaw_deg as f64).to_radians();
+    let pitch = (pitch_deg as f64).to_radians();
+    let cos_p = pitch.cos();
+    (-yaw.sin() * cos_p, -pitch.sin(), yaw.cos() * cos_p)
+}
+
+fn point_to_aabb_dist(p: (f64, f64, f64), min: (f64, f64, f64), max: (f64, f64, f64)) -> f64 {
+    let cx = p.0.clamp(min.0, max.0);
+    let cy = p.1.clamp(min.1, max.1);
+    let cz = p.2.clamp(min.2, max.2);
+    let dx = p.0 - cx;
+    let dy = p.1 - cy;
+    let dz = p.2 - cz;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn ray_intersects_aabb(
+    origin: (f64, f64, f64),
+    dir: (f64, f64, f64),
+    min: (f64, f64, f64),
+    max: (f64, f64, f64),
+) -> bool {
+    let mut tmin = 0.0_f64;
+    let mut tmax = f64::INFINITY;
+    for (o, d, bmin, bmax) in [
+        (origin.0, dir.0, min.0, max.0),
+        (origin.1, dir.1, min.1, max.1),
+        (origin.2, dir.2, min.2, max.2),
+    ] {
+        if d.abs() < 1e-12 {
+            if o < bmin || o > bmax {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (bmin - o) * inv;
+            let mut t2 = (bmax - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    tmax >= 0.0
+}
+
 /// Per-session anti-cheat state.
 pub struct AntiCheatState {
     entity_id: Option<i32>,
@@ -382,9 +597,11 @@ pub struct AntiCheatState {
     prev_dy: f64,
     prev_horiz: f64,
     air_ticks: u32,
+    air_launch_y: Option<f64>,
     hover_ticks: u32,
     gravity_violations: u32,
     air_speed_violations: u32,
+    spider_ticks: u32,
     nofall_ticks: u32,
     speed_ticks: u32,
     timer_balance_ms: f64,
@@ -399,6 +616,8 @@ pub struct AntiCheatState {
     pending_teleports: u32,
     next_setback_id: i32,
     pending_setback_ids: VecDeque<i32>,
+    entities: HashMap<i32, EntityTrack>,
+    recent_attacks: VecDeque<(Instant, i32)>,
     vl: u32,
     last_vl_decay: Instant,
 }
@@ -420,9 +639,11 @@ impl AntiCheatState {
             prev_dy: 0.0,
             prev_horiz: 0.0,
             air_ticks: 0,
+            air_launch_y: None,
             hover_ticks: 0,
             gravity_violations: 0,
             air_speed_violations: 0,
+            spider_ticks: 0,
             nofall_ticks: 0,
             speed_ticks: 0,
             timer_balance_ms: 0.0,
@@ -437,6 +658,8 @@ impl AntiCheatState {
             pending_teleports: 0,
             next_setback_id: SETBACK_TELEPORT_ID_BASE,
             pending_setback_ids: VecDeque::with_capacity(8),
+            entities: HashMap::new(),
+            recent_attacks: VecDeque::new(),
             vl: 0,
             last_vl_decay: now,
         }
@@ -458,9 +681,11 @@ impl AntiCheatState {
         self.prev_dy = 0.0;
         self.prev_horiz = 0.0;
         self.air_ticks = 0;
+        self.air_launch_y = None;
         self.hover_ticks = 0;
         self.gravity_violations = 0;
         self.air_speed_violations = 0;
+        self.spider_ticks = 0;
         self.nofall_ticks = 0;
         self.speed_ticks = 0;
         self.timer_balance_ms = 0.0;
@@ -471,6 +696,8 @@ impl AntiCheatState {
         self.blink_burst_dist = 0.0;
         self.pending_teleports = 0;
         self.pending_setback_ids.clear();
+        self.entities.clear();
+        self.recent_attacks.clear();
         self.grant_grace(now, JOIN_GRACE);
     }
 
@@ -498,9 +725,11 @@ impl AntiCheatState {
         self.flying_allowed = flying_allowed;
         if flying_allowed {
             self.air_ticks = 0;
+            self.air_launch_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
+            self.spider_ticks = 0;
             self.nofall_ticks = 0;
         }
     }
@@ -511,9 +740,11 @@ impl AntiCheatState {
         if matches!(gamemode, 1 | 3) {
             self.flying_allowed = true;
             self.air_ticks = 0;
+            self.air_launch_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
+            self.spider_ticks = 0;
             self.nofall_ticks = 0;
         } else {
             // Brief grace when leaving creative/spectator so a player mid-air can fall safely.
@@ -537,9 +768,11 @@ impl AntiCheatState {
         self.prev_dy = 0.0;
         self.prev_horiz = 0.0;
         self.air_ticks = 0;
+        self.air_launch_y = None;
         self.hover_ticks = 0;
         self.gravity_violations = 0;
         self.air_speed_violations = 0;
+        self.spider_ticks = 0;
         self.nofall_ticks = 0;
         self.pending_teleports = self.pending_teleports.saturating_add(1);
         self.grant_grace(now, TELEPORT_GRACE);
@@ -566,11 +799,201 @@ impl AntiCheatState {
         self.prev_dy = 0.0;
         self.prev_horiz = 0.0;
         self.air_ticks = 0;
+        self.air_launch_y = None;
         self.hover_ticks = 0;
         self.gravity_violations = 0;
         self.air_speed_violations = 0;
+        self.spider_ticks = 0;
         self.nofall_ticks = 0;
         self.grant_grace(now, VELOCITY_GRACE);
+    }
+
+    /// Tracks a newly spawned entity (`play_cb_spawn_entity`).
+    pub fn on_entity_spawn(&mut self, entity_id: i32, x: f64, y: f64, z: f64) {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return;
+        }
+        if !self.entities.contains_key(&entity_id) && self.entities.len() >= MAX_TRACKED_ENTITIES {
+            return;
+        }
+        self.entities.insert(entity_id, EntityTrack::new(x, y, z));
+    }
+
+    /// Updates a tracked entity's position via relative delta (`play_cb_rel_entity_move` / `play_cb_entity_move_look`).
+    pub fn on_entity_rel_move(&mut self, entity_id: i32, dx: f64, dy: f64, dz: f64) {
+        if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+            return;
+        }
+        if let Some(track) = self.entities.get_mut(&entity_id) {
+            let (cx, cy, cz) = track.current();
+            track.push(cx + dx, cy + dy, cz + dz);
+        }
+    }
+
+    /// Updates a tracked entity's position via teleport (`play_cb_entity_teleport`).
+    pub fn on_entity_teleport(&mut self, entity_id: i32, pos: ServerPosition) {
+        if let Some(track) = self.entities.get_mut(&entity_id) {
+            let (cx, cy, cz) = track.current();
+            let nx = if pos.rel_x { cx + pos.x } else { pos.x };
+            let ny = if pos.rel_y { cy + pos.y } else { pos.y };
+            let nz = if pos.rel_z { cz + pos.z } else { pos.z };
+            if nx.is_finite() && ny.is_finite() && nz.is_finite() {
+                track.push(nx, ny, nz);
+            }
+        } else if !pos.rel_x
+            && !pos.rel_y
+            && !pos.rel_z
+            && pos.x.is_finite()
+            && pos.y.is_finite()
+            && pos.z.is_finite()
+            && self.entities.len() < MAX_TRACKED_ENTITIES
+        {
+            self.entities
+                .insert(entity_id, EntityTrack::new(pos.x, pos.y, pos.z));
+        }
+    }
+
+    /// Updates a tracked entity's absolute position (`play_cb_entity_position_sync`).
+    pub fn on_entity_position_sync(&mut self, entity_id: i32, x: f64, y: f64, z: f64) {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return;
+        }
+        if let Some(track) = self.entities.get_mut(&entity_id) {
+            track.push(x, y, z);
+        } else if self.entities.len() < MAX_TRACKED_ENTITIES {
+            self.entities.insert(entity_id, EntityTrack::new(x, y, z));
+        }
+    }
+
+    /// Removes despawned entities (`play_cb_remove_entities`).
+    pub fn on_entities_remove(&mut self, entity_ids: &[i32]) {
+        for &eid in entity_ids {
+            self.entities.remove(&eid);
+        }
+    }
+
+    /// Evaluates a serverbound melee attack (`play_sb_interact` action 1 or 26.1+ `play_sb_attack`).
+    pub fn check_attack(
+        &mut self,
+        cfg: &AntiCheatConfig,
+        entity_id: i32,
+        now: Instant,
+    ) -> Option<Violation> {
+        self.decay_vl(cfg, now);
+        if !cfg.reach && !cfg.killaura && !cfg.hitboxes {
+            return None;
+        }
+        let (px, py, pz) = self.last_pos?;
+        let track = self.entities.get(&entity_id)?;
+
+        let eye = (px, py + 1.62, pz);
+        let look = look_vector(self.last_rot.0, self.last_rot.1);
+
+        let mut min_dist = f64::INFINITY;
+        for &(tx, ty, tz) in &track.positions {
+            let d = point_to_aabb_dist(
+                eye,
+                (tx - 0.6, ty, tz - 0.6),
+                (tx + 0.6, ty + 2.0, tz + 0.6),
+            );
+            if d < min_dist {
+                min_dist = d;
+            }
+        }
+
+        // 1. Reach check (creative mode exempt).
+        if cfg.reach && self.gamemode != 1 && min_dist > cfg.max_reach {
+            return Some(self.flag(
+                cfg,
+                "reach",
+                format!(
+                    "dist={min_dist:.2} max={:.2} entity={entity_id}",
+                    cfg.max_reach
+                ),
+                3,
+            ));
+        }
+
+        // 2. KillAura check: multi-target aura (>= 3 distinct entities in 100ms) + back-attack.
+        if cfg.killaura {
+            while let Some(&(t, _)) = self.recent_attacks.front() {
+                if now.saturating_duration_since(t) > KILLAURA_WINDOW {
+                    self.recent_attacks.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if self.recent_attacks.len() >= MAX_RECENT_ATTACKS {
+                self.recent_attacks.pop_front();
+            }
+            self.recent_attacks.push_back((now, entity_id));
+
+            let mut distinct_ids = [0i32; 3];
+            let mut distinct_count = 0usize;
+            for &(_, eid) in &self.recent_attacks {
+                if !distinct_ids[..distinct_count].contains(&eid) {
+                    if distinct_count < distinct_ids.len() {
+                        distinct_ids[distinct_count] = eid;
+                    }
+                    distinct_count += 1;
+                    if distinct_count >= 3 {
+                        break;
+                    }
+                }
+            }
+            if distinct_count >= 3 {
+                return Some(self.flag(
+                    cfg,
+                    "killaura",
+                    format!("multi-aura targets={distinct_count} in 100ms"),
+                    4,
+                ));
+            }
+
+            if min_dist > 1.5 {
+                let all_behind = track.positions.iter().all(|&(tx, ty, tz)| {
+                    let vx = tx - eye.0;
+                    let vy = (ty + 1.0) - eye.1;
+                    let vz = tz - eye.2;
+                    let len = (vx * vx + vy * vy + vz * vz).sqrt();
+                    if len <= 1e-6 {
+                        return false;
+                    }
+                    let dot = (look.0 * vx + look.1 * vy + look.2 * vz) / len;
+                    dot < -0.15
+                });
+                if all_behind {
+                    return Some(self.flag(
+                        cfg,
+                        "killaura",
+                        format!("back-attack dist={min_dist:.2} entity={entity_id}"),
+                        3,
+                    ));
+                }
+            }
+        }
+
+        // 3. Hitboxes check: look ray must intersect generously expanded AABB at some recent position.
+        if cfg.hitboxes && min_dist > 1.2 {
+            let ray_hits = track.positions.iter().any(|&(tx, ty, tz)| {
+                ray_intersects_aabb(
+                    eye,
+                    look,
+                    (tx - 0.75, ty - 0.35, tz - 0.75),
+                    (tx + 0.75, ty + 2.35, tz + 0.75),
+                )
+            });
+            if !ray_hits {
+                return Some(self.flag(
+                    cfg,
+                    "hitboxes",
+                    format!("ray miss dist={min_dist:.2} entity={entity_id}"),
+                    3,
+                ));
+            }
+        }
+
+        None
     }
 
     /// Evaluates a serverbound movement packet against the enabled checks.
@@ -675,11 +1098,14 @@ impl AntiCheatState {
                 self.air_ticks = 0;
                 self.hover_ticks = 0;
                 self.gravity_violations = 0;
+                self.spider_ticks = 0;
                 if in_grace || self.is_exempt_flight() {
+                    self.air_launch_y = None;
                     self.nofall_ticks = 0;
                 }
                 return None;
             }
+            self.spider_ticks = self.spider_ticks.saturating_sub(1);
             // Stationary mid-air hover (client sends MoveGround/MoveRot with on_ground = false).
             if cfg.fly {
                 self.air_ticks = self.air_ticks.saturating_add(1);
@@ -705,6 +1131,7 @@ impl AntiCheatState {
             self.last_pos = Some((x, y, z));
             self.last_valid_pos = Some((x, y, z));
             self.on_ground = mv.on_ground;
+            self.air_launch_y = mv.on_ground.then_some(y);
             self.last_move_at = Some(now);
             return None;
         };
@@ -717,9 +1144,11 @@ impl AntiCheatState {
             self.prev_dy = 0.0;
             self.prev_horiz = 0.0;
             self.air_ticks = 0;
+            self.air_launch_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
+            self.spider_ticks = 0;
             self.nofall_ticks = 0;
             self.speed_ticks = 0;
             self.last_move_at = Some(now);
@@ -841,11 +1270,64 @@ impl AntiCheatState {
 
         if mv.on_ground {
             self.air_ticks = 0;
+            self.air_launch_y = Some(y);
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
+            self.spider_ticks = 0;
         } else {
+            if prev_on_ground {
+                self.air_launch_y = Some(py);
+            }
             self.air_ticks = self.air_ticks.saturating_add(1);
+        }
+
+        // 3b. HighJump check: impossible takeoff velocity or mid-air height exceeding Jump Boost II.
+        if cfg.high_jump && !mv.on_ground {
+            if prev_on_ground && dy > 0.65 {
+                return Some(self.flag_movement(
+                    cfg,
+                    "highjump",
+                    format!("takeoff dy={dy:.3} max=0.65"),
+                    3,
+                ));
+            }
+            if dy > 0.0
+                && let Some(launch_y) = self.air_launch_y
+                && y - launch_y > 2.65
+            {
+                return Some(self.flag_movement(
+                    cfg,
+                    "highjump",
+                    format!("height={:.3} max=2.65", y - launch_y),
+                    3,
+                ));
+            }
+        }
+
+        // 3c. Step check: instant ground-to-ground vertical climb exceeding vanilla 0.6 step height.
+        if cfg.step && mv.on_ground && prev_on_ground && dy > 0.62 {
+            return Some(self.flag_movement(cfg, "step", format!("step dy={dy:.3} max=0.62"), 2));
+        }
+
+        // 3d. Spider check: sustained straight-up wall climb faster than vanilla ladders/vines (0.1176 b/tick).
+        if cfg.spider {
+            if !mv.on_ground && horiz < 0.15 && dy > 0.14 && dy < 0.45 {
+                self.spider_ticks = self.spider_ticks.saturating_add(1);
+                if self.spider_ticks >= 6 {
+                    return Some(self.flag_movement(
+                        cfg,
+                        "spider",
+                        format!(
+                            "wall climb dy={dy:.3} horiz={horiz:.3} ticks={}",
+                            self.spider_ticks
+                        ),
+                        2,
+                    ));
+                }
+            } else {
+                self.spider_ticks = self.spider_ticks.saturating_sub(1);
+            }
         }
 
         // 4. Speed check: single-tick spike, sustained high speed, and Grim-style horizontal air-drag prediction.
@@ -938,6 +1420,7 @@ impl AntiCheatState {
             && self.air_speed_violations == 0
             && self.hover_ticks == 0
             && self.speed_ticks == 0
+            && self.spider_ticks == 0
         {
             self.last_valid_pos = Some((x, y, z));
         }
@@ -1010,16 +1493,21 @@ impl AntiCheatState {
         let mut v = self.flag(cfg, check, detail, add_vl);
         if cfg.setback
             && !v.should_kick
-            && matches!(check, "fly" | "speed" | "clicktp" | "blink" | "timer")
+            && matches!(
+                check,
+                "fly" | "speed" | "clicktp" | "blink" | "timer" | "highjump" | "step" | "spider"
+            )
             && let Some((x, y, z)) = self.last_valid_pos
         {
             self.last_pos = Some((x, y, z));
             self.prev_dy = 0.0;
             self.prev_horiz = 0.0;
             self.air_ticks = 0;
+            self.air_launch_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
+            self.spider_ticks = 0;
             let teleport_id = self.next_setback_id;
             self.next_setback_id = if self.next_setback_id == i32::MAX {
                 SETBACK_TELEPORT_ID_BASE
@@ -1091,6 +1579,16 @@ mod tests {
         cfg.max_horizontal_speed = 1.25;
         cfg.max_packets_per_sec = 0;
         assert!(cfg.validate().is_err());
+
+        cfg.max_packets_per_sec = 26;
+        cfg.max_reach = 0.0;
+        assert!(cfg.validate().is_err());
+
+        cfg.max_reach = f64::NAN;
+        assert!(cfg.validate().is_err());
+
+        cfg.max_reach = 3.4;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -1140,11 +1638,11 @@ mod tests {
                 .is_none()
         );
 
-        // Hover airborne for 20 ticks -> should flag fly.
+        // Hover airborne for 20 ticks after a normal takeoff -> should flag fly.
         let mut flagged = false;
         for i in 1..=20 {
             t += Duration::from_millis(50);
-            if let Some(v) = ac.check_move(&cfg, pos_move(i as f64 * 0.2, 65.0, 0.0, false), t) {
+            if let Some(v) = ac.check_move(&cfg, pos_move(i as f64 * 0.2, 64.42, 0.0, false), t) {
                 assert_eq!(v.check, "fly");
                 flagged = true;
                 break;
@@ -1493,11 +1991,13 @@ mod tests {
         }
         assert!(flagged, "anti-kick slow-glide fly should flag fly");
 
-        // 3. Ground-spoofed vertical climb (on_ground = true, dy = 0.8)
+        // 3. Ground-spoofed vertical climb fallback to fly when step is disabled (on_ground = true, dy = 0.8)
+        let mut fly_only_cfg = enabled_cfg();
+        fly_only_cfg.step = false;
         let mut ac = AntiCheatState::new(base);
         assert!(
             ac.check_move(
-                &cfg,
+                &fly_only_cfg,
                 MovePacket {
                     pos: Some((0.0, 64.0, 0.0)),
                     rot: None,
@@ -1509,7 +2009,7 @@ mod tests {
         );
         let v = ac
             .check_move(
-                &cfg,
+                &fly_only_cfg,
                 MovePacket {
                     pos: Some((0.0, 64.8, 0.0)),
                     rot: None,
@@ -1517,7 +2017,7 @@ mod tests {
                 },
                 after_grace + Duration::from_millis(50),
             )
-            .expect("ground-spoofed climb should flag fly");
+            .expect("ground-spoofed climb should flag fly when step is disabled");
         assert_eq!(v.check, "fly");
     }
 
@@ -1856,5 +2356,409 @@ mod tests {
         // Duplicate or backend teleport ID is NOT absorbed (returns false).
         assert!(!ac.on_teleport_confirm(Some(sb.teleport_id), t));
         assert!(!ac.on_teleport_confirm(Some(1), t));
+    }
+
+    #[test]
+    fn highjump_takeoff_and_height_detection() {
+        let mut cfg = enabled_cfg();
+        cfg.action = "alert".into();
+        let base = Instant::now();
+        let mut t = after_join(base);
+
+        // 1. Impossible jump takeoff (dy = 0.85 > 0.65) flags highjump + setback.
+        let mut ac = AntiCheatState::new(base);
+        assert!(
+            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+                .is_none()
+        );
+        t += Duration::from_millis(50);
+        let v = ac
+            .check_move(&cfg, pos_move(0.0, 64.85, 0.0, false), t)
+            .expect("dy=0.85 takeoff should flag highjump");
+        assert_eq!(v.check, "highjump");
+        assert_eq!(v.vl, 3);
+        assert!(v.setback.is_some());
+
+        // 2. Jump Boost II takeoff (dy = 0.62) passes cleanly.
+        let mut ac_jb = AntiCheatState::new(base);
+        let mut tj = after_join(base);
+        assert!(
+            ac_jb
+                .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), tj)
+                .is_none()
+        );
+        tj += Duration::from_millis(50);
+        assert!(
+            ac_jb
+                .check_move(&cfg, pos_move(0.0, 64.62, 0.0, false), tj)
+                .is_none()
+        );
+
+        // 3. Mid-air height > 2.65 above launch_y flags highjump (isolate from fly/spider).
+        let mut hj_cfg = cfg.clone();
+        hj_cfg.fly = false;
+        hj_cfg.spider = false;
+        let mut ac_h = AntiCheatState::new(base);
+        let mut th = after_join(base);
+        assert!(
+            ac_h.check_move(&hj_cfg, pos_move(0.0, 64.0, 0.0, true), th)
+                .is_none()
+        );
+        let mut y = 64.0;
+        let mut flagged = false;
+        for _ in 0..8 {
+            th += Duration::from_millis(50);
+            y += 0.40;
+            if let Some(v) = ac_h.check_move(&hj_cfg, pos_move(0.0, y, 0.0, false), th) {
+                assert_eq!(v.check, "highjump");
+                assert!(v.setback.is_some());
+                flagged = true;
+                break;
+            }
+        }
+        assert!(flagged, "exceeding 2.65 blocks height should flag highjump");
+    }
+
+    #[test]
+    fn step_detection_and_vanilla_step_allowed() {
+        let mut cfg = enabled_cfg();
+        cfg.action = "alert".into();
+        let base = Instant::now();
+        let mut t = after_join(base);
+        let mut ac = AntiCheatState::new(base);
+
+        assert!(
+            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+                .is_none()
+        );
+        // Vanilla 0.5-block slab step passes.
+        t += Duration::from_millis(50);
+        assert!(
+            ac.check_move(&cfg, pos_move(0.2, 64.5, 0.0, true), t)
+                .is_none()
+        );
+        // Vanilla 0.6-block max step passes.
+        t += Duration::from_millis(50);
+        assert!(
+            ac.check_move(&cfg, pos_move(0.4, 65.1, 0.0, true), t)
+                .is_none()
+        );
+        // 0.75-block instant ground step flags "step" (+2 VL + setback).
+        t += Duration::from_millis(50);
+        let v = ac
+            .check_move(&cfg, pos_move(0.6, 65.85, 0.0, true), t)
+            .expect("dy=0.75 ground step should flag step");
+        assert_eq!(v.check, "step");
+        assert_eq!(v.vl, 2);
+        assert!(v.setback.is_some());
+    }
+
+    #[test]
+    fn spider_wall_climb_detected_and_vanilla_ladder_allowed() {
+        let mut cfg = enabled_cfg();
+        cfg.action = "alert".into();
+        let base = Instant::now();
+
+        // 1. Vanilla ladder climb (dy = 0.1176) never flags spider.
+        let mut ac_ladder = AntiCheatState::new(base);
+        let mut tl = after_join(base);
+        let mut yl = 64.0;
+        assert!(
+            ac_ladder
+                .check_move(&cfg, pos_move(0.0, yl, 0.0, true), tl)
+                .is_none()
+        );
+        // Disable fly here only to confirm spider itself never flags on 0.1176 ladder climb.
+        let mut ladder_cfg = cfg.clone();
+        ladder_cfg.fly = false;
+        for _ in 0..20 {
+            tl += Duration::from_millis(50);
+            yl += 0.1176;
+            assert!(
+                ac_ladder
+                    .check_move(&ladder_cfg, pos_move(0.0, yl, 0.0, false), tl)
+                    .is_none()
+            );
+        }
+
+        // 2. Spider wall climb (dy = 0.20, horiz = 0.0) flags spider on tick 6 with setback.
+        let mut ac = AntiCheatState::new(base);
+        let mut t = after_join(base);
+        let mut y = 64.0;
+        assert!(
+            ac.check_move(&cfg, pos_move(0.0, y, 0.0, true), t)
+                .is_none()
+        );
+        let mut flagged = false;
+        for _ in 0..8 {
+            t += Duration::from_millis(50);
+            y += 0.20;
+            if let Some(v) = ac.check_move(&cfg, pos_move(0.0, y, 0.0, false), t) {
+                assert_eq!(v.check, "spider");
+                assert_eq!(v.vl, 2);
+                assert!(v.setback.is_some());
+                flagged = true;
+                break;
+            }
+        }
+        assert!(
+            flagged,
+            "sustained 0.20 b/tick wall climb should flag spider"
+        );
+    }
+
+    #[test]
+    fn reach_detection_creative_exempt_and_lag_compensation() {
+        let mut cfg = enabled_cfg();
+        cfg.action = "alert".into();
+        let base = Instant::now();
+        let t = after_join(base);
+        let mut ac = AntiCheatState::new(base);
+
+        // Player at (0, 64, 0) facing +Z (yaw = 0, pitch = 0).
+        assert!(
+            ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: Some((0.0, 0.0)),
+                    on_ground: true,
+                },
+                t,
+            )
+            .is_none()
+        );
+
+        // Unknown entity skips cleanly.
+        assert!(ac.check_attack(&cfg, 999, t).is_none());
+
+        // Spawn entity 10 at (0, 64, 3.0) -> eye-to-AABB dist = 2.4 <= 3.4 -> valid hit.
+        ac.on_entity_spawn(10, 0.0, 64.0, 3.0);
+        assert!(ac.check_attack(&cfg, 10, t).is_none());
+
+        // Spawn entity 11 at (0, 64, 5.5) -> eye-to-AABB dist = 4.9 > 3.4 -> flags reach.
+        ac.on_entity_spawn(11, 0.0, 64.0, 5.5);
+        let v = ac
+            .check_attack(&cfg, 11, t)
+            .expect("4.9b attack should flag reach");
+        assert_eq!(v.check, "reach");
+        assert_eq!(v.vl, 3);
+        assert!(v.setback.is_none());
+
+        // Creative mode (gamemode = 1) is exempt from reach.
+        ac.on_gamemode(1, t);
+        assert!(ac.check_attack(&cfg, 11, t).is_none());
+        ac.on_gamemode(0, t);
+
+        // Lag compensation: entity 12 starts at z=3.0 (in range) then moves away to z=5.5,
+        // still within the last 4 positions -> valid hit!
+        let t_lag = t + Duration::from_millis(200);
+        ac.on_entity_spawn(12, 0.0, 64.0, 3.0);
+        ac.on_entity_rel_move(12, 0.0, 0.0, 1.5);
+        ac.on_entity_rel_move(12, 0.0, 0.0, 1.0);
+        assert!(
+            ac.check_attack(&cfg, 12, t_lag).is_none(),
+            "lag-compensated entity still has an in-range position in its last 4 positions"
+        );
+        // Push 2 more far moves so the initial z=3.0 drops out of the 4-position ring -> now flags reach.
+        ac.on_entity_rel_move(12, 0.0, 0.0, 0.5);
+        ac.on_entity_rel_move(12, 0.0, 0.0, 0.5);
+        let v = ac
+            .check_attack(&cfg, 12, t_lag + Duration::from_millis(50))
+            .expect("once all 4 positions are out of range, reach should flag");
+        assert_eq!(v.check, "reach");
+    }
+
+    #[test]
+    fn killaura_multi_aura_and_back_attack() {
+        let mut cfg = enabled_cfg();
+        cfg.action = "alert".into();
+        let base = Instant::now();
+        let t = after_join(base);
+
+        // 1. Multi-aura: attacking 3 distinct entities within 100ms flags killaura (+4 VL).
+        let mut ac = AntiCheatState::new(base);
+        assert!(
+            ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: Some((0.0, 0.0)),
+                    on_ground: true,
+                },
+                t,
+            )
+            .is_none()
+        );
+        ac.on_entity_spawn(1, 0.0, 64.0, 2.0);
+        ac.on_entity_spawn(2, 0.1, 64.0, 2.2);
+        ac.on_entity_spawn(3, -0.1, 64.0, 2.1);
+
+        assert!(ac.check_attack(&cfg, 1, t).is_none());
+        assert!(
+            ac.check_attack(&cfg, 2, t + Duration::from_millis(20))
+                .is_none()
+        );
+        let v = ac
+            .check_attack(&cfg, 3, t + Duration::from_millis(40))
+            .expect("3 distinct targets in 40ms should flag killaura");
+        assert_eq!(v.check, "killaura");
+        assert_eq!(v.vl, 4);
+        assert!(v.setback.is_none());
+
+        // 2. Back-attack aura: player facing +Z attacks entity at z = -2.5 (behind player).
+        let mut ac2 = AntiCheatState::new(base);
+        assert!(
+            ac2.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: Some((0.0, 0.0)),
+                    on_ground: true,
+                },
+                t,
+            )
+            .is_none()
+        );
+        ac2.on_entity_spawn(20, 0.0, 64.0, -2.5);
+        let v = ac2
+            .check_attack(&cfg, 20, t)
+            .expect("attacking entity behind back should flag killaura");
+        assert_eq!(v.check, "killaura");
+        assert_eq!(v.vl, 3);
+        assert!(v.detail.contains("back-attack"));
+    }
+
+    #[test]
+    fn hitboxes_ray_miss_vs_valid_aim() {
+        let mut cfg = enabled_cfg();
+        cfg.action = "alert".into();
+        let base = Instant::now();
+        let t = after_join(base);
+        let mut ac = AntiCheatState::new(base);
+
+        // Player at (0, 64, 0) facing +Z (yaw = 0, pitch = 0).
+        assert!(
+            ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: Some((0.0, 0.0)),
+                    on_ground: true,
+                },
+                t,
+            )
+            .is_none()
+        );
+        // Entity off to the side at (2.0, 64.0, 2.0): in front (dot > 0), within reach (~2.2b),
+        // but the +Z look ray misses its expanded AABB [1.25..2.75].
+        ac.on_entity_spawn(30, 2.0, 64.0, 2.0);
+        let v = ac
+            .check_attack(&cfg, 30, t)
+            .expect("ray missing expanded hitbox should flag hitboxes");
+        assert_eq!(v.check, "hitboxes");
+        assert_eq!(v.vl, 3);
+        assert!(v.setback.is_none());
+
+        // Turn toward (2.0, 64.0, 2.0) (yaw = -45 deg faces +X/+Z) -> valid hit!
+        assert!(
+            ac.check_move(
+                &cfg,
+                MovePacket {
+                    pos: None,
+                    rot: Some((-45.0, 0.0)),
+                    on_ground: true,
+                },
+                t + Duration::from_millis(50),
+            )
+            .is_none()
+        );
+        assert!(
+            ac.check_attack(&cfg, 30, t + Duration::from_millis(50))
+                .is_none(),
+            "aiming directly at target should pass hitboxes"
+        );
+    }
+
+    #[test]
+    fn entity_packet_parsers_roundtrip() {
+        // spawn_entity
+        let mut w = Writer::new();
+        w.varint(77)
+            .bytes(&[0u8; 16])
+            .varint(128)
+            .bytes(&1.5f64.to_be_bytes())
+            .bytes(&64.0f64.to_be_bytes())
+            .bytes(&(-3.25f64).to_be_bytes());
+        assert_eq!(parse_cb_spawn_entity(&w.0), Some((77, 1.5, 64.0, -3.25)));
+
+        // rel_entity_move
+        let mut w = Writer::new();
+        w.varint(77)
+            .bytes(&2048i16.to_be_bytes())
+            .bytes(&0i16.to_be_bytes())
+            .bytes(&(-4096i16).to_be_bytes())
+            .bool(true);
+        assert_eq!(parse_cb_entity_rel_move(&w.0), Some((77, 0.5, 0.0, -1.0)));
+
+        // entity_teleport (< 1.21.2)
+        let mut w = Writer::new();
+        w.varint(77)
+            .bytes(&10.0f64.to_be_bytes())
+            .bytes(&70.0f64.to_be_bytes())
+            .bytes(&20.0f64.to_be_bytes())
+            .bytes(&[0, 0, 1]);
+        let (eid, sp) = parse_cb_entity_teleport(&w.0, p::V1_21).unwrap();
+        assert_eq!(eid, 77);
+        assert_eq!((sp.x, sp.y, sp.z), (10.0, 70.0, 20.0));
+        assert!(!sp.rel_x && !sp.rel_y && !sp.rel_z);
+
+        // entity_teleport (>= 1.21.2 with rel_x)
+        let mut w = Writer::new();
+        w.varint(77)
+            .bytes(&2.0f64.to_be_bytes())
+            .bytes(&70.0f64.to_be_bytes())
+            .bytes(&20.0f64.to_be_bytes())
+            .bytes(&0.0f64.to_be_bytes())
+            .bytes(&0.0f64.to_be_bytes())
+            .bytes(&0.0f64.to_be_bytes())
+            .bytes(&0.0f32.to_be_bytes())
+            .bytes(&0.0f32.to_be_bytes())
+            .bytes(&0x01u32.to_be_bytes())
+            .bool(true);
+        let (eid, sp) = parse_cb_entity_teleport(&w.0, p::V1_21_2).unwrap();
+        assert_eq!(eid, 77);
+        assert!(sp.rel_x && !sp.rel_y && !sp.rel_z);
+
+        // entity_position_sync
+        let mut w = Writer::new();
+        w.varint(77)
+            .bytes(&5.0f64.to_be_bytes())
+            .bytes(&65.0f64.to_be_bytes())
+            .bytes(&6.0f64.to_be_bytes());
+        assert_eq!(
+            parse_cb_entity_position_sync(&w.0),
+            Some((77, 5.0, 65.0, 6.0))
+        );
+
+        // remove_entities
+        let mut w = Writer::new();
+        w.varint(2).varint(77).varint(78);
+        assert_eq!(parse_cb_remove_entities(&w.0), Some(vec![77, 78]));
+
+        // interact attack (pre-26.1) vs interact right-click
+        let mut w = Writer::new();
+        w.varint(77).varint(1).bool(false);
+        assert_eq!(parse_sb_interact_attack(&w.0, p::V1_21), Some(77));
+        assert_eq!(parse_sb_interact_attack(&w.0, p::V26_1), None);
+
+        let mut w = Writer::new();
+        w.varint(77).varint(0).varint(0).bool(false);
+        assert_eq!(parse_sb_interact_attack(&w.0, p::V1_21), None);
+
+        // 26.1+ attack
+        let mut w = Writer::new();
+        w.varint(77);
+        assert_eq!(parse_sb_attack(&w.0), Some(77));
     }
 }

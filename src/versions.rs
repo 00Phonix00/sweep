@@ -144,6 +144,9 @@ pub struct Ids {
     pub play_sb_move_ground: i32,
     pub play_cb_entity_velocity: i32,
     pub play_cb_respawn: i32,
+    pub play_cb_rel_entity_move: i32,
+    pub play_cb_entity_move_look: i32,
+    pub play_cb_entity_position_sync: Option<i32>,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -776,6 +779,30 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x52),
             ],
         ),
+        play_cb_rel_entity_move: pick(
+            pr,
+            &[
+                (V1_20_2, 0x2C),
+                (V1_20_5, 0x2E),
+                (V1_21_2, 0x2F),
+                (V1_21_5, 0x2E),
+                (V1_21_9, 0x33),
+                (V26_1, 0x35),
+            ],
+        ),
+        play_cb_entity_move_look: pick(
+            pr,
+            &[
+                (V1_20_2, 0x2D),
+                (V1_20_5, 0x2F),
+                (V1_21_2, 0x30),
+                (V1_21_5, 0x2F),
+                (V1_21_9, 0x34),
+                (V26_1, 0x36),
+            ],
+        ),
+        play_cb_entity_position_sync: (pr >= V1_21_2)
+            .then(|| pick(pr, &[(V1_21_2, 0x20), (V1_21_5, 0x1F), (V1_21_9, 0x23)])),
     })
 }
 
@@ -848,6 +875,9 @@ mod tests {
         assert_eq!(v.play_sb_move_ground, 0x19);
         assert_eq!(v.play_cb_entity_velocity, 0x56);
         assert_eq!(v.play_cb_respawn, 0x43);
+        assert_eq!(v.play_cb_rel_entity_move, 0x2C);
+        assert_eq!(v.play_cb_entity_move_look, 0x2D);
+        assert_eq!(v.play_cb_entity_position_sync, None);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -1075,6 +1105,21 @@ mod tests {
         assert_eq!(v.play_sb_move_ground, 0x21);
         assert_eq!(v.play_cb_entity_velocity, 0x65);
         assert_eq!(v.play_cb_respawn, 0x52);
+        assert_eq!(v.play_cb_rel_entity_move, 0x35);
+        assert_eq!(v.play_cb_entity_move_look, 0x36);
+        assert_eq!(v.play_cb_entity_position_sync, Some(0x23));
+        assert_eq!(ids(766).unwrap().play_cb_rel_entity_move, 0x2E);
+        assert_eq!(ids(766).unwrap().play_cb_entity_move_look, 0x2F);
+        assert_eq!(ids(766).unwrap().play_cb_entity_position_sync, None);
+        assert_eq!(ids(768).unwrap().play_cb_rel_entity_move, 0x2F);
+        assert_eq!(ids(768).unwrap().play_cb_entity_move_look, 0x30);
+        assert_eq!(ids(768).unwrap().play_cb_entity_position_sync, Some(0x20));
+        assert_eq!(ids(770).unwrap().play_cb_rel_entity_move, 0x2E);
+        assert_eq!(ids(770).unwrap().play_cb_entity_move_look, 0x2F);
+        assert_eq!(ids(770).unwrap().play_cb_entity_position_sync, Some(0x1F));
+        assert_eq!(ids(773).unwrap().play_cb_rel_entity_move, 0x33);
+        assert_eq!(ids(773).unwrap().play_cb_entity_move_look, 0x34);
+        assert_eq!(ids(773).unwrap().play_cb_entity_position_sync, Some(0x23));
         assert_eq!(v.play_cb_store_cookie, Some(0x78));
         assert_eq!(v.play_cb_transfer, Some(0x81));
         assert_eq!(v.login_cb_cookie_request, Some(0x05));

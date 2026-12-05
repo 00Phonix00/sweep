@@ -6897,34 +6897,12 @@ impl Session<'_> {
         true
     }
 
-    async fn check_client_anticheat(&mut self, p: &Packet) -> Result<AntiCheatAction> {
-        let ids = self.ids;
-        let now = Instant::now();
-        if p.id == ids.play_sb_teleport_confirm {
-            let tid = anticheat::parse_sb_teleport_confirm(&p.data);
-            if self.anticheat.on_teleport_confirm(tid, now) {
-                return Ok(AntiCheatAction::Drop);
-            }
-            return Ok(AntiCheatAction::Allow);
-        }
-        let mv = if p.id == ids.play_sb_move_pos {
-            anticheat::parse_move_pos(&p.data, self.player.protocol)
-        } else if p.id == ids.play_sb_move_pos_rot {
-            anticheat::parse_move_pos_rot(&p.data, self.player.protocol)
-        } else if p.id == ids.play_sb_move_rot {
-            anticheat::parse_move_rot(&p.data, self.player.protocol)
-        } else if p.id == ids.play_sb_move_ground {
-            anticheat::parse_move_ground(&p.data, self.player.protocol)
-        } else {
-            return Ok(AntiCheatAction::Allow);
-        };
-        let Some(mv) = mv else {
-            return Ok(AntiCheatAction::Allow);
-        };
+    async fn handle_anticheat_violation(
+        &mut self,
+        v: anticheat::Violation,
+        drop_without_setback: bool,
+    ) -> Result<AntiCheatAction> {
         let cfg = self.proxy.cfg();
-        let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) else {
-            return Ok(AntiCheatAction::Allow);
-        };
         self.proxy.metrics.anticheat_flag(v.check);
         tracing::warn!(
             player = %self.player.profile.name,
@@ -6947,7 +6925,7 @@ impl Session<'_> {
         }
         if let Some(sb) = v.setback {
             let pkt = anticheat::encode_cb_position(
-                ids.play_cb_position,
+                self.ids.play_cb_position,
                 self.player.protocol,
                 sb.x,
                 sb.y,
@@ -6959,7 +6937,59 @@ impl Session<'_> {
             self.send_client(&pkt).await?;
             return Ok(AntiCheatAction::Drop);
         }
+        if drop_without_setback {
+            return Ok(AntiCheatAction::Drop);
+        }
         Ok(AntiCheatAction::Allow)
+    }
+
+    async fn check_client_anticheat(&mut self, p: &Packet) -> Result<AntiCheatAction> {
+        let ids = self.ids;
+        let now = Instant::now();
+        if p.id == ids.play_sb_teleport_confirm {
+            let tid = anticheat::parse_sb_teleport_confirm(&p.data);
+            if self.anticheat.on_teleport_confirm(tid, now) {
+                return Ok(AntiCheatAction::Drop);
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        if p.id == ids.play_sb_interact {
+            if let Some(eid) = anticheat::parse_sb_interact_attack(&p.data, self.player.protocol) {
+                let cfg = self.proxy.cfg();
+                if let Some(v) = self.anticheat.check_attack(&cfg.anticheat, eid, now) {
+                    return self.handle_anticheat_violation(v, true).await;
+                }
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        if Some(p.id) == ids.play_sb_attack {
+            if let Some(eid) = anticheat::parse_sb_attack(&p.data) {
+                let cfg = self.proxy.cfg();
+                if let Some(v) = self.anticheat.check_attack(&cfg.anticheat, eid, now) {
+                    return self.handle_anticheat_violation(v, true).await;
+                }
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        let mv = if p.id == ids.play_sb_move_pos {
+            anticheat::parse_move_pos(&p.data, self.player.protocol)
+        } else if p.id == ids.play_sb_move_pos_rot {
+            anticheat::parse_move_pos_rot(&p.data, self.player.protocol)
+        } else if p.id == ids.play_sb_move_rot {
+            anticheat::parse_move_rot(&p.data, self.player.protocol)
+        } else if p.id == ids.play_sb_move_ground {
+            anticheat::parse_move_ground(&p.data, self.player.protocol)
+        } else {
+            return Ok(AntiCheatAction::Allow);
+        };
+        let Some(mv) = mv else {
+            return Ok(AntiCheatAction::Allow);
+        };
+        let cfg = self.proxy.cfg();
+        let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) else {
+            return Ok(AntiCheatAction::Allow);
+        };
+        self.handle_anticheat_violation(v, false).await
     }
 
     fn observe_backend_anticheat(&mut self, p: &Packet) {
@@ -6991,6 +7021,28 @@ impl Session<'_> {
             && Some(eid) == self.anticheat.entity_id()
         {
             self.anticheat.on_velocity(now);
+        } else if p.id == ids.play_cb_spawn_entity {
+            if let Some((eid, x, y, z)) = anticheat::parse_cb_spawn_entity(&p.data) {
+                self.anticheat.on_entity_spawn(eid, x, y, z);
+            }
+        } else if p.id == ids.play_cb_rel_entity_move || p.id == ids.play_cb_entity_move_look {
+            if let Some((eid, dx, dy, dz)) = anticheat::parse_cb_entity_rel_move(&p.data) {
+                self.anticheat.on_entity_rel_move(eid, dx, dy, dz);
+            }
+        } else if p.id == ids.play_cb_entity_teleport {
+            if let Some((eid, sp)) =
+                anticheat::parse_cb_entity_teleport(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_entity_teleport(eid, sp);
+            }
+        } else if Some(p.id) == ids.play_cb_entity_position_sync {
+            if let Some((eid, x, y, z)) = anticheat::parse_cb_entity_position_sync(&p.data) {
+                self.anticheat.on_entity_position_sync(eid, x, y, z);
+            }
+        } else if p.id == ids.play_cb_remove_entities
+            && let Some(eids) = anticheat::parse_cb_remove_entities(&p.data)
+        {
+            self.anticheat.on_entities_remove(&eids);
         }
     }
 
@@ -7394,7 +7446,13 @@ impl Session<'_> {
                 || id == ids.play_cb_abilities
                 || id == ids.play_cb_game_state_change
                 || id == ids.play_cb_entity_velocity
-                || id == ids.play_cb_respawn)
+                || id == ids.play_cb_respawn
+                || id == ids.play_cb_spawn_entity
+                || id == ids.play_cb_rel_entity_move
+                || id == ids.play_cb_entity_move_look
+                || id == ids.play_cb_entity_teleport
+                || Some(id) == ids.play_cb_entity_position_sync
+                || id == ids.play_cb_remove_entities)
         {
             return true;
         }

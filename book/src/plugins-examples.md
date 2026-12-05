@@ -95,4 +95,14 @@ From inside an example directory (for instance `plugin-examples/welcome`):
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-Copy the resulting `.wasm` from `target/wasm32-unknown-unknown/release/` into your `plugins/` directory and restart Sweep.
+Copy the resulting `.wasm` from `target/wasm32-unknown-unknown/release/` into your `plugins/` directory and run `plugin load <file.wasm>` (or `plugin reload <name>`, or restart Sweep).
+
+## TypeScript Examples (`pdk-ts/examples/`)
+
+The TypeScript (AssemblyScript) PDK in `pdk-ts/examples/` includes three additional example plugins:
+
+- **`hello` (`pdk-ts/examples/hello`):** greets new players, adds `/hello` with persistent visit counting (`dataGet`/`dataSet`), filters a banned word in chat, and runs a repeating timer.
+- **`hub` (`pdk-ts/examples/hub`):** loads its configuration from `plugins/hub.toml` on `EventKind.Enable`, provides `/hub` to return players to the lobby, and falls back to the lobby on `EventKind.Kicked`.
+- **`motd` (`pdk-ts/examples/motd`):** toggles persistent maintenance mode via `/maintenance` (with tab completion), customizes the server list ping (`EventKind.ServerList`), and blocks non-bypass logins while maintenance is active.
+
+Build and test all TypeScript examples from `pdk-ts/` with `npm test` (or `npm run build:examples`).

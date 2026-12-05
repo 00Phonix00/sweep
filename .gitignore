@@ -1,1 +1,25 @@
+# Rust build artifacts
 /target
+pdk/target
+plugin-examples/*/target
+
+# TypeScript PDK dependencies and build outputs
+pdk-ts/node_modules
+pdk-ts/examples/*/build
+
+# mdBook build output
+book/book
+
+# Benchmarks
+bench/results
+bench/velocity
+
+# Local runtime / SQLite / secrets
+*.db
+*.db-shm
+*.db-wal
+key.pem
+sweep.sock
+
+# OS files
+.DS_Store

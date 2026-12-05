@@ -13,6 +13,8 @@ Sweep injects permitted proxy commands into the client's command tree so they su
 | `/send <player\|all> <server>` | Move a player or everyone to `<server>`. | `sweep.command.send` | Denied unless granted |
 | `/glist` | List online players, grouped by server. | `sweep.command.glist` | Denied unless granted |
 | `/alert <message>` | Broadcast a message to all connected players. | `sweep.command.alert` | Denied unless granted |
+| `/kick <player> [reason]` | Disconnect a player with an optional reason. | `sweep.command.kick` | Denied unless granted |
+| `/reload` | Reload `sweep.toml` (every setting except `bind`). | `sweep.command.reload` | Denied unless granted |
 | `/perm <...>` | Manage users, groups, and permission nodes. | `sweep.command.perm` | Denied unless granted |
 | `/plugin <list\|load\|reload\|unload> ...` | Manage plugins without restarting (see the console command below). | `sweep.command.plugin` | Denied unless granted |
 | `/restart` | Restart Sweep without dropping 1.20.5+ clients (Unix only; Linux and macOS). | `sweep.command.restart` | Denied unless granted |
@@ -21,7 +23,7 @@ Plugin commands check the `permission` field declared in the plugin's manifest (
 
 ## Console Commands
 
-Sweep reads commands from standard input while running. The console runs without permission checks. If stdin reaches EOF (for example when running under `systemd`), Sweep keeps running without a console.
+Sweep reads commands from standard input while running. The console runs without permission checks. If stdin reaches EOF (for example when running under `systemd` or Docker), Sweep keeps running without a console; you can still run any console command remotely over a local Unix socket using `control_socket` and `sweep ctl <command>` (see [Operations](./operations.md#headless-control-socket-sweep-ctl)).
 
 | Command | Description |
 | --- | --- |
@@ -46,4 +48,4 @@ Sweep reads commands from standard input while running. The console runs without
 
 `plugin reload` loads and initialises the new instance first; only if that succeeds does it replace the old one, which keeps its place in the plugin order (the order decides which plugin's answer wins). Before the swap Sweep releases what the old instance owned: its timers, in-flight HTTP requests (late answers are dropped), logins it was holding (let through as if timed out), menus it opened (closed without a `gui_close` event) and its NPCs. Its `data_*` values and `plugins/<name>.toml` stay. Tab list, HUD, boss bar, sidebar and name tag settings a plugin set are not tracked per plugin and stay until changed. Players' command trees are refreshed when the plugin's commands change.
 
-Pressing `Ctrl-C` (`SIGINT`) or running `stop` kicks all connected players with a shutdown message and waits briefly so disconnect packets flush before exiting.
+Pressing `Ctrl-C` (`SIGINT`), sending `SIGTERM`, or running `stop` kicks all connected players with a shutdown message and waits briefly so disconnect packets flush before exiting. Sending `SIGHUP` on Unix reloads `sweep.toml` just like `reload`.

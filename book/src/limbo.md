@@ -27,6 +27,8 @@ fallback = false
 join_when_down = false
 probe = true
 listed = false
+reconnect = true
+reconnect_delay_ms = 250
 ```
 
 - `name` must be non-empty and must not clash with any server in `[servers]` or group in `[groups]`.
@@ -34,6 +36,8 @@ listed = false
 - `fallback = true` moves players to limbo instead of disconnecting them if a backend kicks them or goes down and no other server is reachable.
 - `join_when_down = true` sends joining players to limbo instead of refusing them when every server in `try` is down.
 - `listed = true` includes the limbo in `/server` and `/server` tab completion. Even with `listed = false`, `/server <name>`, `/send`, and plugins (`send`, `choose_server`, `kicked` fallback) can send players to limbo while it is active.
+- `reconnect = true` (default) automatically moves players who were placed in limbo by `fallback` or `join_when_down` back to their previous server (or `try` server) as soon as a backend recovers. Players moved to limbo deliberately (via `/server`, `/send`, or a plugin) are not auto-reconnected.
+- `reconnect_delay_ms` (`250` ms by default) staggers automatic reconnects between players so a recovering backend is not hit by all players at once.
 
 ## Registry Capture and Probing
 
@@ -50,6 +54,6 @@ While in limbo, a player has no backend connection:
 
 - Sweep sends keep-alive packets every 10 seconds and drops unresponsive clients after 30 seconds.
 - Players see an empty chunk column around `(x, z)` at the configured spawn position and game mode.
-- Proxy commands (`/server`, `/send`, `/glist`, `/alert`, `/perm`, `/plugin`, `/restart`) and plugin commands work normally; unknown commands reply with `"Unknown command."`.
+- Proxy commands (`/server`, `/send`, `/glist`, `/alert`, `/kick`, `/reload`, `/perm`, `/plugin`, `/restart`) and plugin commands work normally; unknown commands reply with `"Unknown command."`.
 - Proxy GUIs, titles, action bars, sounds, chat messages, boss bars, sidebars, tab lists, name tags, `chat` events, declared `plugin_message` channels, and proxy NPCs whose `server` matches `limbo.name` all work (nothing is forwarded to a backend).
 - Moving a player from limbo to a backend server via `/server`, `/send`, or a plugin works like any normal server switch.

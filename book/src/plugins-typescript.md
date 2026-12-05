@@ -1,6 +1,6 @@
 # Writing a Plugin in TypeScript
 
-Sweep plugins can be written in TypeScript syntax using [AssemblyScript](https://www.assemblyscript.org/) via the `@sweep/pdk` package in `pdk-ts/`. It compiles directly to WebAssembly with zero runtime dependencies and implements Sweep's plugin ABI (v1, API 1.6).
+Sweep plugins can be written in TypeScript syntax using [AssemblyScript](https://www.assemblyscript.org/) via the `@sweep/pdk` package in `pdk-ts/`. It compiles directly to WebAssembly with zero runtime dependencies and implements Sweep's plugin ABI (v1, API 1.8).
 
 ## Installation
 
@@ -188,17 +188,41 @@ Plugin.register(manifest, onEvent);
 
 ## Available Helpers
 
-`@sweep/pdk/assembly` exports typed wrappers over all API 1.0–1.6 host operations:
+`@sweep/pdk/assembly` exports typed wrappers over all API 1.0–1.8 host operations:
 
 - **Players and servers:** `players()`, `player(nameOrUuid)`, `servers()`
-- **Messaging and moderation:** `message(player, text)`, `broadcast(text)`, `messageWith(text, filter)`, `messageServer(server, text)`, `messagePermission(permission, text)`, `send(player, server)`, `kick(player, reason)`
-- **Permissions and storage:** `hasPermission(player, permission)`, `dataGet(key)`, `dataSet(key, value)`, `dataDelete(key)`
+- **Messaging, rich text, and moderation:** `message(player, text)`, `broadcast(text)`, `messageWith(text, filter)`, `messageServer(server, text)`, `messagePermission(permission, text)`, `messageComponent(player, component)`, `broadcastComponent(component)`, `messageComponentWith(component, filter)`, `send(player, server)`, `kick(player, reason)`, `transfer(player, host, port)`
+- **Permissions and storage:** `hasPermission(player, permission)`, `permUserSet(...)`, `permUserUnset(...)`, `permUserGroupAdd(...)`, `permUserGroupRemove(...)` (require `Manifest.permissions(true)`), `dataGet(key)`, `dataSet(key, value)`, `dataDelete(key)`, `dataKeys(prefix)`
 - **Config, proxy, time, timers, HTTP, console:** `config(defaultToml)`, `proxyInfo()`, `timeMs()`, `scheduleEvery`, `scheduleAfter`, `scheduleEveryMs`, `scheduleAfterMs`, `cancel`, `http(request)`, `loginDecision(player, deny)`, `console(command)`
+- **Lifecycle and events:** `EventKind.Enable` (`EnableReason`), `EventKind.Disable` (`DisableReason`), `EventKind.ServerStatus`, `EventKind.PlayerCommand`, plus `Command.alias()` / `Command.aliases()`
 - **Tab list and HUD:** `hudSettings(settings)`, `tab(updates)`, `tabGlobal(groups)`, `bossbar(updates)`, `sidebar(updates)`, `nametag(updates)`
 - **Titles, sounds, and menus:** `title(player, t)`, `clearTitle(player)`, `actionbar(player, text)`, `sound(player, s)`, `stopSound(player, sound, category)`, `guiOpen(player, menu)`, `guiSet(player, id, items)`, `guiClose(player, id)`
 - **NPCs and positions:** `npcCreate(npc)`, `npcUpdate(update)`, `npcRemove(id)`, `npcList()`, `playerPosition(player)`
 - **JSON & raw escape hatch:** `JsonValue`, `Json.parse`, `Json.stringify`, `hostCall(json)`
 - **Logging:** `debug(msg)`, `info(msg)`, `warn(msg)`, `error(msg)`, `lastError()`
+
+## Unit Testing (`@sweep/pdk/testing`)
+
+`@sweep/pdk/testing` provides a Node.js WebAssembly test harness (using Node's built-in `node:test` runner) that loads compiled `.wasm` plugins against an in-memory mock host:
+
+```js
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createMockHost, loadSweepPlugin, makePlayer } from "@sweep/pdk/testing";
+
+test("greets new player", async () => {
+  const host = createMockHost({ players: [makePlayer({ name: "Notch" })] });
+  const plugin = await loadSweepPlugin("./build/my-plugin.wasm", host.handle);
+  plugin.sweepInit();
+  plugin.sweepEvent({
+    event: "connected",
+    player: makePlayer({ name: "Notch" }),
+    server: "lobby",
+    previous: null,
+  });
+  assert.ok(plugin.hostCalls.some((c) => c.op === "message" && c.player === "Notch"));
+});
+```
 
 ## Building and Loading in Sweep
 
@@ -208,15 +232,15 @@ Add a build script to `package.json` and compile to `.wasm`:
 npx asc assembly/index.ts --config asconfig.json --outFile build/my-plugin.wasm
 ```
 
-To build the included example inside `pdk-ts/`:
+`pdk-ts/examples/` includes three working examples (`hello`, `hub`, and `motd`). To build and test all of them inside `pdk-ts/`:
 
 ```sh
 cd pdk-ts
 npm install
-npm run build:example
+npm test              # builds hello, hub, and motd examples and runs node --test
 ```
 
-Copy the resulting `.wasm` file (`pdk-ts/examples/hello/build/hello.wasm`) into Sweep's `plugins/` folder next to `sweep.toml` and start (or restart) Sweep.
+Copy the resulting `.wasm` file (for example `pdk-ts/examples/hello/build/hello.wasm`) into Sweep's `plugins/` folder next to `sweep.toml` and load it live with `plugin load <file.wasm>` (or `plugin reload <name>`, or enable `plugins_auto_reload = true` during development).
 
 ## AssemblyScript Limitations
 

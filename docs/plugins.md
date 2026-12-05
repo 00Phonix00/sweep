@@ -12,17 +12,19 @@ For TypeScript (via [AssemblyScript](https://www.assemblyscript.org/)), there is
 plugin kit, `@sweep/pdk` (in `pdk-ts/`), providing typed events, responses, and host
 helpers for this ABI.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.7**).
-All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6** or **1.7** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.8**).
+All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6**, **1.7** or **1.8** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
 - All data crossing the boundary is **UTF-8 JSON**.
 - A **packed pointer** is an `i64` holding `(ptr << 32) | len`: a byte range in the
   plugin's memory. `0` means "nothing".
-- Text shown to players uses `&` color codes (`&a`, `&l`, `&r`, ...), like the `motd`.
-  `&&` is a literal `&` *(added in 1.5)*: escape player-written text with it (replace `&`
-  by `&&`) so players cannot inject colors.
+- Text shown to players uses `&` color codes (`&a`, `&l`, `&r`, ...) and 24-bit hex RGB
+  codes (`&#RRGGBB`, *added in 1.8*), like the `motd`. `&&` is a literal `&` *(added in
+  1.5)*: escape player-written text with it (replace `&` by `&&`) so players cannot inject
+  colors. Structured rich-text JSON components (`"component"`) are also supported in
+  `message` *(added in 1.8)*.
 
 ## What a plugin exports
 
@@ -52,9 +54,12 @@ All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6*
 - `events`: the events below the plugin wants; others are never sent to it.
 - `commands`: commands the plugin adds, in game (as `/name`) and in the console.
   `permission` is optional: when set, Sweep checks it before sending the event and tells
-  the player they lack permission otherwise (the console always may). Names must not clash
-  with Sweep's own commands (`server`, `send`, `glist`, `alert`, `perm`) or another plugin's;
-  a clashing command is skipped with a warning.
+  the player they lack permission otherwise (the console always may). `aliases` *(added in
+  1.8)* is an optional array of alternate command names routed to the same canonical
+  `command` name in `command` and `tab_complete` events. Names and aliases must not clash
+  with Sweep's own commands (`server`, `send`, `glist`, `alert`, `kick`, `reload`, `perm`,
+  `plugin`, `restart`) or another plugin's; a clashing command or alias is skipped with a
+  warning.
 - `channels` *(added in 1.1)*: optional array of Minecraft plugin-message channel names
   matching `[a-z0-9_.-]+:[a-z0-9_/.-]+` (for example `["myplugin:main"]`). Sweep
   intercepts plugin messages on declared channels in both directions (from the backend
@@ -68,6 +73,9 @@ All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6*
 - `limbo` *(added in 1.7)*: optional boolean (`false` by default). When `true`, activates
   Sweep's integrated limbo while this plugin is enabled, even if `[limbo].enabled` is
   `false` in `sweep.toml`.
+- `permissions` *(added in 1.8)*: optional boolean (`false` by default). Must be `true`
+  for the plugin to call permission mutation operations (`perm_user_set`, `perm_user_unset`,
+  `perm_user_group_add`, `perm_user_group_remove`).
 
 Do not call `schedule` or `data_*` inside `sweep_init`: the plugin's manifest `name` is
 not registered until `sweep_init` returns.
@@ -141,6 +149,9 @@ file names and the **first** one that sets a field wins.
 | `server_list` *(added in 1.5)* | `address`, `protocol`, `host` (lowercased virtual host without port) | `{"motd": "...", "online": N, "max": N, "players": [...], "version_name": "...", "version_protocol": -1, "favicon": "data:image/png;base64,..."}` (all fields optional). See [Server list](#server-list-added-in-15). |
 | `npc_click` *(added in 1.6)* | `player`, `id`, `click` (`"left"` or `"right"`), `sneaking` (boolean) | none |
 | `enable` *(added in 1.7)* | `reason`: `"startup"`, `"load"` or `"reload"` | none |
+| `disable` *(added in 1.8)* | `reason`: `"unload"`, `"reload"` or `"shutdown"` | none |
+| `server_status` *(added in 1.8)* | `server`, `online` (boolean), `players` (number) | none |
+| `player_command` *(added in 1.8)* | `player`, `command` (lowercased, without leading `/`), `args` (array of strings) | `{"cancel": true}` or `{"cancel": "message"}` stops forwarding the command to the backend. |
 
 Notes on events:
 
@@ -168,6 +179,16 @@ Notes on events:
   operation (timers, `data_*`, NPCs...): `"startup"` after all plugins are loaded and the
   proxy listens, `"load"` after `plugin load`, `"reload"` to the new instance after
   `plugin reload`. Use it to set things up instead of waiting for the first `connected`.
+- `disable` *(added in 1.8)* is sent right before a plugin is unloaded (`"unload"`),
+  replaced by `plugin reload` (`"reload"`), or when the proxy shuts down (`"shutdown"`),
+  allowing the plugin to flush state or clean up.
+- `server_status` *(added in 1.8)* fires whenever a configured backend server transitions
+  between online and offline in Sweep's background ping probe.
+- `player_command` *(added in 1.8)* fires for non-proxy/backend commands executed by a
+  player. Returning `{"cancel": true}` drops the command silently; returning
+  `{"cancel": "message"}` drops it and sends that message (`&` / `&#RRGGBB` codes) to the
+  player. Proxy built-in commands and registered plugin commands do not fire
+  `player_command`.
 - `npc_click` *(added in 1.6)* is sent only to the plugin that owns the NPC, provided it
   lists `"npc_click"` in `events`. Right clicks fire once per click (main hand only), and
   clicks on proxy NPCs are never forwarded to the backend.
@@ -181,12 +202,17 @@ Every request has an `"op"` field.
 | `{"op": "players"}` | array of players |
 | `{"op": "player", "name": "Notch"}` (name or UUID) | a player or `null` |
 | `{"op": "servers"}` | `[{"name": "lobby", "address": "127.0.0.1:30066", "online": true, "players": 3}]` (`online` is `null` before the first ping; `players` counts players on it through Sweep). While limbo is active, an extra entry is included with `"address": ""`, `"online": true`, `"players": N`, and `"limbo": true` *(added in 1.7)*. |
-| `{"op": "message", "player": "Notch", "text": "&aHi"}` (`"player": "*"` for everyone; optional `"server"` and `"permission"` filters with `"*"` *(added in 1.5)*) | `{"ok": true}` for a single player (`false` if not online), or `{"ok": true, "sent": N}` for `"*"` *(added in 1.5)*. See [Chat](#chat-added-in-15). |
+| `{"op": "message", "player": "Notch", "text": "&aHi"}` or `"component": {...}` *(added in 1.8)* (`"player": "*"` for everyone; optional `"server"` and `"permission"` filters with `"*"` *(added in 1.5)*) | `{"ok": true}` for a single player (`false` if not online), or `{"ok": true, "sent": N}` for `"*"` *(added in 1.5)*. See [Chat](#chat-added-in-15) and [Rich text](#rich-text-added-in-18). |
 | `{"op": "send", "player": "Notch", "server": "survival"}` | `{"ok": true}` (also accepts the limbo name while active *(added in 1.7)*) |
 | `{"op": "kick", "player": "Notch", "reason": "&cBye"}` | `{"ok": true}` |
 | `{"op": "has_permission", "player": "Notch", "permission": "x.y"}` | `true` / `false`. Works during `login` too (the player's permissions are loaded before that event). Unset permissions are `false`. |
+| `{"op": "perm_user_set", "player": "Notch", "permission": "vip.chat", "value": true, "server": "lobby", "expiry_secs": 3600}` *(added in 1.8)* | `{"ok": true}` (`value` defaults to `true`; `server` and `expiry_secs` are optional). Requires `"permissions": true` in the manifest. |
+| `{"op": "perm_user_unset", "player": "Notch", "permission": "vip.chat", "server": "lobby"}` *(added in 1.8)* | `{"ok": true, "removed": true}` (`server` optional). Requires `"permissions": true` in the manifest. |
+| `{"op": "perm_user_group_add", "player": "Notch", "group": "vip", "server": "lobby", "expiry_secs": 3600}` *(added in 1.8)* | `{"ok": true}` (`server` and `expiry_secs` optional; group must exist). Requires `"permissions": true` in the manifest. |
+| `{"op": "perm_user_group_remove", "player": "Notch", "group": "vip", "server": "lobby"}` *(added in 1.8)* | `{"ok": true, "removed": true}` (`server` optional). Requires `"permissions": true` in the manifest. |
 | `{"op": "data_get", "key": "k"}` | the stored JSON value or `null` |
 | `{"op": "data_set", "key": "k", "value": <any JSON, null deletes>}` | `{"ok": true}` |
+| `{"op": "data_keys", "prefix": "user:"}` *(added in 1.8; `prefix` optional)* | array of matching key strings (sorted) in this plugin's KV store. |
 | `{"op": "schedule", "id": "name", "every_secs": N}` or `"after_secs": N` *(added in 1.1)*; `"every_ms"` / `"after_ms"` *(added in 1.2, >= 50)* | `{"ok": true}` (`N` >= 1 second; replaces any existing timer owned by this plugin with the same `id`; `every_secs` repeats, `after_secs` fires once). |
 | `{"op": "cancel", "id": "name"}` *(added in 1.1)* | `{"ok": true}` (`false` if no active timer with that `id` belongs to this plugin) |
 | `{"op": "plugin_message", "player": "Notch", "channel": "myplugin:main", "data": "<base64>", "to": "server"}` (`"to"` is `"server"` or `"client"`) *(added in 1.1)* | `{"ok": true}` (`false` if the player is offline, or `"to": "server"` while the player has no active backend connection; `{"error": "..."}` if `channel`, `data`, or `to` is invalid). |
@@ -218,7 +244,7 @@ Every request has an `"op"` field.
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
 
-`data_*` store small values per plugin in `plugins/<name>.data.json`.
+`data_*` store small values per plugin in `plugins/<name>.data.json` using an in-memory cache and atomic write-rename persistence *(added in 1.8)*.
 
 A malformed request or unknown op returns `{"error": "..."}`.
 
@@ -643,6 +669,42 @@ when `[limbo].enabled` is `true` in `sweep.toml` or when any enabled plugin decl
   - Client-to-proxy `plugin_message` events on declared channels (`"to": "server"` in
     `plugin_message` has no backend while in limbo).
 
+## Rich text *(added in 1.8)*
+
+Two rich-text capabilities are available:
+
+1. **Hex RGB colors (`&#RRGGBB`)** work anywhere `&` legacy color codes are accepted (`motd`, `message`, chat/kick/title/HUD templates, etc.), for example `"&#FF55AAHello &fworld"`.
+2. **Structured `component` JSON** in the `message` operation (pass `"component"` instead of `"text"`):
+
+```json
+{
+  "op": "message",
+  "player": "Notch",
+  "component": {
+    "text": "Visit ",
+    "color": "#FF55AA",
+    "bold": true,
+    "click": { "action": "open_url", "value": "https://example.com" },
+    "hover": "&eClick to open",
+    "extra": [
+      {
+        "text": "Docs",
+        "color": "aqua",
+        "underlined": true,
+        "click": { "action": "suggest_command", "value": "/help " }
+      }
+    ]
+  }
+}
+```
+
+- `component` may be a string (parsed as `&` / `&#RRGGBB` text), an array of components, or an object with `text`, `color` (named Minecraft color or `#RRGGBB`), boolean style flags (`bold`, `italic`, `underlined`, `strikethrough`, `obfuscated`), `click` (`run_command`, `suggest_command`, `open_url`, `copy_to_clipboard`), `hover` (nested component), and `extra` (or `children`) array (max nesting depth 16).
+- Sweep automatically encodes the component for each recipient's Minecraft protocol version (JSON vs. network NBT, and pre-1.21.5 `clickEvent`/`hoverEvent` vs. 1.21.5+ `click_event`/`hover_event`).
+
+## Permission mutations *(added in 1.8)*
+
+Plugins that declare `"permissions": true` in their manifest may modify player permission nodes and group memberships directly through `perm_user_set`, `perm_user_unset`, `perm_user_group_add`, and `perm_user_group_remove`. Changes are persisted to Sweep's permissions database (SQLite or MySQL/MariaDB) and immediately reflected in permission checks and HUD templates. Without `"permissions": true`, these operations return `{"error": "..."}`.
+
 ## Limits
 
 - Each `sweep_init` / `sweep_event` call may use 50 million units of fuel (roughly that
@@ -652,7 +714,7 @@ when `[limbo].enabled` is `true` in `sweep.toml` or when any enabled plugin decl
   trap (including running out of fuel) the plugin's memory may be inconsistent, so Sweep
   starts a fresh instance of it (calling `sweep_init` again; its in-memory state is lost,
   its timers and `data_*` values are kept). After 5 failures in a row the plugin is disabled
-  until Sweep restarts.
+  until reloaded with `plugin reload <name>` or Sweep restarts.
 - Plugins are loaded at startup. `reload` does not reload plugins; use `plugin reload <name>`
   (or `plugins_auto_reload = true` during development). A reload creates a new instance (in-memory
   state is lost) and releases the old instance's timers, HTTP requests, held logins, open menus

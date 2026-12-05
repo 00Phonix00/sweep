@@ -5,7 +5,8 @@
 Enable `proxy_protocol = true` in `sweep.toml` when Sweep sits behind TCPShield, HAProxy, nginx, or another load balancer that prepends a PROXY protocol header.
 
 - Sweep supports both PROXY protocol **v1** (text) and **v2** (binary), extracting the client's IPv4 or IPv6 source address and port.
-- Only enable `proxy_protocol = true` when every connection to Sweep's `bind` port arrives through your trusted upstream proxy. If untrusted clients can reach Sweep directly, they can spoof their IP address with a crafted header, and plain Minecraft handshakes without a PROXY header will be rejected.
+- When `proxy_protocol_trusted` is empty (the default), every connection to Sweep's `bind` port must carry a PROXY header. Only use that mode when untrusted clients cannot reach Sweep directly.
+- When `proxy_protocol_trusted` lists specific IPs or CIDR ranges (for example `["127.0.0.1", "10.0.0.0/8"]`), Sweep parses PROXY headers **only** from matching peers while allowing other peers (such as a local Geyser instance) to connect as plain TCP.
 
 ## Forced Hosts
 
@@ -14,10 +15,12 @@ Use `[forced_hosts]` to route players to specific servers based on the hostname 
 ```toml
 [forced_hosts]
 "survival.example.com" = ["survival"]
+"*.example.com" = ["lobby"]
 ```
 
 - Hostnames are matched case-insensitively, ignoring any trailing dot and Forge/FML markers.
-- Sweep tries the servers listed for the matched host in order; if none can be reached, it falls back to `try`.
+- Wildcard subdomains like `"*.example.com"` are supported; exact matches take precedence, followed by the most specific matching wildcard.
+- Sweep tries the servers (or server groups) listed for the matched host in order; if none can be reached, it falls back to `try`.
 
 ## Backend Status
 
@@ -26,9 +29,9 @@ Sweep pings every configured backend server every 10 seconds in the background (
 - Servers known to be offline are greyed out and unclickable in `/server`, marked offline in `/server` tab completion and in the console `servers` command, and tried last when players join or fall back.
 - Transitions between online and offline are logged by Sweep.
 
-## Metrics
+## Metrics and Health Probes
 
-Sweep includes a `[metrics]` section in `sweep.toml` for Prometheus metrics at `http://<bind>/metrics`:
+Sweep includes a `[metrics]` section in `sweep.toml` that serves Prometheus metrics and HTTP health probes:
 
 ```toml
 [metrics]
@@ -36,11 +39,53 @@ enabled = false
 bind = "127.0.0.1:9225"
 ```
 
+- `GET /metrics` — Prometheus text exposition format (`text/plain; version=0.0.4`).
+- `GET /healthz` and `GET /readyz` — lightweight liveness/readiness probes returning `200 OK` with `ok\n` (useful for Kubernetes, Docker, and load balancers).
+
 Keep the metrics bind address private (for example bound to `127.0.0.1` or an internal network interface).
+
+## Signals, Timeouts, and Logging
+
+- **Signals (Unix):** `SIGINT` (`Ctrl-C`) and `SIGTERM` trigger a graceful shutdown (kicking connected players with a shutdown message before exiting). `SIGHUP` reloads `sweep.toml` in place, matching the `reload` command.
+- **Play read timeout:** `read_timeout_secs` (default `30`, `0` disables) closes stalled Play connections that stop sending data, preventing leaked sessions.
+- **Structured JSON logging:** pass `--log-format json` on the CLI or set `SWEEP_LOG_FORMAT=json` in the environment to emit newline-delimited JSON logs for log aggregators (Loki, Datadog, CloudWatch, etc.).
+- **Config validation:** run `sweep --check [path/to/sweep.toml]` in CI or before reloading to verify syntax and values without starting the proxy.
+
+## Headless Control Socket (`sweep ctl`)
+
+When running without an interactive stdin console (under `systemd`, Docker, or Kubernetes), set `control_socket` in `sweep.toml` (Unix only):
+
+```toml
+control_socket = "sweep.sock"
+```
+
+Relative paths are resolved against `sweep.toml`'s directory. Send any console command to the running proxy with `sweep ctl`:
+
+```sh
+sweep ctl list
+sweep ctl reload
+sweep ctl plugin reload all
+sweep ctl --socket /opt/sweep/sweep.sock servers
+sweep ctl --config /opt/sweep/sweep.toml perm sync
+```
+
+## Running in Docker
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/00phonix00/sweep`:
+
+```sh
+docker run -d --name sweep \
+  -p 25565:25565 \
+  -e SWEEP_LOG_FORMAT=json \
+  -v ./sweep-data:/data \
+  ghcr.io/00phonix00/sweep:latest
+```
+
+`docker stop` sends `SIGTERM`, which Sweep handles cleanly.
 
 ## Running as a Service (`systemd`)
 
-When standard input reaches EOF, Sweep continues running normally without an interactive console. Sending `SIGINT` triggers a clean shutdown (kicking connected players with a shutdown message before exiting).
+When standard input reaches EOF, Sweep continues running normally without an interactive console. `SIGTERM` (systemd's default stop signal) and `SIGINT` both trigger a clean shutdown, and `SIGHUP` reloads `sweep.toml`.
 
 Example `/etc/systemd/system/sweep.service`:
 
@@ -56,8 +101,8 @@ User=sweep
 Group=sweep
 WorkingDirectory=/opt/sweep
 ExecStart=/opt/sweep/sweep /opt/sweep/sweep.toml
+ExecReload=/bin/kill -HUP $MAINPID
 StandardInput=null
-KillSignal=SIGINT
 Restart=on-failure
 RestartSec=5
 

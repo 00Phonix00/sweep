@@ -2,23 +2,27 @@
 
 A small Minecraft proxy written in Rust, meant to replace Velocity for simple networks.
 
+**Documentation:** [00phonix00.github.io/sweep](https://00phonix00.github.io/sweep/)
+
 - **Versions:** Minecraft 1.20.2 – 26.2 (protocols 764–776), all at once.
-- **`/server`** lists servers with live online/offline status; **`/server <name>`** moves the player to that server.
-- **Mojang authentication** (online mode), compression, and encryption.
-- **Player-info forwarding:** `modern` (Velocity/Paper), `legacy` (BungeeCord), or `none`.
-- **Fallback:** if a backend kicks a player or crashes, Sweep moves them to the next server in `try`.
-- **Forced hosts:** route players to specific servers based on the domain they connected with.
+- **`/server`** lists servers with live online/offline status; **`/server <name>`** moves the player to that server, with tab completion and clickable server names.
 - **Seamless switching** (`seamless_switch = true`): changes server with no loading screen at all, like a teleport.
-- **Tab completion** for `/server`, and clickable server names in its list.
-- **Operator console** on stdin, with live **`reload`** of `sweep.toml`.
-- **Admin commands:** `/send`, `/glist`, `/alert`, and `/perm` in game and on the console.
-- **Permissions:** LuckPerms-compatible SQL permissions (SQLite or shared MySQL/MariaDB).
-- **WebAssembly plugins:** sandboxed `.wasm` plugins for events, custom commands, and server routing.
-- **PROXY protocol** (v1 and v2) support for running behind TCPShield, HAProxy, nginx, or load balancers.
+- **Mojang authentication** (online mode), compression, encryption, `prevent_proxy_connections`, `kick_existing_player`, and `max_players` enforcement (`sweep.bypass.max_players`).
+- **Player-info forwarding:** `modern` (Velocity/Paper), `legacy` (BungeeCord), or `none`, plus the **BungeeCord plugin messaging channel**.
+- **Fallback & server groups:** load-balance across server groups (`least-players`, `random`, `first`); if a backend kicks a player or crashes, Sweep moves them to the next server in `try`.
+- **Forced hosts:** route players by connection domain, including wildcard subdomains (`*.example.com`).
+- **Integrated limbo:** built-in virtual void server (`[limbo]`) with automatic backend recovery reconnect (`limbo.reconnect`).
+- **Bedrock support:** Geyser + Floodgate authentication (`[floodgate]`) without requiring Floodgate on backends.
+- **Zero-downtime restart:** `restart` / `/restart` (Unix) transfers 1.20.5+ clients and `exec`s in place without closing the listening socket.
+- **Operations & observability:** login rate limits (`[limits]`), Prometheus metrics (`/metrics`), `/healthz` & `/readyz` probes, `SIGTERM`/`SIGHUP` signal handling, structured JSON logging (`--log-format json`), headless control socket (`sweep ctl`), and `ping_passthrough` (`disabled | description | all`).
+- **Admin commands:** `/send`, `/glist`, `/alert`, `/kick`, `/reload`, `/perm`, `/plugin`, and `/restart` in game and on the console.
+- **Permissions:** LuckPerms-compatible SQL permissions (SQLite or shared MySQL/MariaDB), with `/perm check` and `/perm sync`.
+- **WebAssembly plugins (API 1.8):** sandboxed `.wasm` plugins with hot reload (`plugin load/reload/unload`, `plugins_auto_reload`), Rust (`pdk/`) and TypeScript (`pdk-ts/`) PDKs, and native unit-testing harnesses.
+- **PROXY protocol** (v1 and v2) with optional `proxy_protocol_trusted` CIDR filtering for running behind TCPShield, HAProxy, nginx, or load balancers.
 
 ## Download
 
-Prebuilt binaries for Linux (`x86_64`), macOS (Apple Silicon), and Windows (`x86_64`) are on the [GitHub Releases](https://github.com/00Phonix00/sweep/releases) page.
+Prebuilt binaries for Linux (`x86_64`, `aarch64`), macOS (Apple Silicon), and Windows (`x86_64`) are on the [GitHub Releases](https://github.com/00Phonix00/sweep/releases) page.
 
 On Linux and macOS, make the downloaded binary executable first:
 
@@ -32,6 +36,17 @@ On macOS, Gatekeeper may block an unsigned binary until you clear its quarantine
 xattr -d com.apple.quarantine sweep-macos-aarch64
 ```
 
+### Docker
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry:
+
+```bash
+docker run -d --name sweep \
+  -p 25565:25565 \
+  -v ./sweep-data:/data \
+  ghcr.io/00phonix00/sweep:latest
+```
+
 ## Run
 
 ```bash
@@ -39,9 +54,12 @@ xattr -d com.apple.quarantine sweep-macos-aarch64
 cargo build --release
 ./target/release/sweep            # uses ./sweep.toml, creating it on first run
 ./target/release/sweep my.toml    # or a custom path
+./target/release/sweep --check    # validate sweep.toml and exit
+./target/release/sweep --log-format json
+./target/release/sweep ctl list   # run a command over control_socket
 ```
 
-Set `RUST_LOG=debug` for more detailed logs.
+CLI options: `-h`/`--help`, `-V`/`--version`, `--check [CONFIG_PATH]`, `--log-format <text|json>` (or `SWEEP_LOG_FORMAT`), and `sweep ctl [--socket <PATH> | --config <PATH>] <COMMAND...>`. Set `RUST_LOG=debug` for more detailed logs.
 
 ## Configure
 
@@ -52,11 +70,16 @@ bind = "0.0.0.0:25565"
 motd = "&3A Sweep proxy"
 max_players = 500
 online_mode = true
+prevent_proxy_connections = false
+kick_existing_player = false
 compression_threshold = 256
 forwarding = "modern"
 forwarding_secret = "..."
 seamless_switch = true
 proxy_protocol = false
+proxy_protocol_trusted = []
+ping_passthrough = "disabled"
+read_timeout_secs = 30
 try = ["lobby"]
 
 [servers]
@@ -65,10 +88,12 @@ survival = "127.0.0.1:30067"
 
 [forced_hosts]
 "survival.example.com" = ["survival"]
+"*.example.com" = ["lobby"]
 ```
 
-- **`[forced_hosts]`** maps the address a player joined with (case-insensitive) to a list of servers to try first. If none of them can be reached, Sweep falls back to `try`.
-- **`proxy_protocol = true`** reads the client's real IP from a PROXY protocol v1 or v2 header (as sent by TCPShield, HAProxy, nginx, or cloud load balancers). Only enable this when every connection arrives through such a proxy; otherwise anyone could spoof their IP.
+- **`[forced_hosts]`** maps the address a player joined with (case-insensitive; wildcard subdomains like `*.example.com` supported, with exact matches winning) to a list of servers to try first. If none of them can be reached, Sweep falls back to `try`.
+- **`proxy_protocol = true`** reads the client's real IP from a PROXY protocol v1 or v2 header. Leave `proxy_protocol_trusted` empty when every connection arrives through your upstream proxy, or list trusted IPs/CIDRs so direct local connections (e.g. Geyser) can still connect as plain TCP.
+- Additional sections cover `[groups]`, `[limits]`, `[metrics]`, `[limbo]`, `[permissions]`, and `[floodgate]` — see the [Configuration](https://00phonix00.github.io/sweep/configuration.html) chapter.
 
 Backend servers must have `online-mode=false` in `server.properties`. Then turn on forwarding on each backend:
 
@@ -77,7 +102,7 @@ Backend servers must have `online-mode=false` in `server.properties`. Then turn 
 
 ## Console
 
-Sweep reads commands from stdin while running (if stdin hits EOF, Sweep keeps running without a console):
+Sweep reads commands from stdin while running (if stdin hits EOF, Sweep keeps running without a console; for headless deployments, configure `control_socket` and use `sweep ctl <command>`):
 
 | Command | Description |
 | --- | --- |
@@ -88,20 +113,26 @@ Sweep reads commands from stdin while running (if stdin hits EOF, Sweep keeps ru
 | `kick <player> [reason]` | Disconnect a player |
 | `alert <message>` | Broadcast a message to all players |
 | `perm ...` | Manage users, groups, and permissions (see [docs/permissions.md](docs/permissions.md)) |
+| `plugin <list\|load\|reload\|unload>` | Hot-load, reload, or unload plugins without restarting |
 | `plugins` | List loaded plugins |
 | `<plugin command>` | Run any command registered by a loaded plugin |
 | `reload` | Reload `sweep.toml` |
+| `restart` | Zero-downtime restart without dropping 1.20.5+ clients (Unix) |
 | `stop` | Shut down the proxy |
 
-`reload` applies every setting except `bind` (changing `bind` requires a restart). Pressing `Ctrl-C` also shuts Sweep down cleanly, kicking connected players with a shutdown message before exiting.
+`reload` (or sending `SIGHUP` on Unix) applies every setting except `bind`. Pressing `Ctrl-C` (`SIGINT`) or sending `SIGTERM` shuts Sweep down cleanly, kicking connected players with a shutdown message before exiting.
 
 ## Permissions
 
-Sweep reads and writes LuckPerms' SQL format (SQLite by default, or MySQL/MariaDB shared with LuckPerms on backend Paper servers). Use `/perm` in game or `perm` in the console to manage users, groups, inheritance, wildcards, server-scoped permissions, and temporary nodes. See [docs/permissions.md](docs/permissions.md).
+Sweep reads and writes LuckPerms' SQL format (SQLite by default, or MySQL/MariaDB shared with LuckPerms on backend Paper servers). Use `/perm` in game or `perm` in the console to manage users, groups, inheritance, wildcards, server-scoped permissions, temporary nodes, permission checks (`/perm user <player> permission check`), and manual sync (`/perm sync`). See [docs/permissions.md](docs/permissions.md).
 
 ## Plugins
 
-Drop compiled WebAssembly plugins into `plugins/*.wasm` next to `sweep.toml`. Plugins run in a [wasmi](https://github.com/wasmi-labs/wasmi) sandbox with memory and fuel limits and communicate through a small JSON ABI. A Rust plugin kit is in `pdk/`, example plugins are in `plugin-examples/`, and the full ABI contract is in [docs/plugins.md](docs/plugins.md).
+Drop compiled WebAssembly plugins into `plugins/*.wasm` next to `sweep.toml`. Plugins run in a [wasmi](https://github.com/wasmi-labs/wasmi) sandbox with memory and fuel limits and communicate through a small JSON ABI (API **1.8**). Plugins can be loaded, reloaded, and unloaded live with `plugin load|reload|unload` or automatically watched with `plugins_auto_reload = true`.
+
+- **Rust PDK:** `pdk/` (`sweep-pdk`, including `sweep_pdk::testing::MockHost` for native `cargo test` unit tests) and examples in `plugin-examples/`.
+- **TypeScript (AssemblyScript) PDK:** `pdk-ts/` (`@sweep/pdk`, including `@sweep/pdk/testing` and `hello`/`hub`/`motd` examples).
+- **Full ABI contract:** [docs/plugins.md](docs/plugins.md).
 
 ## Backend status
 

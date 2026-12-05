@@ -47,6 +47,10 @@ bungee_plugin_channel = true
 # Folder with .wasm plugins (see docs/plugins.md), relative to this file.
 plugins_dir = "plugins"
 
+# Watch the plugins folder every 2 seconds and reload changed or new .wasm files
+# automatically (useful during plugin development).
+plugins_auto_reload = false
+
 # Optional 64x64 PNG shown in the server list.
 # favicon = "server-icon.png"
 
@@ -105,6 +109,7 @@ sync_interval_secs = 30
 | `proxy_protocol` | `false` | Expect a PROXY protocol v1 or v2 header on every incoming TCP connection. |
 | `bungee_plugin_channel` | `true` | Answer the BungeeCord plugin messaging channel, used by server selector and hub plugins on the backends (`Connect`, `PlayerCount`, `GetServers`, ...). |
 | `plugins_dir` | `"plugins"` | Directory containing `.wasm` plugin files, resolved relative to `sweep.toml`. |
+| `plugins_auto_reload` | `false` | Check `plugins_dir` every 2 seconds and hot-reload changed `.wasm` files (and load new ones). Meant for plugin development. |
 | `favicon` | unset | Optional path to a 64x64 PNG file, resolved relative to `sweep.toml`, shown in the server list. |
 | `try` | `["lobby"]` | Ordered list of servers tried when a player joins or is kicked from a backend. Must contain at least one known server. |
 

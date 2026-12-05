@@ -14,6 +14,7 @@ Sweep injects permitted proxy commands into the client's command tree so they su
 | `/glist` | List online players, grouped by server. | `sweep.command.glist` | Denied unless granted |
 | `/alert <message>` | Broadcast a message to all connected players. | `sweep.command.alert` | Denied unless granted |
 | `/perm <...>` | Manage users, groups, and permission nodes. | `sweep.command.perm` | Denied unless granted |
+| `/plugin <list\|load\|reload\|unload> ...` | Manage plugins without restarting (see the console command below). | `sweep.command.plugin` | Denied unless granted |
 
 Plugin commands check the `permission` field declared in the plugin's manifest (if any) and are denied unless granted.
 
@@ -31,8 +32,16 @@ Sweep reads commands from standard input while running. The console runs without
 | `alert <message>` | Broadcast a message to all players. |
 | `perm <...>` | Manage users, groups, and permissions. |
 | `plugins` | List loaded plugins and their versions. |
+| `plugin list` | List plugins with version, file, enabled/disabled state and subscribed events. |
+| `plugin load <file.wasm>` | Load a new plugin file from `plugins_dir`. |
+| `plugin reload <name\|all>` | Re-read a plugin's `.wasm` from disk and swap it in. The old instance keeps running if the new one fails to load. |
+| `plugin unload <name>` | Unload a plugin. |
 | `reload` | Reload `sweep.toml` (every setting except `bind`). |
 | `stop` | Shut down the proxy cleanly (`end` and `shutdown` are aliases). |
 | `<plugin command>` | Run any command registered by a loaded plugin. |
+
+### Reloading plugins
+
+`plugin reload` loads and initialises the new instance first; only if that succeeds does it replace the old one, which keeps its place in the plugin order (the order decides which plugin's answer wins). Before the swap Sweep releases what the old instance owned: its timers, in-flight HTTP requests (late answers are dropped), logins it was holding (let through as if timed out), menus it opened (closed without a `gui_close` event) and its NPCs. Its `data_*` values and `plugins/<name>.toml` stay. Tab list, HUD, boss bar, sidebar and name tag settings a plugin set are not tracked per plugin and stay until changed. Players' command trees are refreshed when the plugin's commands change.
 
 Pressing `Ctrl-C` (`SIGINT`) or running `stop` kicks all connected players with a shutdown message and waits briefly so disconnect packets flush before exiting.

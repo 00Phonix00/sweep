@@ -609,4 +609,7 @@ intercepts them at the proxy layer, the backend server never knows they exist.
   starts a fresh instance of it (calling `sweep_init` again; its in-memory state is lost,
   its timers and `data_*` values are kept). After 5 failures in a row the plugin is disabled
   until Sweep restarts.
-- Plugins are loaded at startup. `reload` does not reload plugins.
+- Plugins are loaded at startup. `reload` does not reload plugins; use `plugin reload <name>`
+  (or `plugins_auto_reload = true` during development). A reload creates a new instance (in-memory
+  state is lost) and releases the old instance's timers, HTTP requests, held logins, open menus
+  and NPCs; `data_*` values and the plugin's config file are kept. See the commands page of the book.

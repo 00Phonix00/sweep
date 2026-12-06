@@ -94,6 +94,20 @@ fn write_text(w: &mut Writer, protocol: i32, text: &Text) {
 
 fn write_team_info(w: &mut Writer, protocol: i32, team_name: &str, tag: &NameTag) {
     let display = Text::new().push(team_name, color::WHITE);
+    if protocol >= p::V26_3 {
+        write_text(w, protocol, &display);
+        write_text(w, protocol, &tag.prefix);
+        write_text(w, protocol, &tag.suffix);
+        w.varint(if tag.visible { 0 } else { 1 }).varint(0);
+        if let Some(c) = tag.color.filter(|&c| c <= 15) {
+            w.0.push(1);
+            w.varint(i32::from(c));
+        } else {
+            w.0.push(0);
+        }
+        w.0.push(FLAG_FRIENDLY_FIRE);
+        return;
+    }
     write_text(w, protocol, &display);
     w.0.push(FLAG_FRIENDLY_FIRE);
     if protocol < p::V1_21_5 {
@@ -167,6 +181,18 @@ fn try_filter_backend(
 }
 
 fn skip_team_info(r: &mut Reader<'_>, protocol: i32) -> Result<()> {
+    if protocol >= p::V26_3 {
+        skip_component(r, protocol)?; // display name
+        skip_component(r, protocol)?; // prefix
+        skip_component(r, protocol)?; // suffix
+        r.varint()?; // nametag visibility
+        r.varint()?; // collision rule
+        if r.bytes(1)?[0] != 0 {
+            r.varint()?; // Optional<TeamColor>
+        }
+        r.bytes(1)?; // options (friendly flags)
+        return Ok(());
+    }
     skip_component(r, protocol)?; // display name
     r.bytes(1)?; // friendly flags
     if protocol < p::V1_21_5 {

@@ -8270,7 +8270,7 @@ impl Session<'_> {
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
             self.send_client(&p).await?;
         }
-        if self.proxy.cfg().seamless_switch {
+        if self.proxy.cfg().seamless_switch && self.play.is_some() {
             match self.seamless().await? {
                 Seamless::Done => {
                     for pkt in self.view.after_switch(false) {

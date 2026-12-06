@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
+use sweep::analytics;
 use sweep::{config, console, control, metrics, perms, ping, plugins, session, versions};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -453,6 +455,8 @@ async fn main() -> Result<()> {
 
     tokio::spawn(ping::run(proxy.clone()));
     tokio::spawn(console::run(proxy.clone()));
+    #[cfg(target_os = "linux")]
+    analytics::spawn();
 
     proxy.dispatch_startup_enable();
 

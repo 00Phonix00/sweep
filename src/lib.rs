@@ -1,4 +1,6 @@
 pub mod admin;
+#[cfg(any(target_os = "linux", test))]
+pub mod analytics;
 pub mod anticheat;
 pub mod auth;
 pub mod backend;

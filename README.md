@@ -154,7 +154,7 @@ With `seamless_switch`, Sweep runs the new backend's configuration phase itself,
 
 If anything differs (another version or datapack), or the new server asks for something the player must answer (resource pack, dialog, code of conduct), Sweep falls back to the normal switch automatically. A switch to a different dimension shows the terrain screen, as a portal would.
 
-The per-version packet layouts for this come from [minecraft-data](https://github.com/PrismarineJS/minecraft-data): `tools/gen_packets.py` generates `src/packets.rs` from it and checks every layout it relies on. Screen-free switching covers 1.20.2-26.2; 26.3 isn't in minecraft-data yet, so it gets the normal switch.
+The per-version packet layouts for 1.20.2–26.2 come from [minecraft-data](https://github.com/PrismarineJS/minecraft-data) via `tools/gen_packets.py`, and 26.3 (`777`) is extracted directly from Mojang's official `server-26.3.jar`. Screen-free switching covers all supported versions (1.20.2–26.3).
 
 All packet ids are in `src/versions.rs`. Supporting a new Minecraft version usually takes just one more column there.
 

@@ -6,7 +6,7 @@ Sweep supports Minecraft **1.20.2 through 26.3** (protocol versions 764-777) sim
 
 ## Does screen-free switching work on every version?
 
-Screen-free switching (`seamless_switch = true`) covers Minecraft 1.20.2-26.2. Minecraft 26.3 is not in `minecraft-data` yet, so 26.3 clients automatically use the normal configuration-phase switch.
+Screen-free switching (`seamless_switch = true`) covers all supported versions: Minecraft 1.20.2–26.3 (protocols 764–777).
 
 Screen-free switching was tested on Minecraft 1.21.11; other versions use packet layout tables generated from `minecraft-data` and are untested. Whenever Sweep detects mismatched registries, tags, feature flags, a dimension change, or an interactive configuration packet (resource pack, dialog, or code of conduct), it falls back to the normal switch automatically.
 

@@ -1546,3 +1546,261 @@ async fn seamless_switch_cross_dimension_uses_respawn() {
     // 6. Nether (on "nether") -> End (on "end")
     switch_and_verify(&mut client, proto, &ids, pp, "end", "minecraft:the_end", 77).await;
 }
+
+#[tokio::test]
+async fn seamless_switch_26_3_unloads_chunks_and_remaps_entities() {
+    fn build_login_26_3(entity_id: i32) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.bytes(&entity_id.to_be_bytes())
+            .bool(false) // hardcore
+            .varint(1)
+            .string("minecraft:overworld")
+            .varint(20) // max players
+            .varint(10) // view distance
+            .varint(8) // simulation distance
+            .bool(false) // reduced debug
+            .bool(true) // respawn screen
+            .bool(false) // limited crafting
+            // CommonPlayerSpawnInfo (26.3: VarInt dim_type, optional VarInt prev_game_mode, sea_level)
+            .varint(0) // dimension_type
+            .string("minecraft:overworld")
+            .bytes(&0x1234_5678i64.to_be_bytes())
+            .bytes(&[0u8]) // game_mode
+            .varint(0) // previous_game_mode (OptionalInt.empty())
+            .bool(false) // is_debug
+            .bool(false) // is_flat
+            .bool(false) // has_death_location
+            .varint(0) // portal_cooldown
+            .varint(63) // sea_level
+            .bool(false); // enforces_secure_chat
+        w.0
+    }
+
+    async fn backend_26_3(
+        name: &'static str,
+        entity_id: i32,
+        send_chunk: Option<(i32, i32)>,
+        send_entity_packets: bool,
+        ev: mpsc::UnboundedSender<String>,
+    ) -> String {
+        let proto = 777;
+        let ids = crate::versions::ids(proto).unwrap();
+        let pp = crate::packets::play_packets(proto).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let ev = ev.clone();
+                tokio::spawn(async move {
+                    let mut c = Conn::new(s);
+                    let _hs = c.read().await.unwrap();
+                    let _start = c.read().await.unwrap();
+                    let mut w = Writer::new();
+                    w.varint(16);
+                    c.send(&w.packet(0x03)).await.unwrap();
+                    c.set_compression(16);
+                    c.send(&Packet::new(0x02, vec![])).await.unwrap();
+                    assert_eq!(c.read().await.unwrap().id, 0x03);
+
+                    let mut w = Writer::new();
+                    w.string("sweep:server").bytes(name.as_bytes());
+                    c.send(&w.packet(ids.cfg_cb_plugin)).await.unwrap();
+                    c.send(&Packet::new(
+                        ids.cfg_cb_registry,
+                        b"vanilla-26-3-registry".to_vec(),
+                    ))
+                    .await
+                    .unwrap();
+                    loop {
+                        let p = c.read().await.unwrap();
+                        if p.id == ids.cfg_sb_client_info {
+                            break;
+                        }
+                    }
+                    c.send(&Packet::new(ids.cfg_cb_finish, vec![]))
+                        .await
+                        .unwrap();
+                    while c.read().await.unwrap().id != ids.cfg_sb_finish_ack {}
+
+                    c.send(&Packet::new(
+                        pp.cb_login.unwrap(),
+                        build_login_26_3(entity_id),
+                    ))
+                    .await
+                    .unwrap();
+
+                    if let Some((cx, cz)) = send_chunk {
+                        let mut chunk = Writer::new();
+                        chunk
+                            .bytes(&cx.to_be_bytes())
+                            .bytes(&cz.to_be_bytes())
+                            .bytes(&[0u8; 4]);
+                        c.send(&chunk.packet(pp.cb_map_chunk.unwrap()))
+                            .await
+                            .unwrap();
+                    }
+
+                    if send_entity_packets {
+                        // Entity status (Int0)
+                        let mut status = Writer::new();
+                        status.bytes(&entity_id.to_be_bytes()).bytes(&[24u8]);
+                        c.send(&status.packet(pp.cb_entity_status.unwrap()))
+                            .await
+                            .unwrap();
+
+                        // 26.3 SWING_ANIMATION (0x7B, VarInt0)
+                        let mut swing = Writer::new();
+                        swing.varint(entity_id).varint(0).varint(1);
+                        c.send(&swing.packet(0x7B)).await.unwrap();
+                    }
+
+                    c.send(&Packet::new(ids.play_cb_commands, vec![1, 0, 0, 0]))
+                        .await
+                        .unwrap();
+
+                    while let Ok(Some(p)) = c.reader.read().await {
+                        if p.id == 0x2A {
+                            // entity_action (VarInt0)
+                            let target = p.reader().varint().unwrap();
+                            let _ = ev.send(format!("{name}:entity_action:{target}"));
+                        } else if p.id == 0x3F {
+                            // spectate_entity (OptionalVarInt0)
+                            let raw = p.reader().varint().unwrap();
+                            let _ = ev.send(format!("{name}:spectate:{raw}"));
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    let proto = 777;
+    let ids = crate::versions::ids(proto).unwrap();
+    let pp = crate::packets::play_packets(proto).expect("26.3 (777) must have PlayPackets");
+    assert_eq!(pp.cb_login, Some(0x32));
+    assert_eq!(pp.cb_map_chunk, Some(0x2E));
+    assert_eq!(pp.cb_unload_chunk, Some(0x26));
+
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = backend_26_3("a", 10, Some((3, -2)), false, ev_tx.clone()).await;
+    let b = backend_26_3("b", 77, None, true, ev_tx).await;
+
+    let (addr, _proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            try_servers: Some(vec!["a".into()]),
+            ..Default::default()
+        },
+        &[("a", a), ("b", b)],
+    )
+    .await;
+
+    // 1. Join backend "a" as a 26.3 (777) client (client_id = 10).
+    let mut client = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(proto).string("localhost").u16(25565).varint(2);
+    client.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Player263").uuid(&uuid::Uuid::nil());
+    client.send(&w.packet(0x00)).await.unwrap();
+    let comp = expect(&mut client, 0x03).await;
+    client.set_compression(comp.reader().varint().unwrap());
+    expect(&mut client, 0x02).await;
+    client.send(&Packet::new(0x03, vec![])).await.unwrap();
+    client
+        .send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+        .await
+        .unwrap();
+    expect(&mut client, ids.cfg_cb_plugin).await;
+    expect(&mut client, ids.cfg_cb_registry).await;
+    expect(&mut client, ids.cfg_cb_finish).await;
+    client
+        .send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+
+    let login = expect(&mut client, 0x32).await;
+    assert_eq!(
+        crate::seamless::parse_login(&login.data, proto)
+            .unwrap()
+            .dimension
+            .name,
+        "minecraft:overworld"
+    );
+    expect(&mut client, 0x2E).await; // map_chunk (3, -2)
+    read_until(&mut client, ids.play_cb_commands).await;
+
+    // 2. Switch to backend "b" in the same dimension (Overworld).
+    let mut w = Writer::new();
+    w.string("server b");
+    client
+        .send(&w.packet(ids.play_sb_unsigned_command.unwrap()))
+        .await
+        .unwrap();
+
+    let mut saw_unload_chunk = false;
+    let mut saw_remapped_status = false;
+    let mut saw_remapped_swing = false;
+
+    loop {
+        let p = tokio::time::timeout(Duration::from_secs(5), client.read())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            p.id, ids.play_cb_start_config,
+            "26.3 same-dimension seamless switch must stay in Play (no StartConfiguration)"
+        );
+        assert_ne!(
+            p.id, 0x32,
+            "26.3 same-dimension seamless switch must not send Login in Play"
+        );
+        if p.id == 0x26 {
+            let mut r = p.reader();
+            let cz = r.i32().unwrap();
+            let cx = r.i32().unwrap();
+            if (cx, cz) == (3, -2) {
+                saw_unload_chunk = true;
+            }
+        } else if p.id == 0x22 {
+            let mut r = p.reader();
+            let eid = r.i32().unwrap();
+            let status = r.bytes(1).unwrap()[0];
+            if status == 24 {
+                assert_eq!(eid, 10, "entity_status entity_id 77 must remap to 10");
+                saw_remapped_status = true;
+            }
+        } else if p.id == 0x7B {
+            let eid = p.reader().varint().unwrap();
+            assert_eq!(eid, 10, "SWING_ANIMATION entity_id 77 must remap to 10");
+            saw_remapped_swing = true;
+        } else if p.id == ids.play_cb_commands {
+            break;
+        }
+    }
+
+    assert!(saw_unload_chunk, "must unload chunk (3, -2) via 0x26");
+    assert!(saw_remapped_status, "must remap entity_status to client_id");
+    assert!(
+        saw_remapped_swing,
+        "must remap 26.3 SWING_ANIMATION (0x7B) to client_id"
+    );
+
+    // 3. Verify serverbound entity_action (0x2A) and spectate_entity (0x3F, OptionalVarInt0).
+    let mut act = Writer::new();
+    act.varint(10).varint(0).varint(0);
+    client.send(&act.packet(0x2A)).await.unwrap();
+    assert_eq!(next_event(&mut ev).await, "b:entity_action:77");
+
+    let mut spec = Writer::new();
+    spec.varint(10 + 1); // OptionalInt.of(10)
+    client.send(&spec.packet(0x3F)).await.unwrap();
+    assert_eq!(next_event(&mut ev).await, "b:spectate:78"); // OptionalInt.of(77)
+
+    let mut spec_none = Writer::new();
+    spec_none.varint(0); // OptionalInt.empty()
+    client.send(&spec_none.packet(0x3F)).await.unwrap();
+    assert_eq!(next_event(&mut ev).await, "b:spectate:0");
+}

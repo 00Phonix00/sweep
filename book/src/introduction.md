@@ -4,7 +4,7 @@ Sweep is a small Minecraft proxy written in Rust, meant to replace Velocity for 
 
 ## Features
 
-- **Minecraft versions:** supports 1.20.2 through 26.2 (protocols 764-776) simultaneously.
+- **Minecraft versions:** supports 1.20.2 through 26.3 (protocols 764-777) simultaneously.
 - **Server switching:** `/server` lists servers with live online/offline status and clickable names; `/server <name>` moves the player to that server.
 - **Seamless switching:** when `seamless_switch = true`, switches between compatible servers without showing a loading screen.
 - **Authentication and transport:** Mojang online-mode authentication, zlib compression, encryption, `prevent_proxy_connections`, `kick_existing_player`, and `max_players` enforcement (`sweep.bypass.max_players`).

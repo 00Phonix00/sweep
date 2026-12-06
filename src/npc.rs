@@ -2,7 +2,7 @@
 //! and serverbound interact/attack/movement parsing.
 //!
 //! Pure protocol building blocks with no session state or I/O. Unsupported protocols
-//! (such as 776 / 26.2, which lacks entity registry ids) return `None` from
+//! (such as 776 / 26.2 and 777 / 26.3, which lack entity registry ids) return `None` from
 //! [`entity_data`] and empty packet lists from the encoders.
 
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -56,7 +56,7 @@ pub struct EntityData {
     pub skin_index: u8,
 }
 
-/// Returns the entity registry data for `protocol`, or `None` if unsupported (including 776).
+/// Returns the entity registry data for `protocol`, or `None` if unsupported (including 776, 777).
 pub fn entity_data(protocol: i32) -> Option<EntityData> {
     match protocol {
         764 => Some(EntityData {
@@ -660,14 +660,17 @@ mod tests {
         assert_eq!(entity_data(775).unwrap().player_type, 155);
         assert_eq!(entity_data(775).unwrap().text_display_type, 131);
         assert!(entity_data(776).is_none());
+        assert!(entity_data(777).is_none());
         assert!(entity_data(763).is_none());
 
         let npc = sample_npc(true, vec!["&bTest".into()]);
-        assert!(spawn_packets(&npc, 776).is_empty());
-        assert!(despawn_packets(&npc, 776).is_empty());
-        assert!(hologram_update_packets(&npc, 776, true).is_empty());
-        assert!(move_packets(&npc, 776).is_empty());
-        assert!(look_packets(&npc, 776, 0.0, 0.0).is_empty());
+        for proto in [776, 777] {
+            assert!(spawn_packets(&npc, proto).is_empty());
+            assert!(despawn_packets(&npc, proto).is_empty());
+            assert!(hologram_update_packets(&npc, proto, true).is_empty());
+            assert!(move_packets(&npc, proto).is_empty());
+            assert!(look_packets(&npc, proto, 0.0, 0.0).is_empty());
+        }
     }
 
     #[test]

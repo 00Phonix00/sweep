@@ -44,7 +44,7 @@ mode = "rotate"
 
 # List of 2-line MOTD entries (each entry's lines are joined with `\n`).
 motds = [
-  ["&b&lSWEEP NETWORK &8- &71.20.2 - 26.2", "&7Welcome! &f{online}&7/&f{max} &7players online"],
+  ["&b&lSWEEP NETWORK &8- &71.20.2 - 26.3", "&7Welcome! &f{online}&7/&f{max} &7players online"],
   ["&b&lSWEEP NETWORK &8- &aSurvival &7& &eLobby", "&7Connect via &f{host}"],
 ]
 

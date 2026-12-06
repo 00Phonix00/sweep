@@ -228,7 +228,11 @@ fn read_dimension(r: &mut Reader<'_>, protocol: i32) -> Result<Dimension> {
 }
 
 fn skip_common_spawn_info_tail(r: &mut Reader<'_>, protocol: i32) -> Result<()> {
-    r.bytes(1)?; // previous game mode
+    if protocol >= p::V26_3 {
+        r.varint()?; // optional previous game mode (0 = none, id + 1 = present)
+    } else {
+        r.bytes(1)?; // previous game mode
+    }
     r.bool()?; // is debug
     r.bool()?; // is flat
     if r.bool()? {
@@ -259,7 +263,11 @@ pub fn parse_login(data: &[u8], protocol: i32) -> Result<LoginInfo> {
     let spawn_start = r.remaining();
     let dimension = read_dimension(&mut r, protocol)?;
     r.i64()?; // hashed seed
-    let game_mode = r.bytes(1)?[0];
+    let game_mode = if protocol >= p::V26_3 {
+        u8::try_from(r.varint()?)?
+    } else {
+        r.bytes(1)?[0]
+    };
     let common_spawn_info = if skip_common_spawn_info_tail(&mut r, protocol).is_ok() {
         let used = spawn_start.len() - r.remaining().len();
         Some(spawn_start[..used].to_vec())
@@ -790,6 +798,42 @@ mod tests {
             assert_eq!(parsed.common_spawn_info.as_deref(), Some(&spawn_774.0[..]));
             assert!(crate::packets::play_packets(proto).is_some());
         }
+
+        // 26.3 (777): game_mode and optional previous_game_mode are VarInts;
+        // play_packets(777) is None (falls back to normal configuration-phase switch).
+        let mut spawn_777 = Writer::new();
+        spawn_777
+            .varint(2)
+            .string("minecraft:the_end")
+            .bytes(&7i64.to_be_bytes())
+            .varint(1) // creative
+            .varint(0) // previous_game_mode = None
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .varint(0)
+            .varint(63); // sea_level
+        let mut login_777 = Writer::new();
+        login_777
+            .bytes(&33i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:the_end")
+            .varint(20)
+            .varint(10)
+            .varint(8)
+            .bool(false)
+            .bool(true)
+            .bool(false)
+            .bytes(&spawn_777.0)
+            .bool(false); // enforces_secure_chat
+        let parsed_777 = parse_login(&login_777.0, 777).unwrap();
+        assert_eq!(parsed_777.game_mode, 1);
+        assert_eq!(
+            parsed_777.common_spawn_info.as_deref(),
+            Some(&spawn_777.0[..])
+        );
+        assert!(crate::packets::play_packets(777).is_none());
     }
 
     #[test]

@@ -578,14 +578,24 @@ pub fn rewrite_login_packet(
     r.string(32767)?;
     r.i64()?; // hashed seed
     let mid_len = mid_start.len() - r.remaining().len();
-    let _old_gamemode = r.bytes(1)?[0];
+    if protocol >= p::V26_3 {
+        let _old_gamemode = r.varint()?;
+    } else {
+        let _old_gamemode = r.bytes(1)?[0];
+    }
     let tail = r.remaining();
 
     let mut out = Vec::with_capacity(captured_login.len());
     out.extend_from_slice(&entity_id.to_be_bytes());
     out.push(0); // is_hardcore = false
     out.extend_from_slice(&mid_start[..mid_len]);
-    out.push(gamemode.id());
+    if protocol >= p::V26_3 {
+        let mut gm = Writer::new();
+        gm.varint(i32::from(gamemode.id()));
+        out.extend_from_slice(&gm.0);
+    } else {
+        out.push(gamemode.id());
+    }
     out.extend_from_slice(tail);
     Ok(Packet::new(ids.play_cb_login, out))
 }

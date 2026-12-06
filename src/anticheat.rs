@@ -398,7 +398,11 @@ pub fn parse_cb_respawn_gamemode(data: &[u8], protocol: i32) -> Option<u8> {
     }
     r.string(32767).ok()?; // dimension name
     r.i64().ok()?; // hashed seed
-    Some(r.bytes(1).ok()?[0])
+    if protocol >= p::V26_3 {
+        u8::try_from(r.varint().ok()?).ok()
+    } else {
+        Some(r.bytes(1).ok()?[0])
+    }
 }
 
 /// Parses `(entity_id, x, y, z)` from `play_cb_spawn_entity`.
@@ -2760,5 +2764,13 @@ mod tests {
         let mut w = Writer::new();
         w.varint(77);
         assert_eq!(parse_sb_attack(&w.0), Some(77));
+
+        // 26.3 respawn gamemode (VarInt)
+        let mut w = Writer::new();
+        w.varint(0)
+            .string("minecraft:overworld")
+            .bytes(&0i64.to_be_bytes())
+            .varint(1);
+        assert_eq!(parse_cb_respawn_gamemode(&w.0, p::V26_3), Some(1));
     }
 }

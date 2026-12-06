@@ -16,7 +16,7 @@ The `selector` example plugin (`plugin-examples/selector`) uses Sweep's plugin A
 1. Copy `plugin-selector.wasm` from the release assets (or build `plugin-examples/selector` with `cargo build --release --target wasm32-unknown-unknown` and copy `target/wasm32-unknown-unknown/release/selector.wasm`) into Sweep's `plugins/` directory next to `sweep.toml`.
 2. Start Sweep. On the first player connection or `/servers` command, Sweep writes the default `plugins/selector.toml` if it does not already exist.
 
-> **Note:** GUI menus require Minecraft 1.20.2–26.1 clients. Minecraft 26.2 clients are not supported for GUI menus yet.
+> **Note:** GUI menus require Minecraft 1.20.2–26.1 clients. Minecraft 26.2–26.3 clients are not supported for GUI menus yet.
 
 ## Commands and Permissions
 

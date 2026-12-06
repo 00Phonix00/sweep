@@ -7,7 +7,7 @@
     "exported_at": "2026-04-12T00:00:00+00:00",
     "name": "Sweep",
     "author": "00Phonix00",
-    "description": "Sweep is a lightweight Minecraft proxy written in Rust for Minecraft 1.20.2 - 26.2 with seamless server switching, LuckPerms-compatible SQL permissions, integrated limbo, Floodgate support, and sandboxed WebAssembly plugins.",
+    "description": "Sweep is a lightweight Minecraft proxy written in Rust for Minecraft 1.20.2 - 26.3 with seamless server switching, LuckPerms-compatible SQL permissions, integrated limbo, Floodgate support, and sandboxed WebAssembly plugins.",
     "features": [],
     "docker_images": {
         "Debian": "ghcr.io/parkervcp/yolks:debian"

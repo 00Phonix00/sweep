@@ -4,7 +4,7 @@ A small Minecraft proxy written in Rust, meant to replace Velocity for simple ne
 
 **Documentation:** [00phonix00.github.io/sweep](https://00phonix00.github.io/sweep/)
 
-- **Versions:** Minecraft 1.20.2 – 26.2 (protocols 764–776), all at once.
+- **Versions:** Minecraft 1.20.2 – 26.3 (protocols 764–777), all at once.
 - **`/server`** lists servers with live online/offline status; **`/server <name>`** moves the player to that server, with tab completion and clickable server names.
 - **Seamless switching** (`seamless_switch = true`): changes server with no loading screen at all, like a teleport.
 - **Mojang authentication** (online mode), compression, encryption, `prevent_proxy_connections`, `kick_existing_player`, and `max_players` enforcement (`sweep.bypass.max_players`).
@@ -154,7 +154,7 @@ With `seamless_switch`, Sweep runs the new backend's configuration phase itself,
 
 If anything differs (another version or datapack), or the new server asks for something the player must answer (resource pack, dialog, code of conduct), Sweep falls back to the normal switch automatically. A switch to a different dimension shows the terrain screen, as a portal would.
 
-The per-version packet layouts for this come from [minecraft-data](https://github.com/PrismarineJS/minecraft-data): `tools/gen_packets.py` generates `src/packets.rs` from it and checks every layout it relies on. Screen-free switching covers 1.20.2-26.1; 26.2 isn't in minecraft-data yet, so it gets the normal switch.
+The per-version packet layouts for this come from [minecraft-data](https://github.com/PrismarineJS/minecraft-data): `tools/gen_packets.py` generates `src/packets.rs` from it and checks every layout it relies on. Screen-free switching covers 1.20.2-26.2; 26.3 isn't in minecraft-data yet, so it gets the normal switch.
 
 All packet ids are in `src/versions.rs`. Supporting a new Minecraft version usually takes just one more column there.
 

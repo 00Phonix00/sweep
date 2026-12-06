@@ -357,8 +357,10 @@ mod tests {
             assert_eq!(item_id(pr, "minecraft:diamond"), Some(d));
         }
         assert!(!supported(776));
+        assert!(!supported(777));
         assert!(!supported(763));
         assert_eq!(item_id(776, "stone"), None);
+        assert_eq!(item_id(777, "stone"), None);
         assert_eq!(item_id(774, "not_a_real_item"), None);
     }
 
@@ -368,14 +370,16 @@ mod tests {
             encode_slot(774, Some(&plain("not_real", 1))).unwrap_err(),
             "unknown item 'not_real'"
         );
-        assert_eq!(
-            encode_slot(776, Some(&plain("stone", 1))).unwrap_err(),
-            "GUI menus are not supported for this client version"
-        );
-        assert_eq!(
-            encode_slot(776, None).unwrap_err(),
-            "GUI menus are not supported for this client version"
-        );
+        for proto in [776, 777] {
+            assert_eq!(
+                encode_slot(proto, Some(&plain("stone", 1))).unwrap_err(),
+                "GUI menus are not supported for this client version"
+            );
+            assert_eq!(
+                encode_slot(proto, None).unwrap_err(),
+                "GUI menus are not supported for this client version"
+            );
+        }
     }
 
     #[test]

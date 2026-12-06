@@ -5,9 +5,9 @@
 //! Ids were taken from the protocol tables (cross-checked against Velocity's StateRegistry).
 
 pub const MIN_PROTOCOL: i32 = 764; // 1.20.2: first version with the configuration phase
-pub const MAX_PROTOCOL: i32 = 776; // 26.2
+pub const MAX_PROTOCOL: i32 = 777; // 26.3
 
-pub const VERSION_RANGE: &str = "1.20.2-26.2";
+pub const VERSION_RANGE: &str = "1.20.2-26.3";
 
 /// Protocol numbers that mark a version boundary.
 pub mod p {
@@ -21,6 +21,7 @@ pub mod p {
     pub const V1_21_9: i32 = 773;
     pub const V26_1: i32 = 775;
     pub const V26_2: i32 = 776;
+    pub const V26_3: i32 = 777;
 }
 
 pub fn name(protocol: i32) -> &'static str {
@@ -38,6 +39,7 @@ pub fn name(protocol: i32) -> &'static str {
         774 => "1.21.11",
         775 => "26.1",
         776 => "26.2",
+        777 => "26.3",
         _ => "unknown",
     }
 }
@@ -263,6 +265,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x72),
                 (V1_21_9, 0x77),
                 (V26_1, 0x79),
+                (V26_3, 0x7C),
             ],
         ),
         play_cb_start_config: pick(
@@ -275,6 +278,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x6F),
                 (V1_21_9, 0x74),
                 (V26_1, 0x76),
+                (V26_3, 0x78),
             ],
         ),
         play_cb_commands: pick(pr, &[(V1_20_2, 0x11), (V1_21_5, 0x10)]),
@@ -292,7 +296,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
 
         cfg_cb_cookie_request: (pr >= V1_20_5).then_some(0x00),
         cfg_sb_cookie_response: (pr >= V1_20_5).then_some(0x01),
-        cfg_cb_transfer: (pr >= V1_20_5).then_some(0x0B),
+        cfg_cb_transfer: (pr >= V1_20_5).then(|| pick(pr, &[(V1_20_5, 0x0B), (V26_3, 0x0C)])),
         login_cb_cookie_request: (pr >= V1_20_5).then_some(0x05),
         login_sb_cookie_response: (pr >= V1_20_5).then_some(0x04),
         cfg_cb_keepalive: pick(pr, &[(V1_20_2, 0x03), (V1_20_5, 0x04)]),
@@ -300,14 +304,31 @@ pub fn ids(protocol: i32) -> Option<Ids> {
         cfg_cb_ping: pick(pr, &[(V1_20_2, 0x04), (V1_20_5, 0x05)]),
         cfg_sb_pong: pick(pr, &[(V1_20_2, 0x04), (V1_20_5, 0x05)]),
         cfg_cb_registry: pick(pr, &[(V1_20_2, 0x05), (V1_20_5, 0x07)]),
-        cfg_cb_feature_flags: pick(pr, &[(V1_20_2, 0x07), (V1_20_3, 0x08), (V1_20_5, 0x0C)]),
-        cfg_cb_tags: pick(pr, &[(V1_20_2, 0x08), (V1_20_3, 0x09), (V1_20_5, 0x0D)]),
+        cfg_cb_feature_flags: pick(
+            pr,
+            &[
+                (V1_20_2, 0x07),
+                (V1_20_3, 0x08),
+                (V1_20_5, 0x0C),
+                (V26_3, 0x0D),
+            ],
+        ),
+        cfg_cb_tags: pick(
+            pr,
+            &[
+                (V1_20_2, 0x08),
+                (V1_20_3, 0x09),
+                (V1_20_5, 0x0D),
+                (V26_3, 0x0E),
+            ],
+        ),
         cfg_cb_finish: pick(pr, &[(V1_20_2, 0x02), (V1_20_5, 0x03)]),
-        cfg_cb_known_packs: (pr >= V1_20_5).then_some(0x0E),
+        cfg_cb_known_packs: (pr >= V1_20_5).then(|| pick(pr, &[(V1_20_5, 0x0E), (V26_3, 0x0F)])),
         cfg_sb_known_packs: (pr >= V1_20_5).then_some(0x07),
         cfg_cb_resource_pack: pick(pr, &[(V1_20_2, 0x06), (V1_20_3, 0x07), (V1_20_5, 0x09)]),
-        cfg_cb_show_dialog: (pr >= V1_21_6).then_some(0x12),
-        cfg_cb_code_of_conduct: (pr >= V1_21_9).then_some(0x13),
+        cfg_cb_show_dialog: (pr >= V1_21_6).then(|| pick(pr, &[(V1_21_6, 0x12), (V26_3, 0x13)])),
+        cfg_cb_code_of_conduct: (pr >= V1_21_9)
+            .then(|| pick(pr, &[(V1_21_9, 0x13), (V26_3, 0x14)])),
 
         play_cb_player_info_update: pick(
             pr,
@@ -318,6 +339,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x3F),
                 (V1_21_9, 0x44),
                 (V26_1, 0x46),
+                (V26_3, 0x47),
             ],
         ),
         play_cb_player_info_remove: pick(
@@ -329,6 +351,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x3E),
                 (V1_21_9, 0x43),
                 (V26_1, 0x45),
+                (V26_3, 0x46),
             ],
         ),
         play_cb_boss_bar: pick(pr, &[(V1_20_2, 0x0A), (V1_21_5, 0x09)]),
@@ -343,11 +366,13 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x73),
                 (V1_21_9, 0x78),
                 (V26_1, 0x7A),
+                (V26_3, 0x7D),
             ],
         ),
 
-        // 26.2 (776) keeps the same play packet ids as 26.1 (775); confirmed against
-        // minecraft.wiki's 26.2 (protocol 776) packet table.
+        // 26.2 (776) keeps the same play packet ids as 26.1 (775).
+        // 26.3 (777) verified directly from Mojang's official 26.3 server jar
+        // (GameProtocols / ConfigurationProtocols / LoginProtocols) and Velocity's StateRegistry.
         play_cb_update_objectives: pick(
             pr,
             &[
@@ -358,6 +383,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x63),
                 (V1_21_9, 0x68),
                 (V26_1, 0x6A),
+                (V26_3, 0x6C),
             ],
         ),
         play_cb_display_objective: pick(
@@ -370,6 +396,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x5B),
                 (V1_21_9, 0x60),
                 (V26_1, 0x62),
+                (V26_3, 0x64),
             ],
         ),
         play_cb_update_score: pick(
@@ -382,6 +409,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x67),
                 (V1_21_9, 0x6C),
                 (V26_1, 0x6E),
+                (V26_3, 0x70),
             ],
         ),
         play_cb_reset_score: (pr >= V1_20_3).then(|| {
@@ -394,6 +422,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                     (V1_21_5, 0x48),
                     (V1_21_9, 0x4D),
                     (V26_1, 0x4F),
+                    (V26_3, 0x50),
                 ],
             )
         }),
@@ -407,6 +436,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x66),
                 (V1_21_9, 0x6B),
                 (V26_1, 0x6D),
+                (V26_3, 0x6F),
             ],
         ),
         play_cb_keepalive: pick(
@@ -418,6 +448,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x26),
                 (V1_21_9, 0x2B),
                 (V26_1, 0x2C),
+                (V26_3, 0x2D),
             ],
         ),
         play_sb_keepalive: pick(
@@ -440,6 +471,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                     (V1_21_5, 0x71),
                     (V1_21_9, 0x76),
                     (V26_1, 0x78),
+                    (V26_3, 0x7A),
                 ],
             )
         }),
@@ -451,6 +483,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                     (V1_21_2, 0x7A),
                     (V1_21_9, 0x7F),
                     (V26_1, 0x81),
+                    (V26_3, 0x84),
                 ],
             )
         }),
@@ -465,6 +498,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x6B),
                 (V1_21_9, 0x70),
                 (V26_1, 0x72),
+                (V26_3, 0x74),
             ],
         ),
         play_cb_title_subtitle: pick(
@@ -477,6 +511,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x69),
                 (V1_21_9, 0x6E),
                 (V26_1, 0x70),
+                (V26_3, 0x72),
             ],
         ),
         play_cb_title_times: pick(
@@ -489,6 +524,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x6C),
                 (V1_21_9, 0x71),
                 (V26_1, 0x73),
+                (V26_3, 0x75),
             ],
         ),
         play_cb_action_bar: pick(
@@ -501,6 +537,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x50),
                 (V1_21_9, 0x55),
                 (V26_1, 0x57),
+                (V26_3, 0x59),
             ],
         ),
         play_cb_entity_sound: pick(
@@ -513,6 +550,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x6D),
                 (V1_21_9, 0x72),
                 (V26_1, 0x74),
+                (V26_3, 0x76),
             ],
         ),
         play_cb_stop_sound: pick(
@@ -525,6 +563,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x70),
                 (V1_21_9, 0x75),
                 (V26_1, 0x77),
+                (V26_3, 0x79),
             ],
         ),
         play_cb_open_screen: pick(
@@ -536,6 +575,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x34),
                 (V1_21_9, 0x39),
                 (V26_1, 0x3B),
+                (V26_3, 0x3C),
             ],
         ),
         play_cb_container_content: pick(pr, &[(V1_20_2, 0x13), (V1_21_5, 0x12)]),
@@ -572,6 +612,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x5C),
                 (V1_21_9, 0x61),
                 (V26_1, 0x63),
+                (V26_3, 0x65),
             ],
         ),
         play_cb_remove_entities: pick(
@@ -583,6 +624,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x46),
                 (V1_21_9, 0x4B),
                 (V26_1, 0x4D),
+                (V26_3, 0x4E),
             ],
         ),
         play_cb_head_rotation: pick(
@@ -595,6 +637,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x4C),
                 (V1_21_9, 0x51),
                 (V26_1, 0x53),
+                (V26_3, 0x55),
             ],
         ),
         play_cb_entity_rotation: pick(
@@ -606,6 +649,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x31),
                 (V1_21_9, 0x36),
                 (V26_1, 0x38),
+                (V26_3, 0x39),
             ],
         ),
         play_cb_entity_teleport: pick(
@@ -618,6 +662,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x76),
                 (V1_21_9, 0x7B),
                 (V26_1, 0x7D),
+                (V26_3, 0x80),
             ],
         ),
         play_sb_interact: pick(
@@ -664,6 +709,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x2B),
                 (V1_21_9, 0x30),
                 (V26_1, 0x31),
+                (V26_3, 0x32),
             ],
         ),
         play_cb_map_chunk: pick(
@@ -675,6 +721,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x27),
                 (V1_21_9, 0x2C),
                 (V26_1, 0x2D),
+                (V26_3, 0x2E),
             ],
         ),
         play_cb_unload_chunk: pick(
@@ -685,6 +732,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_2, 0x22),
                 (V1_21_5, 0x21),
                 (V1_21_9, 0x25),
+                (V26_3, 0x26),
             ],
         ),
         play_cb_game_state_change: pick(
@@ -695,6 +743,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_2, 0x23),
                 (V1_21_5, 0x22),
                 (V1_21_9, 0x26),
+                (V26_3, 0x27),
             ],
         ),
         play_cb_abilities: pick(
@@ -706,6 +755,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x39),
                 (V1_21_9, 0x3E),
                 (V26_1, 0x40),
+                (V26_3, 0x41),
             ],
         ),
         play_cb_position: pick(
@@ -717,6 +767,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x41),
                 (V1_21_9, 0x46),
                 (V26_1, 0x48),
+                (V26_3, 0x49),
             ],
         ),
         play_cb_update_view_position: pick(
@@ -729,6 +780,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x57),
                 (V1_21_9, 0x5C),
                 (V26_1, 0x5E),
+                (V26_3, 0x60),
             ],
         ),
         play_sb_teleport_confirm: 0x00,
@@ -765,6 +817,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x5E),
                 (V1_21_9, 0x63),
                 (V26_1, 0x65),
+                (V26_3, 0x67),
             ],
         ),
         play_cb_respawn: pick(
@@ -777,6 +830,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x4B),
                 (V1_21_9, 0x50),
                 (V26_1, 0x52),
+                (V26_3, 0x54),
             ],
         ),
         play_cb_rel_entity_move: pick(
@@ -788,6 +842,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x2E),
                 (V1_21_9, 0x33),
                 (V26_1, 0x35),
+                (V26_3, 0x36),
             ],
         ),
         play_cb_entity_move_look: pick(
@@ -799,6 +854,7 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V1_21_5, 0x2F),
                 (V1_21_9, 0x34),
                 (V26_1, 0x36),
+                (V26_3, 0x37),
             ],
         ),
         play_cb_entity_position_sync: (pr >= V1_21_2)
@@ -817,7 +873,8 @@ mod tests {
             assert_ne!(name(pr), "unknown");
         }
         assert!(ids(763).is_none());
-        assert!(ids(777).is_none());
+        assert!(ids(778).is_none());
+        assert_eq!(name(777), "26.3");
     }
 
     #[test]
@@ -1135,5 +1192,69 @@ mod tests {
         assert_eq!(ids(770).unwrap().play_cb_store_cookie, Some(0x71));
         assert_eq!(ids(773).unwrap().play_cb_transfer, Some(0x7F));
         assert_eq!(ids(773).unwrap().play_cb_store_cookie, Some(0x76));
+
+        let v = ids(777).unwrap(); // 26.3
+        assert_eq!(v.cfg_cb_transfer, Some(0x0C));
+        assert_eq!(v.cfg_cb_feature_flags, 0x0D);
+        assert_eq!(v.cfg_cb_tags, 0x0E);
+        assert_eq!(v.cfg_cb_known_packs, Some(0x0F));
+        assert_eq!(v.cfg_cb_show_dialog, Some(0x13));
+        assert_eq!(v.cfg_cb_code_of_conduct, Some(0x14));
+        assert_eq!(v.login_cb_cookie_request, Some(0x05));
+        assert_eq!(v.login_sb_cookie_response, Some(0x04));
+        assert_eq!(v.play_cb_plugin, 0x18);
+        assert_eq!(v.play_sb_plugin, 0x16);
+        assert_eq!(v.play_cb_disconnect, 0x20);
+        assert_eq!(v.play_sb_chat, 0x09);
+        assert_eq!(v.play_cb_system_chat, 0x7C);
+        assert_eq!(v.play_cb_start_config, 0x78);
+        assert_eq!(v.play_cb_player_info_remove, 0x46);
+        assert_eq!(v.play_cb_player_info_update, 0x47);
+        assert_eq!(v.play_cb_header_footer, 0x7D);
+        assert_eq!(v.play_cb_update_objectives, 0x6C);
+        assert_eq!(v.play_cb_display_objective, 0x64);
+        assert_eq!(v.play_cb_update_score, 0x70);
+        assert_eq!(v.play_cb_reset_score, Some(0x50));
+        assert_eq!(v.play_cb_teams, 0x6F);
+        assert_eq!(v.play_cb_keepalive, 0x2D);
+        assert_eq!(v.play_sb_keepalive, 0x1C);
+        assert_eq!(v.play_cb_store_cookie, Some(0x7A));
+        assert_eq!(v.play_cb_transfer, Some(0x84));
+        assert_eq!(v.play_cb_title_text, 0x74);
+        assert_eq!(v.play_cb_title_subtitle, 0x72);
+        assert_eq!(v.play_cb_title_times, 0x75);
+        assert_eq!(v.play_cb_action_bar, 0x59);
+        assert_eq!(v.play_cb_entity_sound, 0x76);
+        assert_eq!(v.play_cb_stop_sound, 0x79);
+        assert_eq!(v.play_cb_open_screen, 0x3C);
+        assert_eq!(v.play_cb_container_content, 0x12);
+        assert_eq!(v.play_cb_container_close, 0x11);
+        assert_eq!(v.play_sb_container_click, 0x12);
+        assert_eq!(v.play_sb_container_close, 0x13);
+        assert_eq!(v.play_cb_spawn_entity, 0x01);
+        assert_eq!(v.play_cb_entity_metadata, 0x65);
+        assert_eq!(v.play_cb_remove_entities, 0x4E);
+        assert_eq!(v.play_cb_head_rotation, 0x55);
+        assert_eq!(v.play_cb_entity_rotation, 0x39);
+        assert_eq!(v.play_cb_entity_teleport, 0x80);
+        assert_eq!(v.play_sb_interact, 0x1A);
+        assert_eq!(v.play_sb_attack, Some(0x01));
+        assert_eq!(v.play_sb_move_pos, 0x1E);
+        assert_eq!(v.play_sb_move_pos_rot, 0x1F);
+        assert_eq!(v.play_cb_login, 0x32);
+        assert_eq!(v.play_cb_map_chunk, 0x2E);
+        assert_eq!(v.play_cb_unload_chunk, 0x26);
+        assert_eq!(v.play_cb_game_state_change, 0x27);
+        assert_eq!(v.play_cb_abilities, 0x41);
+        assert_eq!(v.play_cb_position, 0x49);
+        assert_eq!(v.play_cb_update_view_position, 0x60);
+        assert_eq!(v.play_sb_teleport_confirm, 0x00);
+        assert_eq!(v.play_sb_move_rot, 0x20);
+        assert_eq!(v.play_sb_move_ground, 0x21);
+        assert_eq!(v.play_cb_entity_velocity, 0x67);
+        assert_eq!(v.play_cb_respawn, 0x54);
+        assert_eq!(v.play_cb_rel_entity_move, 0x36);
+        assert_eq!(v.play_cb_entity_move_look, 0x37);
+        assert_eq!(v.play_cb_entity_position_sync, Some(0x23));
     }
 }

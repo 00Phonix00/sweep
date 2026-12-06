@@ -1,6 +1,6 @@
 //! Name tags via scoreboard teams (plugin API 1.5).
 //!
-//! Encodes `Update Teams` packets (`play_cb_teams`) across protocols 764..=776 and filters
+//! Encodes `Update Teams` packets (`play_cb_teams`) across protocols 764..=777 and filters
 //! backend team packets so backend teams cannot override players managed by a proxy team.
 
 use anyhow::{Result, ensure};

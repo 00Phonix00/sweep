@@ -1081,3 +1081,55 @@ async fn floodgate_java_player_gets_bedrock_null() {
     let obj = login_ev["player"].as_object().unwrap();
     assert_eq!(obj.get("bedrock"), Some(&serde_json::Value::Null));
 }
+
+#[tokio::test]
+async fn protocol_26_3_status_login_and_play() {
+    let proto = crate::versions::p::V26_3;
+    let ids = crate::versions::ids(proto).unwrap();
+    let (ev_tx, mut ev) = mpsc::unbounded_channel();
+    let a = fake_backend_proto("a", proto, ev_tx).await;
+    let (addr, _proxy) = start_proxy(true, &[("a", a)]).await;
+
+    // 1) Status ping reports 777 and updated version range
+    let status = status_ping(addr, proto, "localhost").await;
+    assert_eq!(status["version"]["protocol"], proto);
+    assert!(status["version"]["name"].as_str().unwrap().contains("26.3"));
+
+    // 2) Handshake + Login (including 26.2+ session_id UUID in Login Success) + Config + Play
+    let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(proto).string("localhost").u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string("Player263").uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    expect(&mut c, 0x03).await;
+    c.set_compression(64);
+    let login_success = expect(&mut c, 0x02).await;
+    // Verify Login Success contains uuid + name + 0 properties + trailing 16-byte session_id
+    let mut r = login_success.reader();
+    let _uuid = r.bytes(16).unwrap();
+    assert_eq!(r.string(16).unwrap(), "Player263");
+    assert_eq!(r.varint().unwrap(), 0);
+    assert_eq!(r.remaining().len(), 16);
+
+    c.send(&Packet::new(0x03, vec![])).await.unwrap();
+    c.send(&Packet::new(ids.cfg_sb_client_info, vec![1, 2, 3]))
+        .await
+        .unwrap();
+    expect(&mut c, ids.cfg_cb_plugin).await;
+    expect(&mut c, ids.cfg_cb_registry).await;
+    expect(&mut c, ids.cfg_cb_finish).await;
+    c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+        .await
+        .unwrap();
+    let welcome = expect(&mut c, ids.play_cb_system_chat).await;
+    assert_eq!(welcome.id, 0x7C);
+    expect(&mut c, ids.play_cb_commands).await;
+
+    // 3) Play chat forwarding works on 26.3
+    let mut chat = Writer::new();
+    chat.string("hello 26.3");
+    c.send(&chat.packet(ids.play_sb_chat)).await.unwrap();
+    assert_eq!(next_event(&mut ev).await, "a:chat:hello 26.3");
+}

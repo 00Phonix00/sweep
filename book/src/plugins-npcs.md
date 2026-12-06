@@ -15,7 +15,7 @@ The `npcs` example plugin (`plugin-examples/npcs`) uses Sweep's plugin API 1.6 (
 1. Copy `plugin-npcs.wasm` from the release assets (or build `plugin-examples/npcs` with `cargo build --release --target wasm32-unknown-unknown` and copy `target/wasm32-unknown-unknown/release/npcs.wasm`) into Sweep's `plugins/` directory next to `sweep.toml`.
 2. Start Sweep. On the first player connection or `/npc` command, Sweep writes `plugins/npcs.toml` if it does not already exist.
 
-> **Note:** Proxy NPCs work on Minecraft 1.20.2–26.1 clients. Minecraft 26.2 clients are not supported for proxy NPCs yet.
+> **Note:** Proxy NPCs work on Minecraft 1.20.2–26.1 clients. Minecraft 26.2–26.3 clients are not supported for proxy NPCs yet.
 
 ## Commands and Permissions
 

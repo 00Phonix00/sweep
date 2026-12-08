@@ -393,7 +393,11 @@ async fn main() -> Result<()> {
             loop {
                 interval.tick().await;
                 match perms_sync.refresh().await {
-                    Ok(()) => hud_proxy.mark_hud_dirty(),
+                    Ok(()) => {
+                        // Permissions may have changed: refresh cached anticheat bypass checks.
+                        hud_proxy.bump_perm_epoch();
+                        hud_proxy.mark_hud_dirty();
+                    }
                     Err(e) => tracing::warn!("permissions refresh failed: {e:#}"),
                 }
             }

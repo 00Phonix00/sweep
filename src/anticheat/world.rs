@@ -520,14 +520,14 @@ impl World {
         self.player_chunk = Some((cx, cz));
         if let Some((px, pz)) = prev {
             let moved = (cx.saturating_sub(px))
-                .abs()
-                .max((cz.saturating_sub(pz)).abs());
+                .saturating_abs()
+                .max((cz.saturating_sub(pz)).saturating_abs());
             if moved >= 4 {
                 let keep = self.track_radius() + 2;
                 self.chunks.retain(|&(x, z), _| {
                     (x.saturating_sub(cx))
-                        .abs()
-                        .max((z.saturating_sub(cz)).abs())
+                        .saturating_abs()
+                        .max((z.saturating_sub(cz)).saturating_abs())
                         <= keep
                 });
             }
@@ -564,8 +564,8 @@ impl World {
         };
         if let Some((pcx, pcz)) = self.player_chunk {
             let dist = (cx.saturating_sub(pcx))
-                .abs()
-                .max((cz.saturating_sub(pcz)).abs());
+                .saturating_abs()
+                .max((cz.saturating_sub(pcz)).saturating_abs());
             if dist > self.track_radius() {
                 return;
             }
@@ -1373,7 +1373,7 @@ fn skip_nbt(r: &mut Reader<'_>, tag: u8, depth: usize) -> Option<()> {
         9 => {
             let elem = r.bytes(1).ok()?[0];
             let n = r.i32().ok()?;
-            if !(0..=1_048_576).contains(&n) {
+            if !(0..=1_048_576).contains(&n) || (elem == 0 && n > 0) {
                 return None;
             }
             for _ in 0..n {

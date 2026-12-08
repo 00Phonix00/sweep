@@ -107,6 +107,7 @@ fn rewritten(data: &[u8], layout: Layout, m: &EntityMap) -> Result<Option<Vec<u8
     let keep = |v: i32| v;
     match layout {
         Layout::VarInt0 => varint(&mut r, &mut out, &id)?,
+        Layout::OptionalVarInt0 => varint(&mut r, &mut out, &|v| m.map_plus_one(v))?,
         Layout::SecondVarInt => {
             varint(&mut r, &mut out, &keep)?;
             varint(&mut r, &mut out, &id)?;
@@ -833,7 +834,7 @@ mod tests {
             parsed_777.common_spawn_info.as_deref(),
             Some(&spawn_777.0[..])
         );
-        assert!(crate::packets::play_packets(777).is_none());
+        assert!(crate::packets::play_packets(777).is_some());
     }
 
     #[test]

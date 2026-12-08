@@ -13,6 +13,7 @@ pub enum Layout {
     HorseVarInt,
     Int0,
     IntInt,
+    OptionalVarInt0,
     Passengers,
     SecondVarInt,
     SoundEntity,
@@ -61,6 +62,7 @@ pub fn play_packets(protocol: i32) -> Option<&'static PlayPackets> {
         773 => Some(&P773),
         774 => Some(&P774),
         775 | 776 => Some(&P775),
+        777 => Some(&P777),
         _ => None,
     }
 }
@@ -799,6 +801,72 @@ static P775: PlayPackets = PlayPackets {
     cb_entity_destroy: Some(0x4D),
     cb_remove_entity_effect: Some(0x4E),
     cb_entity_effect: Some(0x84),
+    cb_spawn_entity: Some(0x01),
+    cb_spawn_entity_experience_orb: None,
+    sb_player_loaded: Some(0x2C),
+    sb_teleport_confirm: Some(0x00),
+};
+
+/// Minecraft 26.3 (protocol 777)
+static P777: PlayPackets = PlayPackets {
+    cb_entity: &[
+        (0x01, Layout::VarInt0), // spawn_entity
+        (0x02, Layout::VarInt0), // animation
+        (0x05, Layout::VarInt0), // block_break_animation
+        (0x19, Layout::Damage), // damage_event
+        (0x1C, Layout::VarInt0), // debug_entity_value
+        (0x22, Layout::Int0), // entity_status
+        (0x23, Layout::VarInt0), // sync_entity_position
+        (0x2A, Layout::HorseVarInt), // open_horse_window
+        (0x2B, Layout::VarInt0), // hurt_animation
+        (0x36, Layout::VarInt0), // rel_entity_move
+        (0x37, Layout::VarInt0), // entity_move_look
+        (0x38, Layout::VarInt0), // move_minecart
+        (0x39, Layout::VarInt0), // entity_look
+        (0x45, Layout::VarInt0), // death_combat_event
+        (0x48, Layout::FacePlayer), // face_player
+        (0x4E, Layout::Destroy), // entity_destroy
+        (0x4F, Layout::VarInt0), // remove_entity_effect
+        (0x55, Layout::VarInt0), // entity_head_rotation
+        (0x5F, Layout::VarInt0), // camera
+        (0x65, Layout::VarInt0), // entity_metadata
+        (0x66, Layout::IntInt), // attach_entity
+        (0x67, Layout::VarInt0), // entity_velocity
+        (0x68, Layout::VarInt0), // entity_equipment
+        (0x6D, Layout::Passengers), // set_passengers
+        (0x76, Layout::SoundEntity), // entity_sound_effect
+        (0x7B, Layout::VarInt0), // swing_animation
+        (0x7F, Layout::VarIntVarInt), // collect
+        (0x80, Layout::VarInt0), // entity_teleport
+        (0x86, Layout::VarInt0), // entity_update_attributes
+        (0x87, Layout::VarInt0), // entity_effect
+        (0x8A, Layout::VarInt0), // set_projectile_power
+    ],
+    sb_entity: &[
+        (0x01, Layout::VarInt0), // attack
+        (0x19, Layout::SecondVarInt), // query_entity_nbt
+        (0x1A, Layout::VarInt0), // use_entity
+        (0x25, Layout::VarInt0), // pick_item_from_entity
+        (0x2A, Layout::VarInt0), // entity_action
+        (0x38, Layout::VarInt0), // update_command_block_minecart
+        (0x3F, Layout::OptionalVarInt0), // spectate_entity
+    ],
+    cb_login: Some(0x32),
+    cb_respawn: Some(0x54),
+    cb_map_chunk: Some(0x2E),
+    cb_unload_chunk: Some(0x26),
+    cb_game_state_change: Some(0x27),
+    cb_update_view_distance: Some(0x61),
+    cb_simulation_distance: Some(0x71),
+    cb_scoreboard_objective: Some(0x6C),
+    cb_teams: Some(0x6F),
+    cb_entity_sound_effect: Some(0x76),
+    cb_open_horse_window: Some(0x2A),
+    cb_position: Some(0x49),
+    cb_entity_status: Some(0x22),
+    cb_entity_destroy: Some(0x4E),
+    cb_remove_entity_effect: Some(0x4F),
+    cb_entity_effect: Some(0x87),
     cb_spawn_entity: Some(0x01),
     cb_spawn_entity_experience_orb: None,
     sb_player_loaded: Some(0x2C),

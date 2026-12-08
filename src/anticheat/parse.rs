@@ -301,7 +301,7 @@ pub fn parse_cb_remove_entities(data: &[u8]) -> Option<Vec<i32>> {
     if !(0..=65536).contains(&count) {
         return None;
     }
-    let mut ids = Vec::with_capacity(count as usize);
+    let mut ids = Vec::with_capacity((count as usize).min(r.remaining().len()));
     for _ in 0..count {
         ids.push(r.varint().ok()?);
     }
@@ -347,7 +347,7 @@ pub struct EntityEffectPacket {
 pub fn parse_cb_entity_effect(data: &[u8], protocol: i32) -> Option<EntityEffectPacket> {
     let mut r = Reader::new(data);
     let entity_id = r.varint().ok()?;
-    let effect_id = normalize_effect_id(r.varint().ok()?, protocol);
+    let effect_id = normalize_effect_id(r.varint().ok()?, protocol)?;
     let amplifier = if protocol < p::V1_20_5 {
         r.bytes(1).ok()?[0]
     } else {
@@ -364,15 +364,19 @@ pub fn parse_cb_entity_effect(data: &[u8], protocol: i32) -> Option<EntityEffect
 
 /// Before 1.20.5 mob effects had explicit 1-based registry ids (speed = 1); from 1.20.5 they
 /// are 0-based (speed = 0). Returns the 0-based id used by [`super::effect_id`].
-fn normalize_effect_id(raw: i32, protocol: i32) -> i32 {
-    if protocol < p::V1_20_5 { raw - 1 } else { raw }
+fn normalize_effect_id(raw: i32, protocol: i32) -> Option<i32> {
+    if protocol < p::V1_20_5 {
+        raw.checked_sub(1)
+    } else {
+        Some(raw)
+    }
 }
 
 /// Parses `(entity_id, effect_id)` from `play_cb_remove_entity_effect` (0-based effect id).
 pub fn parse_cb_remove_entity_effect(data: &[u8], protocol: i32) -> Option<(i32, i32)> {
     let mut r = Reader::new(data);
     let entity_id = r.varint().ok()?;
-    let effect_id = normalize_effect_id(r.varint().ok()?, protocol);
+    let effect_id = normalize_effect_id(r.varint().ok()?, protocol)?;
     Some((entity_id, effect_id))
 }
 
@@ -536,6 +540,7 @@ pub struct EntityMetadataFlags {
 const MAX_METADATA_ENTRIES: usize = 64;
 const MAX_NBT_DEPTH: usize = 32;
 const MAX_NBT_ELEMENTS: usize = 4096;
+const MAX_NBT_STEPS: usize = 4096;
 
 fn skip_varlong(r: &mut Reader<'_>) -> Option<()> {
     for _ in 0..10 {
@@ -556,10 +561,16 @@ fn skip_mc_string(r: &mut Reader<'_>) -> Option<()> {
     Some(())
 }
 
-fn skip_nbt_payload(r: &mut Reader<'_>, tag_type: u8, depth: usize) -> Option<()> {
-    if depth > MAX_NBT_DEPTH {
+fn skip_nbt_payload(
+    r: &mut Reader<'_>,
+    tag_type: u8,
+    depth: usize,
+    steps: &mut usize,
+) -> Option<()> {
+    if depth > MAX_NBT_DEPTH || *steps >= MAX_NBT_STEPS {
         return None;
     }
+    *steps += 1;
     match tag_type {
         0 => Some(()),
         1 => {
@@ -597,8 +608,11 @@ fn skip_nbt_payload(r: &mut Reader<'_>, tag_type: u8, depth: usize) -> Option<()
             if !(0..=MAX_NBT_ELEMENTS as i32).contains(&len) {
                 return None;
             }
+            if elem_type == 0 && len > 0 {
+                return None;
+            }
             for _ in 0..len {
-                skip_nbt_payload(r, elem_type, depth + 1)?;
+                skip_nbt_payload(r, elem_type, depth + 1, steps)?;
             }
             Some(())
         }
@@ -610,7 +624,7 @@ fn skip_nbt_payload(r: &mut Reader<'_>, tag_type: u8, depth: usize) -> Option<()
                 }
                 let name_len = r.u16().ok()? as usize;
                 r.bytes(name_len).ok()?;
-                skip_nbt_payload(r, child_type, depth + 1)?;
+                skip_nbt_payload(r, child_type, depth + 1, steps)?;
             }
             None
         }
@@ -639,7 +653,8 @@ fn skip_anonymous_nbt(r: &mut Reader<'_>) -> Option<()> {
     if root_type == 0 {
         return Some(());
     }
-    skip_nbt_payload(r, root_type, 0)
+    let mut steps = 0usize;
+    skip_nbt_payload(r, root_type, 0, &mut steps)
 }
 
 fn skip_metadata_value(r: &mut Reader<'_>, type_id: i32, protocol: i32) -> Option<()> {
@@ -782,7 +797,7 @@ pub fn parse_cb_set_passengers(data: &[u8]) -> Option<(i32, Vec<i32>)> {
     if !(0..=MAX_PASSENGERS).contains(&count) {
         return None;
     }
-    let mut passengers = Vec::with_capacity(count as usize);
+    let mut passengers = Vec::with_capacity((count as usize).min(r.remaining().len()));
     for _ in 0..count {
         passengers.push(r.varint().ok()?);
     }

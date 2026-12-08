@@ -178,7 +178,8 @@ pub(crate) struct PacketCheckState {
     unknown_attack_times: VecDeque<Instant>,
     dead: bool,
     dead_interact_count: u32,
-    open_window: Option<(i32, Option<i16>)>,
+    pub(crate) open_window: Option<(i32, Option<i16>)>,
+    pub(crate) container_attack_flagged: bool,
     click_times: VecDeque<Instant>,
     unopen_window_clicks: VecDeque<Instant>,
 }
@@ -196,6 +197,7 @@ impl PacketCheckState {
             dead: false,
             dead_interact_count: 0,
             open_window: None,
+            container_attack_flagged: false,
             click_times: VecDeque::with_capacity(32),
             unopen_window_clicks: VecDeque::with_capacity(8),
         }
@@ -212,6 +214,7 @@ impl PacketCheckState {
         self.dead = false;
         self.dead_interact_count = 0;
         self.open_window = None;
+        self.container_attack_flagged = false;
         self.click_times.clear();
         self.unopen_window_clicks.clear();
     }
@@ -251,6 +254,12 @@ impl AntiCheatState {
             return None;
         }
         self.decay_vl(cfg, now);
+        if self.is_exempt("badpackets_slot", now) {
+            if (0..=8).contains(&slot) {
+                self.packets.current_slot = Some(slot as u8);
+            }
+            return None;
+        }
         if !(0..=8).contains(&slot) {
             return Some((
                 self.flag(cfg, "badpackets_slot", format!("invalid slot {slot}"), 5),
@@ -300,6 +309,24 @@ impl AntiCheatState {
         }
         self.decay_vl(cfg, now);
 
+        // 1.21.6 (771) removed start_sneaking (0) and stop_sneaking (1), shifting remaining IDs by -2.
+        let (max_action, start_sprint, stop_sprint) = if protocol >= p::V1_21_6 {
+            (6, 1, 2)
+        } else {
+            (8, 3, 4)
+        };
+
+        if self.is_exempt("badpackets_action", now) {
+            if self.entity_id.is_none_or(|my_id| action.entity_id == my_id) {
+                if action.action_id == start_sprint {
+                    self.packets.sprinting = true;
+                } else if action.action_id == stop_sprint {
+                    self.packets.sprinting = false;
+                }
+            }
+            return None;
+        }
+
         if let Some(my_id) = self.entity_id
             && action.entity_id != my_id
         {
@@ -316,13 +343,6 @@ impl AntiCheatState {
                 true,
             ));
         }
-
-        // 1.21.6 (771) removed start_sneaking (0) and stop_sneaking (1), shifting remaining IDs by -2.
-        let (max_action, start_sprint, stop_sprint) = if protocol >= p::V1_21_6 {
-            (6, 1, 2)
-        } else {
-            (8, 3, 4)
-        };
 
         if action.action_id < 0 || action.action_id > max_action {
             return Some((
@@ -427,6 +447,9 @@ impl AntiCheatState {
             return None;
         }
         self.decay_vl(cfg, now);
+        if self.is_exempt("invalid_interact", now) {
+            return None;
+        }
 
         if self.entity_id == Some(target_id) {
             return Some((
@@ -485,16 +508,27 @@ impl AntiCheatState {
     }
 
     /// Tracks a container opened by the backend (`play_cb_open_screen`).
+    /// Ignores window 0 (player inventory).
     pub fn on_open_screen(&mut self, window_id: i32, menu_type: i32, protocol: i32) {
+        if window_id == 0 {
+            return;
+        }
         self.packets.open_window = Some((window_id, menu_slot_count(menu_type, protocol)));
+        self.packets.container_attack_flagged = false;
     }
 
     /// Tracks a mount/horse container opened by the backend (`play_cb_open_horse_window`).
+    /// Ignores window 0 (player inventory).
     pub fn on_open_horse_window(&mut self, window_id: i32) {
+        if window_id == 0 {
+            return;
+        }
         self.packets.open_window = Some((window_id, None));
+        self.packets.container_attack_flagged = false;
     }
 
     /// Tracks a container closed by the backend (`play_cb_container_close`).
+    /// Window 0 closes any active backend container.
     pub fn on_cb_container_close(&mut self, window_id: i32) {
         if window_id == 0
             || self
@@ -503,17 +537,21 @@ impl AntiCheatState {
                 .is_some_and(|(wid, _)| wid == window_id)
         {
             self.packets.open_window = None;
+            self.packets.container_attack_flagged = false;
         }
     }
 
     /// Tracks a container closed by the client (`play_sb_container_close`).
+    /// Ignores window 0 (closing the player inventory does not close a backend container).
     pub fn on_sb_container_close(&mut self, window_id: i32) {
-        if self
-            .packets
-            .open_window
-            .is_some_and(|(wid, _)| wid == window_id)
+        if window_id != 0
+            && self
+                .packets
+                .open_window
+                .is_some_and(|(wid, _)| wid == window_id)
         {
             self.packets.open_window = None;
+            self.packets.container_attack_flagged = false;
         }
     }
 
@@ -530,23 +568,32 @@ impl AntiCheatState {
             return None;
         }
         self.decay_vl(cfg, now);
+        if self.is_exempt("inventory", now) {
+            return None;
+        }
 
         // 1. Click rate > 30 clicks in one second.
-        push_windowed(
-            &mut self.packets.click_times,
-            now,
-            ONE_SEC,
-            MAX_CLICK_HISTORY,
-        );
-        if self.packets.click_times.len() > MAX_CONTAINER_CLICKS_PER_SEC {
-            let count = self.packets.click_times.len();
-            self.packets.click_times.clear();
-            return Some(self.flag(
-                cfg,
-                "inventory",
-                format!("click rate {count}/s max={MAX_CONTAINER_CLICKS_PER_SEC}"),
-                1,
-            ));
+        // Vanilla drag-painting (mode 5, add-slot buttons 1/5/9) bursts up to 54 packets in one
+        // tick when painting across a double chest, so exclude drag add-slot packets from rate
+        // counting while still validating window state and slot bounds below.
+        let is_drag_add_slot = click.mode == 5 && matches!(click.button, 1 | 5 | 9);
+        if !is_drag_add_slot {
+            push_windowed(
+                &mut self.packets.click_times,
+                now,
+                ONE_SEC,
+                MAX_CLICK_HISTORY,
+            );
+            if self.packets.click_times.len() > MAX_CONTAINER_CLICKS_PER_SEC {
+                let count = self.packets.click_times.len();
+                self.packets.click_times.clear();
+                return Some(self.flag(
+                    cfg,
+                    "inventory",
+                    format!("click rate {count}/s max={MAX_CONTAINER_CLICKS_PER_SEC}"),
+                    1,
+                ));
+            }
         }
 
         // 2. Click on a window ID that is not open (window 0 is always open; buffer 3 in 10s).

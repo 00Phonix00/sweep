@@ -311,6 +311,9 @@ impl AntiCheatConfig {
             if cmd.trim().is_empty() {
                 bail!("anticheat.punish_commands[{idx}] must not be empty");
             }
+            if cmd.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+                bail!("anticheat.punish_commands[{idx}] must not contain newlines or NUL bytes");
+            }
         }
         for (name, ov) in &self.checks {
             if !is_known_check(name) {
@@ -384,9 +387,18 @@ impl AntiCheatConfig {
             "step" => Some(self.step),
             "spider" => Some(self.spider),
             "phase" => Some(self.phase),
+            "velocity" => Some(self.velocity),
             "reach" => Some(self.reach),
             "killaura" => Some(self.killaura),
             "hitboxes" => Some(self.hitboxes),
+            "autoclicker" => Some(self.autoclicker),
+            "noswing" => Some(self.noswing),
+            "multi_interact" => Some(self.multi_interact),
+            "badpackets_slot" => Some(self.badpackets_slot),
+            "badpackets_action" => Some(self.badpackets_action),
+            "aim" => Some(self.aim),
+            "inventory" => Some(self.inventory),
+            "invalid_interact" => Some(self.invalid_interact),
             _ => None,
         }
     }
@@ -432,6 +444,9 @@ pub struct Violation {
     /// Previous punishment timestamp before this flag (used to roll back if a plugin cancels).
     pub prev_punish_at: Option<Instant>,
     pub setback: Option<Setback>,
+    pub(crate) prev_vl: u32,
+    pub(crate) prev_punished: bool,
+    pub(crate) prev_last_pos: Option<(f64, f64, f64)>,
 }
 
 /// Decoded serverbound movement packet payload.
@@ -671,8 +686,6 @@ pub struct AntiCheatState {
     last_unused_swing_at: Option<Instant>,
     pending_swing_attacks: VecDeque<Instant>,
     noswing_window: VecDeque<bool>,
-    open_container_id: Option<i32>,
-    container_attack_flagged: bool,
     packets: packets::PacketCheckState,
     aim: aim::AimState,
     check_vls: HashMap<&'static str, CheckVl>,
@@ -764,8 +777,6 @@ impl AntiCheatState {
             last_unused_swing_at: None,
             pending_swing_attacks: VecDeque::new(),
             noswing_window: VecDeque::new(),
-            open_container_id: None,
-            container_attack_flagged: false,
             packets: packets::PacketCheckState::new(),
             aim: aim::AimState::new(),
             check_vls: HashMap::new(),
@@ -873,12 +884,43 @@ impl AntiCheatState {
         self.exempt_checks.get(check).is_some_and(|&t| now < t)
     }
 
-    /// Undoes the punishment-crossing marker if a plugin cancelled the triggering flag.
+    /// Undoes the punishment-crossing marker if a plugin cancels or suppresses a punishment.
     pub fn undo_punish(&mut self, check: &str, prev_punish_at: Option<Instant>) {
         if let Some(entry) = self.check_vls.get_mut(check) {
             entry.punished = false;
         }
         self.last_punish_at = prev_punish_at;
+    }
+
+    /// Fully rolls back state mutated by a flagged [`Violation`] (VL increment, punishment
+    /// crossing/timestamp, and any movement setback rewrite / pending setback ID) when a plugin
+    /// cancels `anticheat_flag` or a fresh bypass check succeeds.
+    pub fn rollback_violation(&mut self, v: &Violation) {
+        if v.exempt {
+            return;
+        }
+        if v.prev_vl == 0 {
+            self.check_vls.remove(v.check);
+        } else if let Some(entry) = self.check_vls.get_mut(v.check) {
+            entry.vl = v.prev_vl;
+            entry.punished = v.prev_punished;
+        }
+        if v.action != ViolationAction::None {
+            self.last_punish_at = v.prev_punish_at;
+        }
+        if let Some(sb) = v.setback {
+            if let Some(pos) = self
+                .pending_setback_ids
+                .iter()
+                .position(|&id| id == sb.teleport_id)
+            {
+                self.pending_setback_ids.remove(pos);
+            }
+            if let Some(prev_pos) = v.prev_last_pos {
+                self.last_pos = Some(prev_pos);
+                self.last_valid_pos = Some(prev_pos);
+            }
+        }
     }
 
     /// Returns the timestamp of the last triggered punishment (used for rollback on cancel).
@@ -954,8 +996,8 @@ impl AntiCheatState {
         self.last_unused_swing_at = None;
         self.pending_swing_attacks.clear();
         self.noswing_window.clear();
-        self.open_container_id = None;
-        self.container_attack_flagged = false;
+        self.packets.reset();
+        self.aim.reset();
         self.grant_grace(now, JOIN_GRACE);
     }
 
@@ -1117,6 +1159,7 @@ impl AntiCheatState {
         if let Some(tid) = teleport_id {
             if let Some(pos) = self.pending_setback_ids.iter().position(|&id| id == tid) {
                 self.pending_setback_ids.remove(pos);
+                self.aim.on_teleport();
                 return TeleportConfirmResult::AbsorbSetback;
             }
             if let Some(pos) = self
@@ -1150,6 +1193,10 @@ impl AntiCheatState {
                 1,
             );
             if self.unknown_teleport_confirms == 1 {
+                if v.action != ViolationAction::None {
+                    self.undo_punish("bad_packets", v.prev_punish_at);
+                    v.action = ViolationAction::None;
+                }
                 v.should_kick = false;
             }
             TeleportConfirmResult::Unknown(Some(v))
@@ -1168,6 +1215,7 @@ impl AntiCheatState {
         if let Some(tid) = teleport_id {
             if let Some(pos) = self.pending_setback_ids.iter().position(|&id| id == tid) {
                 self.pending_setback_ids.remove(pos);
+                self.aim.on_teleport();
                 return true;
             }
             if let Some(pos) = self
@@ -1608,6 +1656,7 @@ impl AntiCheatState {
         let prev_punish_at = self.last_punish_at;
         if self.is_exempt(check, now) {
             let current = self.check_vl(check);
+            let prev_punished = self.check_vls.get(check).is_some_and(|e| e.punished);
             return Violation {
                 check,
                 detail,
@@ -1618,6 +1667,9 @@ impl AntiCheatState {
                 exempt: true,
                 prev_punish_at,
                 setback: None,
+                prev_vl: current,
+                prev_punished,
+                prev_last_pos: None,
             };
         }
 
@@ -1638,6 +1690,11 @@ impl AntiCheatState {
             && self.last_punish_at.is_some_and(|t| {
                 now.saturating_duration_since(t) < Duration::from_secs(cfg.punish_cooldown_secs)
             });
+
+        let (prev_vl, prev_punished) = self
+            .check_vls
+            .get(check)
+            .map_or((0, false), |e| (e.vl, e.punished));
 
         let (check_vl, action) = if self.check_vls.contains_key(check)
             || self.check_vls.len() < MAX_TRACKED_CHECKS
@@ -1679,6 +1736,9 @@ impl AntiCheatState {
             exempt: false,
             prev_punish_at,
             setback: None,
+            prev_vl,
+            prev_punished,
+            prev_last_pos: None,
         }
     }
 
@@ -1708,6 +1768,7 @@ impl AntiCheatState {
             )
             && let Some((x, y, z)) = self.last_valid_pos
         {
+            v.prev_last_pos = self.last_pos;
             self.last_pos = Some((x, y, z));
             self.prev_dy = 0.0;
             self.prev_horiz = 0.0;

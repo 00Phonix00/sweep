@@ -79,8 +79,8 @@ pub struct Proxy {
     timers: Mutex<HashMap<String, HashMap<String, TimerEntry>>>,
     next_http_id: AtomicU64,
     http_inflight: Mutex<HashMap<String, HashMap<u64, u64>>>,
-    console_tx: mpsc::UnboundedSender<String>,
-    console_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    console_tx: mpsc::Sender<String>,
+    console_rx: Mutex<Option<mpsc::Receiver<String>>>,
     data_cache: Mutex<HashMap<String, serde_json::Map<String, Value>>>,
     data_tmp_seq: AtomicU64,
     looks: tab::Looks,
@@ -230,6 +230,7 @@ const MAX_NPC_HOLOGRAM_LINES: usize = 8;
 const MAX_SKIN_CACHE: usize = 512;
 const SKIN_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 const NPC_RIGHT_CLICK_DEBOUNCE: Duration = Duration::from_millis(100);
+pub(crate) const CONSOLE_COMMAND_QUEUE_CAPACITY: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundCategory {
@@ -367,7 +368,7 @@ impl Proxy {
         let mut resume_key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut resume_key);
         let limiter = Limiter::new(&cfg.limits);
-        let (console_tx, console_rx) = mpsc::unbounded_channel();
+        let (console_tx, console_rx) = mpsc::channel(CONSOLE_COMMAND_QUEUE_CAPACITY);
         let (ac_logger, ac_log_rx) =
             anticheat::AcLogger::new(anticheat::staff::AC_LOG_CHANNEL_CAPACITY);
         let (restarting_watch, _) = tokio::sync::watch::channel(false);
@@ -1354,8 +1355,15 @@ impl Proxy {
         self.perm_epoch.load(Ordering::Acquire)
     }
 
-    pub fn enqueue_console_command(&self, cmd: String) {
-        let _ = self.console_tx.send(cmd);
+    pub fn enqueue_console_command(&self, cmd: String) -> bool {
+        match self.console_tx.try_send(cmd) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("console command queue full; dropping command");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 
     pub fn log_anticheat(&self, entry: anticheat::AcLogEntry) {
@@ -4487,9 +4495,12 @@ impl Host for Proxy {
                 let Some(command) = request.get("command").and_then(Value::as_str) else {
                     return err_json("missing 'command'");
                 };
-                match self.console_tx.send(command.to_string()) {
+                match self.console_tx.try_send(command.to_string()) {
                     Ok(()) => serde_json::json!({"queued": true}),
-                    Err(_) => err_json("console queue unavailable"),
+                    Err(mpsc::error::TrySendError::Full(_)) => err_json("console queue full"),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        err_json("console queue unavailable")
+                    }
                 }
             }
             "perm_user_set" => self.op_perm_user_set(plugin, request),
@@ -6491,6 +6502,8 @@ impl Session<'_> {
         self.pending_capture.clear();
         self.keepalives.clear();
         self.clear_pos();
+        self.anticheat.on_reset(Instant::now());
+        self.ac_world.clear();
         self.last_right_click = None;
         self.clear_gui_on_switch(true).await?;
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
@@ -6574,6 +6587,8 @@ impl Session<'_> {
         self.pending_capture.clear();
         self.keepalives.clear();
         self.clear_pos();
+        self.anticheat.on_reset(Instant::now());
+        self.ac_world.on_config_start();
         self.spawned_npcs.clear();
         self.last_right_click = None;
         self.config_hash = Sha256::new();
@@ -6904,6 +6919,7 @@ impl Session<'_> {
                     return Ok(Flow::Continue);
                 }
                 if let Some(wid) = self.backend_window.take() {
+                    self.anticheat.on_cb_container_close(wid);
                     let pkt = gui::encode_sb_container_close(&self.ids, self.player.protocol, wid);
                     self.send_backend(&pkt).await?;
                 }
@@ -7062,10 +7078,19 @@ impl Session<'_> {
             }
             Control::AntiCheatReset { check } => {
                 self.anticheat.reset_vl(check.as_deref());
+                let mut snap = self.ac_snapshot.lock().unwrap();
+                snap.sync_vls(self.anticheat.all_vls_with_decay());
+                if check.is_none() {
+                    snap.recent_flags.clear();
+                }
                 Ok(Flow::Continue)
             }
             Control::AntiCheatExempt { until, check } => {
                 self.anticheat.set_exempt(check.as_deref(), until);
+                self.ac_snapshot
+                    .lock()
+                    .unwrap()
+                    .set_exempt(check.as_deref(), until);
                 Ok(Flow::Continue)
             }
         }
@@ -7085,6 +7110,9 @@ impl Session<'_> {
     /// close them, or the client keeps a window nobody handles any more.
     async fn clear_gui_on_switch(&mut self, client_in_play: bool) -> Result<()> {
         let backend_window = self.backend_window.take();
+        if let Some(wid) = backend_window {
+            self.anticheat.on_cb_container_close(wid);
+        }
         if client_in_play {
             let proxy_open = self.open_menu.is_some().then_some(gui::PROXY_WINDOW_ID);
             for wid in [proxy_open, backend_window].into_iter().flatten() {
@@ -7217,8 +7245,7 @@ impl Session<'_> {
 
     // ---------------------------------------------------------------- client -> backend
 
-    fn anticheat_active(&self) -> bool {
-        let cfg = self.proxy.cfg();
+    fn anticheat_active_with_cfg(&self, cfg: &Config) -> bool {
         if !cfg.anticheat.enabled || self.in_limbo.is_some() {
             return false;
         }
@@ -7227,8 +7254,8 @@ impl Session<'_> {
         }
         let bypass = &cfg.anticheat.bypass_permission;
         if !bypass.is_empty() {
-            let server = self.current();
-            let key_hash = hash_bypass_key(bypass, &server);
+            let server = self.current_str();
+            let key_hash = hash_bypass_key(bypass, server);
             let perm_epoch = self.proxy.perm_epoch();
             let now = Instant::now();
             if let Some(cached) = self.ac_bypass_cache.get()
@@ -7238,7 +7265,7 @@ impl Session<'_> {
             {
                 return !cached.bypassed;
             }
-            let server_opt = (!server.is_empty()).then_some(server.as_str());
+            let server_opt = (!server.is_empty()).then_some(server);
             let bypassed = self
                 .proxy
                 .perms
@@ -7257,10 +7284,17 @@ impl Session<'_> {
         true
     }
 
+    fn anticheat_active(&self) -> bool {
+        let cfg = self.proxy.cfg();
+        self.anticheat_active_with_cfg(&cfg)
+    }
+
     fn ac_world_tracking_active(&self) -> bool {
-        self.ac_world.is_supported()
-            && self.anticheat_active()
-            && self.proxy.cfg().anticheat.world_tracking
+        if !self.ac_world.is_supported() {
+            return false;
+        }
+        let cfg = self.proxy.cfg();
+        cfg.anticheat.world_tracking && self.anticheat_active_with_cfg(&cfg)
     }
 
     async fn handle_anticheat_violation(
@@ -7293,13 +7327,19 @@ impl Session<'_> {
                 key_hash: hash_bypass_key(bypass, &server),
             }));
             if bypassed {
+                self.anticheat.rollback_violation(&v);
                 self.anticheat.reset_vl(Some(v.check));
+                self.ac_snapshot
+                    .lock()
+                    .unwrap()
+                    .sync_vls(self.anticheat.all_vls_with_decay());
                 return Ok(AntiCheatAction::Allow);
             }
         }
 
         // Dispatch plugin event synchronously (same non-blocking in-process path as other
-        // session-side events); a plugin returning {"cancel": true} suppresses alerts & punishment.
+        // session-side events); a plugin returning {"cancel": true} rolls back VL, setback, and
+        // punishment state and suppresses alerts & punishments.
         let plugin_resp = self.proxy.plugins().dispatch(
             &Event::AnticheatFlag {
                 player: self.player_json(),
@@ -7315,9 +7355,7 @@ impl Session<'_> {
             .as_ref()
             .is_some_and(|c| c.is_cancelled())
         {
-            if v.action != anticheat::ViolationAction::None {
-                self.anticheat.undo_punish(v.check, v.prev_punish_at);
-            }
+            self.anticheat.rollback_violation(&v);
             return Ok(AntiCheatAction::Allow);
         }
 
@@ -7463,11 +7501,6 @@ impl Session<'_> {
             return Ok(AntiCheatAction::Allow);
         }
         if p.id == ids.play_sb_entity_action {
-            if let Some(sneaking) =
-                anticheat::parse_sb_entity_action_sneak(&p.data, self.player.protocol)
-            {
-                self.anticheat.on_sneak(sneaking);
-            }
             if let Some(mut action) = anticheat::packets::parse_sb_entity_action(&p.data) {
                 action.entity_id = self.entity_map.map(action.entity_id);
                 let cfg = self.proxy.cfg();
@@ -7477,8 +7510,16 @@ impl Session<'_> {
                     self.player.protocol,
                     now,
                 ) {
-                    return self.handle_anticheat_violation(v, drop).await;
+                    let act = self.handle_anticheat_violation(v, drop).await?;
+                    if !matches!(act, AntiCheatAction::Allow) {
+                        return Ok(act);
+                    }
                 }
+            }
+            if let Some(sneaking) =
+                anticheat::parse_sb_entity_action_sneak(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_sneak(sneaking);
             }
             return Ok(AntiCheatAction::Allow);
         }
@@ -7498,7 +7539,6 @@ impl Session<'_> {
             if let Some(wid) = anticheat::packets::parse_window_close(&p.data, self.player.protocol)
             {
                 self.anticheat.on_sb_container_close(wid);
-                self.anticheat.on_container_close(wid);
             }
             return Ok(AntiCheatAction::Allow);
         }
@@ -7635,7 +7675,7 @@ impl Session<'_> {
     fn observe_backend_anticheat(&mut self, p: &Packet) {
         let ids = self.ids;
         let now = Instant::now();
-        let track_world = self.ac_world_tracking_active();
+        let track_world = self.ac_world.is_supported() && self.proxy.cfg().anticheat.world_tracking;
         if p.id == ids.play_cb_login {
             if let Ok(info) = swap::parse_login(&p.data, self.player.protocol) {
                 self.anticheat.on_login(info.entity_id, info.game_mode, now);
@@ -7649,7 +7689,6 @@ impl Session<'_> {
                     self.ac_world.on_login(None, None);
                 }
             }
-            self.anticheat.on_packet_login();
         } else if p.id == ids.play_cb_respawn {
             let gm = anticheat::parse_cb_respawn_gamemode(&p.data, self.player.protocol);
             self.anticheat.on_respawn(gm, now);
@@ -7657,7 +7696,6 @@ impl Session<'_> {
                 let dim = swap::parse_respawn_dimension(&p.data, self.player.protocol).ok();
                 self.ac_world.on_respawn(dim.as_ref());
             }
-            self.anticheat.on_packet_respawn();
         } else if p.id == ids.play_cb_position {
             if let Some(sp) = anticheat::parse_cb_position(&p.data, self.player.protocol) {
                 let tid = anticheat::parse_cb_position_teleport_id(&p.data, self.player.protocol);
@@ -7738,24 +7776,20 @@ impl Session<'_> {
             if let Some((eid, etype, x, y, z)) = anticheat::parse_cb_spawn_entity(&p.data) {
                 self.anticheat
                     .on_entity_spawn(eid, etype, x, y, z, self.player.protocol, now);
-                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if p.id == ids.play_cb_rel_entity_move || p.id == ids.play_cb_entity_move_look {
             if let Some((eid, dx, dy, dz)) = anticheat::parse_cb_entity_rel_move(&p.data) {
                 self.anticheat.on_entity_rel_move(eid, dx, dy, dz, now);
-                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if p.id == ids.play_cb_entity_teleport {
             if let Some((eid, sp)) =
                 anticheat::parse_cb_entity_teleport(&p.data, self.player.protocol)
             {
                 self.anticheat.on_entity_teleport(eid, sp, now);
-                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if Some(p.id) == ids.play_cb_entity_position_sync {
             if let Some((eid, x, y, z)) = anticheat::parse_cb_entity_position_sync(&p.data) {
                 self.anticheat.on_entity_position_sync(eid, x, y, z, now);
-                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if p.id == ids.play_cb_entity_metadata {
             if let Some(eid) = anticheat::parse_cb_entity_metadata_id(&p.data)
@@ -7784,20 +7818,17 @@ impl Session<'_> {
             if let Some((wid, menu_type)) = anticheat::packets::parse_cb_open_screen(&p.data) {
                 self.anticheat
                     .on_open_screen(wid, menu_type, self.player.protocol);
-                self.anticheat.on_container_open(wid);
             }
         } else if p.id == ids.play_cb_open_horse_window {
             if let Some(wid) =
                 anticheat::packets::parse_cb_open_horse_window(&p.data, self.player.protocol)
             {
                 self.anticheat.on_open_horse_window(wid);
-                self.anticheat.on_container_open(wid);
             }
         } else if p.id == ids.play_cb_container_close
             && let Some(wid) = anticheat::packets::parse_window_close(&p.data, self.player.protocol)
         {
             self.anticheat.on_cb_container_close(wid);
-            self.anticheat.on_container_close(wid);
         } else if track_world {
             if p.id == ids.play_cb_map_chunk {
                 self.ac_world.on_chunk_data(&p.data);
@@ -7832,15 +7863,15 @@ impl Session<'_> {
         {
             return true;
         }
-        if self.anticheat_active()
-            && (id == ids.play_sb_move_rot
-                || id == ids.play_sb_move_ground
-                || id == ids.play_sb_teleport_confirm
-                || Some(id) == ids.play_sb_held_item_slot
-                || id == ids.play_sb_player_action
-                || id == ids.play_sb_entity_action
-                || Some(id) == ids.play_sb_player_input
-                || Some(id) == ids.play_sb_swing)
+        if (id == ids.play_sb_move_rot
+            || id == ids.play_sb_move_ground
+            || id == ids.play_sb_teleport_confirm
+            || Some(id) == ids.play_sb_held_item_slot
+            || id == ids.play_sb_player_action
+            || id == ids.play_sb_entity_action
+            || Some(id) == ids.play_sb_player_input
+            || Some(id) == ids.play_sb_swing)
+            && self.anticheat_active()
         {
             return true;
         }
@@ -7867,6 +7898,9 @@ impl Session<'_> {
                     let mut r = p.reader();
                     if let Ok(channel) = r.string(32767) {
                         if channel == "minecraft:brand" {
+                            if let Some(parsed) = anticheat::staff::parse_client_brand(&p.data) {
+                                self.ac_snapshot.lock().unwrap().brand = Some(parsed);
+                            }
                             self.brand = Some(p.data.clone());
                         }
                         if self.handle_plugin_channel(&channel, r.remaining(), MessageSide::Client)
@@ -7924,7 +7958,7 @@ impl Session<'_> {
                 {
                     return Ok(Flow::Continue);
                 }
-                if self.anticheat_active() {
+                if !self.awaiting_login && self.anticheat_active() {
                     match self.check_client_anticheat(&p).await? {
                         AntiCheatAction::Allow => {}
                         AntiCheatAction::Drop => return Ok(Flow::Continue),
@@ -8218,37 +8252,36 @@ impl Session<'_> {
         {
             return true;
         }
-        if self.anticheat_active()
-            && (id == ids.play_cb_position
-                || id == ids.play_cb_abilities
-                || id == ids.play_cb_game_state_change
-                || id == ids.play_cb_entity_velocity
-                || id == ids.play_cb_entity_effect
-                || id == ids.play_cb_remove_entity_effect
-                || id == ids.play_cb_update_attributes
-                || id == ids.play_cb_entity_metadata
-                || id == ids.play_cb_set_passengers
-                || Some(id) == ids.play_cb_explosion
-                || id == ids.play_cb_respawn
-                || id == ids.play_cb_spawn_entity
-                || id == ids.play_cb_rel_entity_move
-                || id == ids.play_cb_entity_move_look
-                || id == ids.play_cb_entity_teleport
-                || Some(id) == ids.play_cb_entity_position_sync
-                || (id == ids.play_cb_entity_metadata && self.anticheat.has_scalable_entities())
-                || id == ids.play_cb_remove_entities
-                || id == ids.play_cb_held_item_slot
-                || id == ids.play_cb_update_health
-                || id == ids.play_cb_open_horse_window)
+        if (id == ids.play_cb_position
+            || id == ids.play_cb_abilities
+            || id == ids.play_cb_game_state_change
+            || id == ids.play_cb_entity_velocity
+            || id == ids.play_cb_entity_effect
+            || id == ids.play_cb_remove_entity_effect
+            || id == ids.play_cb_update_attributes
+            || id == ids.play_cb_entity_metadata
+            || id == ids.play_cb_set_passengers
+            || Some(id) == ids.play_cb_explosion
+            || id == ids.play_cb_respawn
+            || id == ids.play_cb_spawn_entity
+            || id == ids.play_cb_rel_entity_move
+            || id == ids.play_cb_entity_move_look
+            || id == ids.play_cb_entity_teleport
+            || Some(id) == ids.play_cb_entity_position_sync
+            || id == ids.play_cb_remove_entities
+            || id == ids.play_cb_held_item_slot
+            || id == ids.play_cb_update_health
+            || id == ids.play_cb_open_horse_window)
+            && self.anticheat_active()
         {
             return true;
         }
-        if self.ac_world_tracking_active()
-            && (id == ids.play_cb_map_chunk
-                || id == ids.play_cb_unload_chunk
-                || id == ids.play_cb_block_change
-                || id == ids.play_cb_multi_block_change
-                || id == ids.play_cb_update_view_position)
+        if (id == ids.play_cb_map_chunk
+            || id == ids.play_cb_unload_chunk
+            || id == ids.play_cb_block_change
+            || id == ids.play_cb_multi_block_change
+            || id == ids.play_cb_update_view_position)
+            && self.ac_world_tracking_active()
         {
             return true;
         }
@@ -8280,11 +8313,11 @@ impl Session<'_> {
         if self.state == State::Play && !self.awaiting_login {
             // Chunk packets are the largest in Play and only need their leading (x, z)
             // coordinates tracked for seamless world unloading: peek 8 bytes and forward raw.
-            if !self.ac_world_tracking_active()
-                && self
-                    .play
-                    .as_ref()
-                    .is_some_and(|t| t.pp.cb_map_chunk == Some(raw.id))
+            if self
+                .play
+                .as_ref()
+                .is_some_and(|t| t.pp.cb_map_chunk == Some(raw.id))
+                && !self.ac_world_tracking_active()
                 && let Ok(coords) = raw.peek_payload::<8>()
             {
                 let x = i32::from_be_bytes(coords[0..4].try_into().unwrap());
@@ -9073,6 +9106,8 @@ impl Session<'_> {
         if self.proxy.cfg().seamless_switch && self.play.is_some() {
             match self.seamless().await? {
                 Seamless::Done => {
+                    self.anticheat.on_reset(Instant::now());
+                    self.ac_world.clear();
                     for pkt in self.view.after_switch(false) {
                         self.send_client(&pkt).await?;
                     }
@@ -9825,14 +9860,18 @@ impl Session<'_> {
         Ok(true)
     }
 
-    fn current(&self) -> String {
+    fn current_str(&self) -> &str {
         if let Some(b) = &self.backend {
-            b.name.clone()
+            &b.name
         } else if let Some(name) = &self.in_limbo {
-            name.clone()
+            name
         } else {
-            String::new()
+            ""
         }
+    }
+
+    fn current(&self) -> String {
+        self.current_str().to_string()
     }
 
     fn track_server(&self) {

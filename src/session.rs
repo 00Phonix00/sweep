@@ -7349,12 +7349,12 @@ impl Session<'_> {
         ));
 
         tracing::warn!(
-            player = %self.player.profile.name,
-            server = %server,
-            check = v.check,
-            vl = v.vl,
-            detail = %v.detail,
-            "anticheat flag"
+            "[AC] {} flagged {} (VL {}) on {}: {}",
+            self.player.profile.name,
+            v.check,
+            v.vl,
+            server,
+            v.detail
         );
 
         if v.should_alert {

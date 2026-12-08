@@ -55,6 +55,10 @@ fn config_validation() {
     assert!(cfg.validate().is_err());
 
     cfg.max_reach = 3.4;
+    cfg.max_cps = 0;
+    assert!(cfg.validate().is_err());
+
+    cfg.max_cps = 20;
     assert!(cfg.validate().is_ok());
 }
 
@@ -995,42 +999,41 @@ fn reach_detection_creative_exempt_and_lag_compensation() {
     );
 
     // Unknown entity skips cleanly.
-    assert!(ac.check_attack(&cfg, 999, t).is_none());
+    assert!(ac.check_attack(&cfg, 999, 0, t).is_none());
 
-    // Spawn entity 10 at (0, 64, 3.0) -> eye-to-AABB dist = 2.4 <= 3.4 -> valid hit.
-    ac.on_entity_spawn(10, 0.0, 64.0, 3.0);
-    assert!(ac.check_attack(&cfg, 10, t).is_none());
+    // Spawn player entity 10 (type 128 on 1.21.1) at (0, 64, 3.0) -> valid hit.
+    ac.on_entity_spawn(10, 128, 0.0, 64.0, 3.0, p::V1_21, t);
+    assert!(ac.check_attack(&cfg, 10, 0, t).is_none());
 
-    // Spawn entity 11 at (0, 64, 5.5) -> eye-to-AABB dist = 4.9 > 3.4 -> flags reach.
-    ac.on_entity_spawn(11, 0.0, 64.0, 5.5);
+    // Spawn player entity 11 at (0, 64, 5.5) -> eye-to-AABB dist = 5.1 > 3.5 -> flags reach.
+    ac.on_entity_spawn(11, 128, 0.0, 64.0, 5.5, p::V1_21, t);
     let v = ac
-        .check_attack(&cfg, 11, t)
-        .expect("4.9b attack should flag reach");
+        .check_attack(&cfg, 11, 0, t)
+        .expect("5.1b attack should flag reach");
     assert_eq!(v.check, "reach");
     assert_eq!(v.vl, 3);
     assert!(v.setback.is_none());
 
     // Creative mode (gamemode = 1) is exempt from reach.
     ac.on_gamemode(1, t);
-    assert!(ac.check_attack(&cfg, 11, t).is_none());
+    assert!(ac.check_attack(&cfg, 11, 0, t).is_none());
     ac.on_gamemode(0, t);
 
-    // Lag compensation: entity 12 starts at z=3.0 (in range) then moves away to z=5.5,
-    // still within the last 4 positions -> valid hit!
+    // Ping-windowed lag compensation: entity 12 starts at z=3.0 (in range), then moves away to z=5.5
+    // 100ms later. Attacking 200ms after spawn with 150ms ping (window 300ms) sees z=3.0 -> valid hit!
     let t_lag = t + Duration::from_millis(200);
-    ac.on_entity_spawn(12, 0.0, 64.0, 3.0);
-    ac.on_entity_rel_move(12, 0.0, 0.0, 1.5);
-    ac.on_entity_rel_move(12, 0.0, 0.0, 1.0);
+    ac.on_entity_spawn(12, 128, 0.0, 64.0, 3.0, p::V1_21, t_lag);
+    ac.on_entity_rel_move(12, 0.0, 0.0, 1.5, t_lag + Duration::from_millis(50));
+    ac.on_entity_rel_move(12, 0.0, 0.0, 1.0, t_lag + Duration::from_millis(100));
     assert!(
-        ac.check_attack(&cfg, 12, t_lag).is_none(),
-        "lag-compensated entity still has an in-range position in its last 4 positions"
+        ac.check_attack(&cfg, 12, 150, t_lag + Duration::from_millis(200))
+            .is_none(),
+        "lag-compensated entity still has an in-range position within ping+150ms window"
     );
-    // Push 2 more far moves so the initial z=3.0 drops out of the 4-position ring -> now flags reach.
-    ac.on_entity_rel_move(12, 0.0, 0.0, 0.5);
-    ac.on_entity_rel_move(12, 0.0, 0.0, 0.5);
+    // Once more than ping+150ms has passed since moving out of range -> flags reach.
     let v = ac
-        .check_attack(&cfg, 12, t_lag + Duration::from_millis(50))
-        .expect("once all 4 positions are out of range, reach should flag");
+        .check_attack(&cfg, 12, 150, t_lag + Duration::from_millis(450))
+        .expect("once all in-range positions age out of the ping window, reach should flag");
     assert_eq!(v.check, "reach");
 }
 
@@ -1041,7 +1044,7 @@ fn killaura_multi_aura_and_back_attack() {
     let base = Instant::now();
     let t = after_join(base);
 
-    // 1. Multi-aura: attacking 3 distinct entities within 100ms flags killaura (+4 VL).
+    // 1. Multi-aura: attacking 3 distinct entities within 100ms twice within 5s flags killaura (+4 VL).
     let mut ac = AntiCheatState::new(base);
     assert!(
         ac.check_move(
@@ -1055,18 +1058,31 @@ fn killaura_multi_aura_and_back_attack() {
         )
         .is_none()
     );
-    ac.on_entity_spawn(1, 0.0, 64.0, 2.0);
-    ac.on_entity_spawn(2, 0.1, 64.0, 2.2);
-    ac.on_entity_spawn(3, -0.1, 64.0, 2.1);
+    ac.on_entity_spawn(1, 128, 0.0, 64.0, 2.0, p::V1_21, t);
+    ac.on_entity_spawn(2, 128, 0.1, 64.0, 2.2, p::V1_21, t);
+    ac.on_entity_spawn(3, 128, -0.1, 64.0, 2.1, p::V1_21, t);
 
-    assert!(ac.check_attack(&cfg, 1, t).is_none());
+    // First 3-target burst is buffered.
+    assert!(ac.check_attack(&cfg, 1, 0, t).is_none());
     assert!(
-        ac.check_attack(&cfg, 2, t + Duration::from_millis(20))
+        ac.check_attack(&cfg, 2, 0, t + Duration::from_millis(20))
+            .is_none()
+    );
+    assert!(
+        ac.check_attack(&cfg, 3, 0, t + Duration::from_millis(40))
+            .is_none(),
+        "first multi-aura burst should be buffered"
+    );
+    // Second 3-target burst within 5s flags killaura.
+    let t2 = t + Duration::from_secs(1);
+    assert!(ac.check_attack(&cfg, 1, 0, t2).is_none());
+    assert!(
+        ac.check_attack(&cfg, 2, 0, t2 + Duration::from_millis(20))
             .is_none()
     );
     let v = ac
-        .check_attack(&cfg, 3, t + Duration::from_millis(40))
-        .expect("3 distinct targets in 40ms should flag killaura");
+        .check_attack(&cfg, 3, 0, t2 + Duration::from_millis(40))
+        .expect("2nd 3-target burst within 5s should flag killaura");
     assert_eq!(v.check, "killaura");
     assert_eq!(v.vl, 4);
     assert!(v.setback.is_none());
@@ -1085,9 +1101,9 @@ fn killaura_multi_aura_and_back_attack() {
         )
         .is_none()
     );
-    ac2.on_entity_spawn(20, 0.0, 64.0, -2.5);
+    ac2.on_entity_spawn(20, 128, 0.0, 64.0, -2.5, p::V1_21, t);
     let v = ac2
-        .check_attack(&cfg, 20, t)
+        .check_attack(&cfg, 20, 0, t)
         .expect("attacking entity behind back should flag killaura");
     assert_eq!(v.check, "killaura");
     assert_eq!(v.vl, 3);
@@ -1117,9 +1133,9 @@ fn hitboxes_ray_miss_vs_valid_aim() {
     );
     // Entity off to the side at (2.0, 64.0, 2.0): in front (dot > 0), within reach (~2.2b),
     // but the +Z look ray misses its expanded AABB [1.25..2.75].
-    ac.on_entity_spawn(30, 2.0, 64.0, 2.0);
+    ac.on_entity_spawn(30, 128, 2.0, 64.0, 2.0, p::V1_21, t);
     let v = ac
-        .check_attack(&cfg, 30, t)
+        .check_attack(&cfg, 30, 0, t)
         .expect("ray missing expanded hitbox should flag hitboxes");
     assert_eq!(v.check, "hitboxes");
     assert_eq!(v.vl, 3);
@@ -1139,7 +1155,7 @@ fn hitboxes_ray_miss_vs_valid_aim() {
         .is_none()
     );
     assert!(
-        ac.check_attack(&cfg, 30, t + Duration::from_millis(50))
+        ac.check_attack(&cfg, 30, 0, t + Duration::from_millis(50))
             .is_none(),
         "aiming directly at target should pass hitboxes"
     );
@@ -1155,7 +1171,10 @@ fn entity_packet_parsers_roundtrip() {
         .bytes(&1.5f64.to_be_bytes())
         .bytes(&64.0f64.to_be_bytes())
         .bytes(&(-3.25f64).to_be_bytes());
-    assert_eq!(parse_cb_spawn_entity(&w.0), Some((77, 1.5, 64.0, -3.25)));
+    assert_eq!(
+        parse_cb_spawn_entity(&w.0),
+        Some((77, 128, 1.5, 64.0, -3.25))
+    );
 
     // rel_entity_move
     let mut w = Writer::new();

@@ -819,7 +819,7 @@ mod tests {
         let base = Instant::now();
         let mut ac = AntiCheatState::new(base);
         ac.on_login(42, 0, base);
-        ac.on_entity_spawn(100, 0.0, 64.0, 2.0);
+        ac.on_entity_spawn(100, -1, 0.0, 64.0, 2.0, crate::versions::p::V1_21_9, base);
         ac.on_packet_entity_seen(100);
         let mut t = base;
 

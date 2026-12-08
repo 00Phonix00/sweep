@@ -310,6 +310,10 @@ badpackets_action = true
 invalid_interact = true
 inventory = true
 aim = true
+autoclicker = true
+max_cps = 20
+noswing = true
+multi_interact = true
 "#
     )
 }

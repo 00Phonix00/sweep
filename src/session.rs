@@ -6948,10 +6948,24 @@ impl Session<'_> {
         let now = Instant::now();
         if p.id == ids.play_sb_teleport_confirm {
             let tid = anticheat::parse_sb_teleport_confirm(&p.data);
-            if self.anticheat.on_teleport_confirm(tid, now) {
-                return Ok(AntiCheatAction::Drop);
+            let cfg = self.proxy.cfg();
+            match self
+                .anticheat
+                .on_teleport_confirm_checked(&cfg.anticheat, tid, now)
+            {
+                anticheat::TeleportConfirmResult::AbsorbSetback => {
+                    return Ok(AntiCheatAction::Drop);
+                }
+                anticheat::TeleportConfirmResult::AcceptBackend => {
+                    return Ok(AntiCheatAction::Allow);
+                }
+                anticheat::TeleportConfirmResult::Unknown(v) => {
+                    if let Some(v) = v {
+                        return self.handle_anticheat_violation(v, true).await;
+                    }
+                    return Ok(AntiCheatAction::Drop);
+                }
             }
-            return Ok(AntiCheatAction::Allow);
         }
         if p.id == ids.play_sb_interact {
             if let Some(eid) = anticheat::parse_sb_interact_attack(&p.data, self.player.protocol) {
@@ -7006,7 +7020,8 @@ impl Session<'_> {
             self.anticheat.on_respawn(gm, now);
         } else if p.id == ids.play_cb_position {
             if let Some(sp) = anticheat::parse_cb_position(&p.data, self.player.protocol) {
-                self.anticheat.on_server_position(sp, now);
+                let tid = anticheat::parse_cb_position_teleport_id(&p.data, self.player.protocol);
+                self.anticheat.on_server_position_with_id(sp, tid, now);
             }
         } else if p.id == ids.play_cb_abilities {
             if let Some(allow) = anticheat::parse_cb_abilities(&p.data) {
@@ -7017,10 +7032,64 @@ impl Session<'_> {
                 self.anticheat.on_gamemode(gm, now);
             }
         } else if p.id == ids.play_cb_entity_velocity
-            && let Some(eid) = anticheat::parse_cb_entity_velocity_id(&p.data)
-            && Some(eid) == self.anticheat.entity_id()
+            && anticheat::parse_leading_varint(&p.data) == self.anticheat.entity_id()
+            && self.anticheat.entity_id().is_some()
         {
-            self.anticheat.on_velocity(now);
+            if let Some((_, vx, vy, vz)) =
+                anticheat::parse_cb_entity_velocity(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_velocity_vec(vx, vy, vz, now);
+            } else {
+                self.anticheat.on_velocity(now);
+            }
+        } else if p.id == ids.play_cb_entity_effect
+            && anticheat::parse_leading_varint(&p.data) == self.anticheat.entity_id()
+            && self.anticheat.entity_id().is_some()
+        {
+            if let Some(eff) = anticheat::parse_cb_entity_effect(&p.data, self.player.protocol) {
+                self.anticheat.on_entity_effect(
+                    eff.effect_id,
+                    eff.amplifier,
+                    eff.duration_ticks,
+                    now,
+                );
+            }
+        } else if p.id == ids.play_cb_remove_entity_effect
+            && anticheat::parse_leading_varint(&p.data) == self.anticheat.entity_id()
+            && self.anticheat.entity_id().is_some()
+        {
+            if let Some((_, effect_id)) =
+                anticheat::parse_cb_remove_entity_effect(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_remove_entity_effect(effect_id, now);
+            }
+        } else if p.id == ids.play_cb_update_attributes
+            && anticheat::parse_leading_varint(&p.data) == self.anticheat.entity_id()
+            && self.anticheat.entity_id().is_some()
+        {
+            if let Some((_, attrs)) =
+                anticheat::parse_cb_update_attributes(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_update_attributes(&attrs);
+            }
+        } else if p.id == ids.play_cb_entity_metadata
+            && anticheat::parse_leading_varint(&p.data) == self.anticheat.entity_id()
+            && self.anticheat.entity_id().is_some()
+        {
+            if let Some(flags) =
+                anticheat::parse_cb_entity_metadata_flags(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_entity_metadata(flags, now);
+            }
+        } else if p.id == ids.play_cb_set_passengers {
+            if let Some((vehicle_id, passengers)) = anticheat::parse_cb_set_passengers(&p.data) {
+                self.anticheat
+                    .on_set_passengers(vehicle_id, &passengers, now);
+            }
+        } else if Some(p.id) == ids.play_cb_explosion {
+            if let Some(kb) = anticheat::parse_cb_explosion(&p.data, self.player.protocol) {
+                self.anticheat.on_explosion(kb, now);
+            }
         } else if p.id == ids.play_cb_spawn_entity {
             if let Some((eid, x, y, z)) = anticheat::parse_cb_spawn_entity(&p.data) {
                 self.anticheat.on_entity_spawn(eid, x, y, z);
@@ -7043,6 +7112,7 @@ impl Session<'_> {
             && let Some(eids) = anticheat::parse_cb_remove_entities(&p.data)
         {
             self.anticheat.on_entities_remove(&eids);
+            self.anticheat.on_vehicle_entities_removed(&eids, now);
         }
     }
 
@@ -7446,6 +7516,12 @@ impl Session<'_> {
                 || id == ids.play_cb_abilities
                 || id == ids.play_cb_game_state_change
                 || id == ids.play_cb_entity_velocity
+                || id == ids.play_cb_entity_effect
+                || id == ids.play_cb_remove_entity_effect
+                || id == ids.play_cb_update_attributes
+                || id == ids.play_cb_entity_metadata
+                || id == ids.play_cb_set_passengers
+                || Some(id) == ids.play_cb_explosion
                 || id == ids.play_cb_respawn
                 || id == ids.play_cb_spawn_entity
                 || id == ids.play_cb_rel_entity_move

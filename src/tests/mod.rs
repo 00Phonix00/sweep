@@ -4,6 +4,7 @@ mod helpers;
 
 mod admin_perms;
 mod anticheat;
+mod anticheat_packets;
 mod limbo_ping;
 mod login;
 mod plugins_core;

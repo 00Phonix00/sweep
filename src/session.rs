@@ -6953,20 +6953,89 @@ impl Session<'_> {
             }
             return Ok(AntiCheatAction::Allow);
         }
-        if p.id == ids.play_sb_interact {
-            if let Some(eid) = anticheat::parse_sb_interact_attack(&p.data, self.player.protocol) {
+        if Some(p.id) == ids.play_sb_held_item_slot {
+            if let Some(slot) = anticheat::packets::parse_sb_held_item_slot(&p.data) {
                 let cfg = self.proxy.cfg();
-                if let Some(v) = self.anticheat.check_attack(&cfg.anticheat, eid, now) {
-                    return self.handle_anticheat_violation(v, true).await;
+                if let Some((v, drop)) =
+                    self.anticheat
+                        .check_held_item_slot(&cfg.anticheat, slot, now)
+                {
+                    return self.handle_anticheat_violation(v, drop).await;
+                }
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        if p.id == ids.play_sb_entity_action {
+            if let Some(mut action) = anticheat::packets::parse_sb_entity_action(&p.data) {
+                action.entity_id = self.entity_map.map(action.entity_id);
+                let cfg = self.proxy.cfg();
+                if let Some((v, drop)) = self.anticheat.check_entity_action(
+                    &cfg.anticheat,
+                    action,
+                    self.player.protocol,
+                    now,
+                ) {
+                    return self.handle_anticheat_violation(v, drop).await;
+                }
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        if p.id == ids.play_sb_container_click {
+            if let Ok(click) = gui::parse_sb_click(&p.data, self.player.protocol) {
+                let cfg = self.proxy.cfg();
+                if let Some(v) = self
+                    .anticheat
+                    .check_container_click(&cfg.anticheat, click, now)
+                {
+                    return self.handle_anticheat_violation(v, false).await;
+                }
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        if p.id == ids.play_sb_container_close {
+            if let Some(wid) = anticheat::packets::parse_window_close(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_sb_container_close(wid);
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        if p.id == ids.play_sb_interact {
+            if let Some(pkt) = anticheat::packets::parse_sb_interact(&p.data, self.player.protocol)
+            {
+                let eid = self.entity_map.map(pkt.entity_id);
+                let cfg = self.proxy.cfg();
+                if let Some((v, drop)) =
+                    self.anticheat
+                        .check_interact(&cfg.anticheat, eid, pkt.is_attack, now)
+                {
+                    return self.handle_anticheat_violation(v, drop).await;
+                }
+                if pkt.is_attack {
+                    if let Some(v) = self.anticheat.check_attack(&cfg.anticheat, eid, now) {
+                        return self.handle_anticheat_violation(v, true).await;
+                    }
+                    if let Some(v) = self.anticheat.on_aim_attack(&cfg.anticheat, now) {
+                        return self.handle_anticheat_violation(v, false).await;
+                    }
                 }
             }
             return Ok(AntiCheatAction::Allow);
         }
         if Some(p.id) == ids.play_sb_attack {
-            if let Some(eid) = anticheat::parse_sb_attack(&p.data) {
+            if let Some(raw_eid) = anticheat::parse_sb_attack(&p.data) {
+                let eid = self.entity_map.map(raw_eid);
                 let cfg = self.proxy.cfg();
+                if let Some((v, drop)) =
+                    self.anticheat
+                        .check_interact(&cfg.anticheat, eid, true, now)
+                {
+                    return self.handle_anticheat_violation(v, drop).await;
+                }
                 if let Some(v) = self.anticheat.check_attack(&cfg.anticheat, eid, now) {
                     return self.handle_anticheat_violation(v, true).await;
+                }
+                if let Some(v) = self.anticheat.on_aim_attack(&cfg.anticheat, now) {
+                    return self.handle_anticheat_violation(v, false).await;
                 }
             }
             return Ok(AntiCheatAction::Allow);
@@ -6986,10 +7055,17 @@ impl Session<'_> {
             return Ok(AntiCheatAction::Allow);
         };
         let cfg = self.proxy.cfg();
-        let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) else {
-            return Ok(AntiCheatAction::Allow);
-        };
-        self.handle_anticheat_violation(v, false).await
+        if let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) {
+            return self.handle_anticheat_violation(v, false).await;
+        }
+        if let Some((yaw, pitch)) = mv.rot
+            && let Some(v) = self
+                .anticheat
+                .check_aim_rotation(&cfg.anticheat, yaw, pitch, now)
+        {
+            return self.handle_anticheat_violation(v, false).await;
+        }
+        Ok(AntiCheatAction::Allow)
     }
 
     fn observe_backend_anticheat(&mut self, p: &Packet) {
@@ -7001,13 +7077,16 @@ impl Session<'_> {
             } else if let Ok(eid) = p.reader().i32() {
                 self.anticheat.on_login(eid, 0, now);
             }
+            self.anticheat.on_packet_login();
         } else if p.id == ids.play_cb_respawn {
             let gm = anticheat::parse_cb_respawn_gamemode(&p.data, self.player.protocol);
             self.anticheat.on_respawn(gm, now);
+            self.anticheat.on_packet_respawn();
         } else if p.id == ids.play_cb_position {
             if let Some(sp) = anticheat::parse_cb_position(&p.data, self.player.protocol) {
                 self.anticheat.on_server_position(sp, now);
             }
+            self.anticheat.on_aim_teleport();
         } else if p.id == ids.play_cb_abilities {
             if let Some(allow) = anticheat::parse_cb_abilities(&p.data) {
                 self.anticheat.on_abilities(allow);
@@ -7024,25 +7103,54 @@ impl Session<'_> {
         } else if p.id == ids.play_cb_spawn_entity {
             if let Some((eid, x, y, z)) = anticheat::parse_cb_spawn_entity(&p.data) {
                 self.anticheat.on_entity_spawn(eid, x, y, z);
+                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if p.id == ids.play_cb_rel_entity_move || p.id == ids.play_cb_entity_move_look {
             if let Some((eid, dx, dy, dz)) = anticheat::parse_cb_entity_rel_move(&p.data) {
                 self.anticheat.on_entity_rel_move(eid, dx, dy, dz);
+                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if p.id == ids.play_cb_entity_teleport {
             if let Some((eid, sp)) =
                 anticheat::parse_cb_entity_teleport(&p.data, self.player.protocol)
             {
                 self.anticheat.on_entity_teleport(eid, sp);
+                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if Some(p.id) == ids.play_cb_entity_position_sync {
             if let Some((eid, x, y, z)) = anticheat::parse_cb_entity_position_sync(&p.data) {
                 self.anticheat.on_entity_position_sync(eid, x, y, z);
+                self.anticheat.on_packet_entity_seen(eid);
             }
         } else if p.id == ids.play_cb_remove_entities
             && let Some(eids) = anticheat::parse_cb_remove_entities(&p.data)
         {
             self.anticheat.on_entities_remove(&eids);
+        } else if p.id == ids.play_cb_held_item_slot {
+            if let Some(slot) =
+                anticheat::packets::parse_cb_held_item_slot(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_cb_held_item_slot(slot);
+            }
+        } else if p.id == ids.play_cb_update_health {
+            if let Some(health) = anticheat::packets::parse_cb_update_health(&p.data) {
+                self.anticheat.on_update_health(health);
+            }
+        } else if p.id == ids.play_cb_open_screen {
+            if let Some((wid, menu_type)) = anticheat::packets::parse_cb_open_screen(&p.data) {
+                self.anticheat
+                    .on_open_screen(wid, menu_type, self.player.protocol);
+            }
+        } else if p.id == ids.play_cb_open_horse_window {
+            if let Some(wid) =
+                anticheat::packets::parse_cb_open_horse_window(&p.data, self.player.protocol)
+            {
+                self.anticheat.on_open_horse_window(wid);
+            }
+        } else if p.id == ids.play_cb_container_close
+            && let Some(wid) = anticheat::packets::parse_window_close(&p.data, self.player.protocol)
+        {
+            self.anticheat.on_cb_container_close(wid);
         }
     }
 
@@ -7068,7 +7176,9 @@ impl Session<'_> {
         if self.anticheat_active()
             && (id == ids.play_sb_move_rot
                 || id == ids.play_sb_move_ground
-                || id == ids.play_sb_teleport_confirm)
+                || id == ids.play_sb_teleport_confirm
+                || Some(id) == ids.play_sb_held_item_slot
+                || id == ids.play_sb_entity_action)
         {
             return true;
         }
@@ -7452,7 +7562,10 @@ impl Session<'_> {
                 || id == ids.play_cb_entity_move_look
                 || id == ids.play_cb_entity_teleport
                 || Some(id) == ids.play_cb_entity_position_sync
-                || id == ids.play_cb_remove_entities)
+                || id == ids.play_cb_remove_entities
+                || id == ids.play_cb_held_item_slot
+                || id == ids.play_cb_update_health
+                || id == ids.play_cb_open_horse_window)
         {
             return true;
         }

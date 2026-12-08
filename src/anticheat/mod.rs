@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+pub mod aim;
 mod combat;
 mod movement;
+pub mod packets;
 mod parse;
 #[cfg(test)]
 mod tests;
@@ -93,6 +95,16 @@ pub struct AntiCheatConfig {
     pub killaura: bool,
     /// Detect attacks whose look ray misses the target entity's generously expanded hitbox.
     pub hitboxes: bool,
+    /// Detect out-of-range or repeated serverbound held hotbar slot packets.
+    pub badpackets_slot: bool,
+    /// Detect invalid `entity_action` entity IDs, action IDs, or duplicate sprint transitions.
+    pub badpackets_action: bool,
+    /// Detect self-interact, attacks on unknown entities, and interacting while dead.
+    pub invalid_interact: bool,
+    /// Detect out-of-bounds container slots, excessive click rate, and clicks on unopen windows.
+    pub inventory: bool,
+    /// Detect combat aim anomalies (non-quantized pitch GCD, snap-attacks, rounded rotations).
+    pub aim: bool,
 }
 
 impl Default for AntiCheatConfig {
@@ -124,6 +136,11 @@ impl Default for AntiCheatConfig {
             max_reach: 3.4,
             killaura: true,
             hitboxes: true,
+            badpackets_slot: true,
+            badpackets_action: true,
+            invalid_interact: true,
+            inventory: true,
+            aim: true,
         }
     }
 }
@@ -236,6 +253,8 @@ pub struct AntiCheatState {
     recent_attacks: VecDeque<(Instant, i32)>,
     vl: u32,
     last_vl_decay: Instant,
+    packets: packets::PacketCheckState,
+    aim: aim::AimState,
 }
 
 impl Default for AntiCheatState {
@@ -278,6 +297,8 @@ impl AntiCheatState {
             recent_attacks: VecDeque::new(),
             vl: 0,
             last_vl_decay: now,
+            packets: packets::PacketCheckState::new(),
+            aim: aim::AimState::new(),
         }
     }
 

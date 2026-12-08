@@ -304,6 +304,11 @@ reach = true
 max_reach = 3.4
 killaura = true
 hitboxes = true
+badpackets_slot = true
+badpackets_action = true
+invalid_interact = true
+inventory = true
+aim = true
 "#
     )
 }

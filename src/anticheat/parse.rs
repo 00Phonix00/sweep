@@ -329,6 +329,207 @@ pub fn parse_cb_entity_metadata_id(data: &[u8]) -> Option<i32> {
     Reader::new(data).varint().ok()
 }
 
+/// Fast-path leading VarInt reader (e.g. `entity_id`) to filter out non-self packets without allocating.
+pub fn parse_leading_varint(data: &[u8]) -> Option<i32> {
+    Reader::new(data).varint().ok()
+}
+
+/// Decoded `play_cb_entity_effect` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntityEffectPacket {
+    pub entity_id: i32,
+    pub effect_id: i32,
+    pub amplifier: u8,
+    pub duration_ticks: i32,
+}
+
+/// Parses `play_cb_entity_effect` across 1.20.2–1.20.4 (`i8` amplifier) and 1.20.5+ (VarInt amplifier).
+pub fn parse_cb_entity_effect(data: &[u8], protocol: i32) -> Option<EntityEffectPacket> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let effect_id = normalize_effect_id(r.varint().ok()?, protocol);
+    let amplifier = if protocol < p::V1_20_5 {
+        r.bytes(1).ok()?[0]
+    } else {
+        r.varint().ok()?.clamp(0, 255) as u8
+    };
+    let duration_ticks = r.varint().ok()?;
+    Some(EntityEffectPacket {
+        entity_id,
+        effect_id,
+        amplifier,
+        duration_ticks,
+    })
+}
+
+/// Before 1.20.5 mob effects had explicit 1-based registry ids (speed = 1); from 1.20.5 they
+/// are 0-based (speed = 0). Returns the 0-based id used by [`super::effect_id`].
+fn normalize_effect_id(raw: i32, protocol: i32) -> i32 {
+    if protocol < p::V1_20_5 { raw - 1 } else { raw }
+}
+
+/// Parses `(entity_id, effect_id)` from `play_cb_remove_entity_effect` (0-based effect id).
+pub fn parse_cb_remove_entity_effect(data: &[u8], protocol: i32) -> Option<(i32, i32)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let effect_id = normalize_effect_id(r.varint().ok()?, protocol);
+    Some((entity_id, effect_id))
+}
+
+/// Movement-relevant player attributes tracked from `play_cb_update_attributes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributeKind {
+    MovementSpeed,
+    JumpStrength,
+    Gravity,
+    StepHeight,
+    SafeFallDistance,
+    MovementEfficiency,
+    WaterMovementEfficiency,
+}
+
+const MAX_ATTRIBUTE_PROPERTIES: i32 = 128;
+const MAX_ATTRIBUTE_MODIFIERS: i32 = 256;
+
+fn map_attribute_name(name: &str) -> Option<AttributeKind> {
+    let key = name.strip_prefix("minecraft:").unwrap_or(name);
+    let key = key
+        .strip_prefix("generic.")
+        .or_else(|| key.strip_prefix("player."))
+        .unwrap_or(key);
+    match key {
+        "movement_speed" => Some(AttributeKind::MovementSpeed),
+        "jump_strength" => Some(AttributeKind::JumpStrength),
+        "gravity" => Some(AttributeKind::Gravity),
+        "step_height" => Some(AttributeKind::StepHeight),
+        "safe_fall_distance" => Some(AttributeKind::SafeFallDistance),
+        "movement_efficiency" => Some(AttributeKind::MovementEfficiency),
+        "water_movement_efficiency" => Some(AttributeKind::WaterMovementEfficiency),
+        _ => None,
+    }
+}
+
+fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
+    if protocol == p::V1_20_5 {
+        match id {
+            11 => Some(AttributeKind::Gravity),
+            12 => Some(AttributeKind::JumpStrength),
+            17 => Some(AttributeKind::MovementSpeed),
+            18 => Some(AttributeKind::SafeFallDistance),
+            21 => Some(AttributeKind::StepHeight),
+            _ => None,
+        }
+    } else if protocol == p::V1_21 {
+        match id {
+            13 => Some(AttributeKind::Gravity),
+            14 => Some(AttributeKind::JumpStrength),
+            20 => Some(AttributeKind::MovementEfficiency),
+            21 => Some(AttributeKind::MovementSpeed),
+            23 => Some(AttributeKind::SafeFallDistance),
+            27 => Some(AttributeKind::StepHeight),
+            30 => Some(AttributeKind::WaterMovementEfficiency),
+            _ => None,
+        }
+    } else if protocol < p::V1_21_6 {
+        // 768..=770 (1.21.2 - 1.21.5): tempt_range inserted at 30
+        match id {
+            13 => Some(AttributeKind::Gravity),
+            14 => Some(AttributeKind::JumpStrength),
+            20 => Some(AttributeKind::MovementEfficiency),
+            21 => Some(AttributeKind::MovementSpeed),
+            23 => Some(AttributeKind::SafeFallDistance),
+            27 => Some(AttributeKind::StepHeight),
+            31 => Some(AttributeKind::WaterMovementEfficiency),
+            _ => None,
+        }
+    } else {
+        // 771+ (1.21.6 - 26.3): camera_distance inserted at 8
+        match id {
+            14 => Some(AttributeKind::Gravity),
+            15 => Some(AttributeKind::JumpStrength),
+            21 => Some(AttributeKind::MovementEfficiency),
+            22 => Some(AttributeKind::MovementSpeed),
+            24 => Some(AttributeKind::SafeFallDistance),
+            28 => Some(AttributeKind::StepHeight),
+            32 => Some(AttributeKind::WaterMovementEfficiency),
+            _ => None,
+        }
+    }
+}
+
+/// Parses `play_cb_update_attributes`, computing final values (base + modifiers) for movement-relevant attributes.
+pub fn parse_cb_update_attributes(
+    data: &[u8],
+    protocol: i32,
+) -> Option<(i32, Vec<(AttributeKind, f64)>)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let prop_count = r.varint().ok()?;
+    if !(0..=MAX_ATTRIBUTE_PROPERTIES).contains(&prop_count) {
+        return None;
+    }
+    let mut updates = Vec::new();
+    for _ in 0..prop_count {
+        let kind = if protocol < p::V1_20_5 {
+            let name = r.string(256).ok()?;
+            map_attribute_name(&name)
+        } else {
+            let id = r.varint().ok()?;
+            map_attribute_id(protocol, id)
+        };
+        let base = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        let mod_count = r.varint().ok()?;
+        if !(0..=MAX_ATTRIBUTE_MODIFIERS).contains(&mod_count) {
+            return None;
+        }
+        let mut add_sum = 0.0_f64;
+        let mut mul_base_sum = 0.0_f64;
+        let mut mul_total_prod = 1.0_f64;
+        for _ in 0..mod_count {
+            if protocol < p::V1_21 {
+                r.bytes(16).ok()?;
+            } else {
+                r.string(256).ok()?;
+            }
+            let amount = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+            let op = r.bytes(1).ok()?[0];
+            if amount.is_finite() {
+                match op {
+                    0 => add_sum += amount,
+                    1 => mul_base_sum += amount,
+                    2 => mul_total_prod *= 1.0 + amount,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(k) = kind
+            && base.is_finite()
+        {
+            let v0 = base + add_sum;
+            let v1 = v0 + v0 * mul_base_sum;
+            let final_val = v1 * mul_total_prod;
+            if final_val.is_finite() {
+                updates.push((k, final_val));
+            }
+        }
+    }
+    Some((entity_id, updates))
+}
+
+/// Extracted player flag bytes from `play_cb_entity_metadata`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntityMetadataFlags {
+    pub entity_id: i32,
+    /// Metadata index 0 (`shared_flags`): 0x10 = swimming, 0x80 = fall flying (elytra).
+    pub shared_flags: Option<u8>,
+    /// Metadata index 8 (`living_entity_flags`): 0x04 = spin attack (riptide).
+    pub living_flags: Option<u8>,
+}
+
+const MAX_METADATA_ENTRIES: usize = 64;
+const MAX_NBT_DEPTH: usize = 32;
+const MAX_NBT_ELEMENTS: usize = 4096;
+
 fn skip_varlong(r: &mut Reader<'_>) -> Option<()> {
     for _ in 0..10 {
         let b = r.bytes(1).ok()?[0];
@@ -348,16 +549,10 @@ fn skip_mc_string(r: &mut Reader<'_>) -> Option<()> {
     Some(())
 }
 
-fn skip_nbt_payload(
-    r: &mut Reader<'_>,
-    tag_type: u8,
-    depth: usize,
-    budget: &mut usize,
-) -> Option<()> {
-    if depth > 16 || *budget == 0 {
+fn skip_nbt_payload(r: &mut Reader<'_>, tag_type: u8, depth: usize) -> Option<()> {
+    if depth > MAX_NBT_DEPTH {
         return None;
     }
-    *budget -= 1;
     match tag_type {
         0 => Some(()),
         1 => {
@@ -378,7 +573,7 @@ fn skip_nbt_payload(
         }
         7 => {
             let len = r.i32().ok()?;
-            if !(0..=65536).contains(&len) {
+            if !(0..=MAX_NBT_ELEMENTS as i32).contains(&len) {
                 return None;
             }
             r.bytes(len as usize).ok()?;
@@ -392,29 +587,29 @@ fn skip_nbt_payload(
         9 => {
             let elem_type = r.bytes(1).ok()?[0];
             let len = r.i32().ok()?;
-            if len <= 0 {
-                return Some(());
-            }
-            if len > 1024 {
+            if !(0..=MAX_NBT_ELEMENTS as i32).contains(&len) {
                 return None;
             }
             for _ in 0..len {
-                skip_nbt_payload(r, elem_type, depth + 1, budget)?;
+                skip_nbt_payload(r, elem_type, depth + 1)?;
             }
             Some(())
         }
-        10 => loop {
-            let child_type = r.bytes(1).ok()?[0];
-            if child_type == 0 {
-                return Some(());
+        10 => {
+            for _ in 0..MAX_NBT_ELEMENTS {
+                let child_type = r.bytes(1).ok()?[0];
+                if child_type == 0 {
+                    return Some(());
+                }
+                let name_len = r.u16().ok()? as usize;
+                r.bytes(name_len).ok()?;
+                skip_nbt_payload(r, child_type, depth + 1)?;
             }
-            let name_len = r.u16().ok()? as usize;
-            r.bytes(name_len).ok()?;
-            skip_nbt_payload(r, child_type, depth + 1, budget)?;
-        },
+            None
+        }
         11 => {
             let len = r.i32().ok()?;
-            if !(0..=16384).contains(&len) {
+            if !(0..=MAX_NBT_ELEMENTS as i32).contains(&len) {
                 return None;
             }
             r.bytes((len as usize).checked_mul(4)?).ok()?;
@@ -422,7 +617,7 @@ fn skip_nbt_payload(
         }
         12 => {
             let len = r.i32().ok()?;
-            if !(0..=8192).contains(&len) {
+            if !(0..=MAX_NBT_ELEMENTS as i32).contains(&len) {
                 return None;
             }
             r.bytes((len as usize).checked_mul(8)?).ok()?;
@@ -434,8 +629,251 @@ fn skip_nbt_payload(
 
 fn skip_anonymous_nbt(r: &mut Reader<'_>) -> Option<()> {
     let root_type = r.bytes(1).ok()?[0];
-    let mut budget = 1024usize;
-    skip_nbt_payload(r, root_type, 0, &mut budget)
+    if root_type == 0 {
+        return Some(());
+    }
+    skip_nbt_payload(r, root_type, 0)
+}
+
+fn skip_metadata_value(r: &mut Reader<'_>, type_id: i32, protocol: i32) -> Option<()> {
+    match type_id {
+        0 => {
+            r.bytes(1).ok()?;
+        }
+        1 => {
+            r.varint().ok()?;
+        }
+        2 => {
+            skip_varlong(r)?;
+        }
+        3 => {
+            r.bytes(4).ok()?;
+        }
+        4 => {
+            r.string(32767).ok()?;
+        }
+        5 => {
+            if protocol < p::V1_20_3 {
+                r.string(262144).ok()?;
+            } else {
+                skip_anonymous_nbt(r)?;
+            }
+        }
+        6 => {
+            if r.bool().ok()? {
+                if protocol < p::V1_20_3 {
+                    r.string(262144).ok()?;
+                } else {
+                    skip_anonymous_nbt(r)?;
+                }
+            }
+        }
+        8 => {
+            r.bytes(1).ok()?;
+        }
+        9 => {
+            r.bytes(12).ok()?;
+        }
+        10 => {
+            r.bytes(8).ok()?;
+        }
+        11 => {
+            if r.bool().ok()? {
+                r.bytes(8).ok()?;
+            }
+        }
+        12 | 14 | 15 => {
+            r.varint().ok()?;
+        }
+        13 => {
+            if r.bool().ok()? {
+                r.bytes(16).ok()?;
+            }
+        }
+        16 if protocol < p::V1_21_9 => {
+            skip_anonymous_nbt(r)?;
+        }
+        // villager_data: 3 varints (id 18 on 764-765 and 773+, id 19 on 766-772)
+        18 if !(p::V1_20_5..p::V1_21_9).contains(&protocol) => {
+            r.varint().ok()?;
+            r.varint().ok()?;
+            r.varint().ok()?;
+        }
+        19 if (p::V1_20_5..p::V1_21_9).contains(&protocol) => {
+            r.varint().ok()?;
+            r.varint().ok()?;
+            r.varint().ok()?;
+        }
+        // optional_unsigned_int & pose: single varint (19/20 on 764-765 & 773+, 20/21 on 766-772)
+        19 | 20 if !(p::V1_20_5..p::V1_21_9).contains(&protocol) => {
+            r.varint().ok()?;
+        }
+        20 | 21 if (p::V1_20_5..p::V1_21_9).contains(&protocol) => {
+            r.varint().ok()?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Parses `play_cb_entity_metadata`, extracting index 0 (`shared_flags`) and index 8 (`living_entity_flags`).
+///
+/// Stops scanning safely if an unsupported complex metadata type (such as `slot` or `particle`) is
+/// encountered, returning any flags already extracted before it.
+pub fn parse_cb_entity_metadata_flags(data: &[u8], protocol: i32) -> Option<EntityMetadataFlags> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let mut shared_flags = None;
+    let mut living_flags = None;
+
+    for _ in 0..MAX_METADATA_ENTRIES {
+        let Some(idx_bytes) = r.bytes(1).ok() else {
+            break;
+        };
+        let index = idx_bytes[0];
+        if index == 0xFF {
+            break;
+        }
+        let Ok(type_id) = r.varint() else {
+            break;
+        };
+        if index == 0 && type_id == 0 {
+            let Ok(b) = r.bytes(1) else {
+                break;
+            };
+            shared_flags = Some(b[0]);
+        } else if index == 8 && type_id == 0 {
+            let Ok(b) = r.bytes(1) else {
+                break;
+            };
+            living_flags = Some(b[0]);
+        } else if skip_metadata_value(&mut r, type_id, protocol).is_none() {
+            break;
+        }
+        if shared_flags.is_some() && living_flags.is_some() {
+            break;
+        }
+    }
+
+    if shared_flags.is_none() && living_flags.is_none() {
+        return None;
+    }
+    Some(EntityMetadataFlags {
+        entity_id,
+        shared_flags,
+        living_flags,
+    })
+}
+
+const MAX_PASSENGERS: i32 = 64;
+
+/// Parses `(vehicle_entity_id, passenger_entity_ids)` from `play_cb_set_passengers`.
+pub fn parse_cb_set_passengers(data: &[u8]) -> Option<(i32, Vec<i32>)> {
+    let mut r = Reader::new(data);
+    let vehicle_id = r.varint().ok()?;
+    let count = r.varint().ok()?;
+    if !(0..=MAX_PASSENGERS).contains(&count) {
+        return None;
+    }
+    let mut passengers = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        passengers.push(r.varint().ok()?);
+    }
+    Some((vehicle_id, passengers))
+}
+
+const MAX_EXPLOSION_RECORDS: i32 = 65536;
+
+/// Parses player knockback `(vx, vy, vz)` from `play_cb_explosion`.
+///
+/// Returns `Some(Some((kx, ky, kz)))` if the explosion applies non-zero knockback to the player,
+/// `Some(None)` if valid but no knockback applies, and `None` on malformed/truncated packets.
+pub fn parse_cb_explosion(data: &[u8], protocol: i32) -> Option<Option<(f64, f64, f64)>> {
+    let mut r = Reader::new(data);
+    // Center x, y, z (3 x f64)
+    r.bytes(24).ok()?;
+    if protocol < p::V1_21_2 {
+        // radius (f32)
+        r.bytes(4).ok()?;
+        let count = r.varint().ok()?;
+        if !(0..=MAX_EXPLOSION_RECORDS).contains(&count) {
+            return None;
+        }
+        let skip = (count as usize).checked_mul(3)?;
+        r.bytes(skip).ok()?;
+        let kx = f32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?) as f64;
+        let ky = f32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?) as f64;
+        let kz = f32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?) as f64;
+        if !kx.is_finite() || !ky.is_finite() || !kz.is_finite() {
+            return None;
+        }
+        if kx == 0.0 && ky == 0.0 && kz == 0.0 {
+            Some(None)
+        } else {
+            Some(Some((kx, ky, kz)))
+        }
+    } else {
+        if protocol >= p::V1_21_9 {
+            // radius (f32) + block_count (i32)
+            r.bytes(8).ok()?;
+        }
+        let has_kb = r.bool().ok()?;
+        if !has_kb {
+            return Some(None);
+        }
+        let kx = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        let ky = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        let kz = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        if !kx.is_finite() || !ky.is_finite() || !kz.is_finite() {
+            return None;
+        }
+        if kx == 0.0 && ky == 0.0 && kz == 0.0 {
+            Some(None)
+        } else {
+            Some(Some((kx, ky, kz)))
+        }
+    }
+}
+
+/// Decodes a 1.21.9+ (`773+`) `LpVec3` compressed vector into `(x, y, z)` in blocks/tick.
+pub fn parse_lp_vec3(r: &mut Reader<'_>) -> Option<(f64, f64, f64)> {
+    let lowest = r.bytes(1).ok()?[0];
+    if lowest == 0 {
+        return Some((0.0, 0.0, 0.0));
+    }
+    let middle = r.bytes(1).ok()?[0];
+    let highest = u32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?);
+    let packed: u64 = (u64::from(highest) << 16) | (u64::from(middle) << 8) | u64::from(lowest);
+    let mut scale: u64 = u64::from(lowest & 0x03);
+    if (lowest & 0x04) != 0 {
+        let ext = r.varint().ok()?;
+        scale |= u64::from(ext as u32) << 2;
+    }
+    let scale_f = scale as f64;
+    let unpack = |v: u64| -> f64 { ((v & 0x7FFF).min(32766) as f64) * 2.0 / 32766.0 - 1.0 };
+    let x = unpack(packed >> 3) * scale_f;
+    let y = unpack(packed >> 18) * scale_f;
+    let z = unpack(packed >> 33) * scale_f;
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
+    Some((x, y, z))
+}
+
+/// Parses `(entity_id, vx, vy, vz)` in blocks/tick from `play_cb_entity_velocity` across
+/// pre-1.21.9 (`3 x i16 / 8000.0`) and 1.21.9+ (`LpVec3`) layouts.
+pub fn parse_cb_entity_velocity(data: &[u8], protocol: i32) -> Option<(i32, f64, f64, f64)> {
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    if protocol < p::V1_21_9 {
+        let vx = f64::from(i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?)) / 8000.0;
+        let vy = f64::from(i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?)) / 8000.0;
+        let vz = f64::from(i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?)) / 8000.0;
+        Some((entity_id, vx, vy, vz))
+    } else {
+        let (vx, vy, vz) = parse_lp_vec3(&mut r)?;
+        Some((entity_id, vx, vy, vz))
+    }
 }
 
 /// Scans a `play_cb_entity_metadata` packet for a Slime / Magma Cube size entry

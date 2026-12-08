@@ -418,10 +418,12 @@ fn flags_stationary_hover_antikick_bobbing_and_ground_spoof_climb() {
     let base = Instant::now();
     let after_grace = base + Duration::from_secs(5);
 
-    // 1. Stationary mid-air hover (MoveGround with pos=None, on_ground=false)
+    // 1. Stationary mid-air hover (MoveGround with pos=None, on_ground=false):
+    //    < 40 hover ticks does not flag (ladder/water tolerance), >= 40 hover ticks flags fly.
     let mut ac = AntiCheatState::new(base);
+    let mut flagged_early = false;
     let mut flagged = false;
-    for i in 0..16u64 {
+    for i in 0..55u64 {
         let t = after_grace + Duration::from_millis(50 * i);
         if let Some(v) = ac.check_move(
             &cfg,
@@ -433,23 +435,32 @@ fn flags_stationary_hover_antikick_bobbing_and_ground_spoof_climb() {
             t,
         ) {
             assert_eq!(v.check, "fly");
+            if i < 40 {
+                flagged_early = true;
+            }
             flagged = true;
             break;
         }
     }
+    assert!(
+        !flagged_early,
+        "stationary hover must require >= 40 hover ticks"
+    );
     assert!(flagged, "stationary mid-air hover should flag fly");
 
-    // 2. Anti-kick slow-glide bobbing (dy = -0.07)
+    // 2. Anti-kick slow-glide fly while moving horizontally (dy = -0.07, horiz = 0.28)
     let mut ac = AntiCheatState::new(base);
+    let mut x = 0.0;
     let mut y = 80.0;
     let mut flagged = false;
     for i in 0..18u64 {
         let t = after_grace + Duration::from_millis(50 * i);
+        x += 0.28;
         y -= 0.07;
         if let Some(v) = ac.check_move(
             &cfg,
             MovePacket {
-                pos: Some((0.0, y, 0.0)),
+                pos: Some((x, y, 0.0)),
                 rot: None,
                 on_ground: false,
             },
@@ -1252,4 +1263,1332 @@ fn entity_packet_parsers_roundtrip() {
         .bytes(&0i64.to_be_bytes())
         .varint(1);
     assert_eq!(parse_cb_respawn_gamemode(&w.0, p::V26_3), Some(1));
+}
+
+#[test]
+fn speed_potion_effect_scales_limits_expires_and_reports_level() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // 1. Without Speed II, 1.20 b/tick single-tick & 0.75 b/tick sustained flag speed.
+    let mut ac_no_eff = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    assert!(
+        ac_no_eff
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    t += Duration::from_millis(50);
+    let v = ac_no_eff
+        .check_move(&cfg, pos_move(1.20, 64.0, 0.0, true), t)
+        .expect("1.20 b/tick without Speed II should flag");
+    assert_eq!(v.check, "speed");
+    assert!(!v.detail.contains("speed_lvl="));
+
+    // 2. With Speed II (amplifier = 1, 1.4x), 1.20 single-tick, 0.75 sustained, and 0.45 air-drag pass.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    ac.on_entity_effect(effect_id::SPEED, 1, 40, t); // 2 seconds
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_move(&cfg, pos_move(1.20, 64.0, 0.0, true), t)
+            .is_none(),
+        "1.20 b/tick should pass with Speed II"
+    );
+    let mut x = 1.20;
+    for _ in 0..10 {
+        t += Duration::from_millis(50);
+        x += 0.75;
+        assert!(
+            ac.check_move(&cfg, pos_move(x, 64.0, 0.0, true), t)
+                .is_none(),
+            "0.75 b/tick sustained should pass with Speed II"
+        );
+    }
+
+    // Air-drag with Speed II: 0.45 b/tick is below 0.36 * 1.4 = 0.504 -> passes.
+    let mut y = 64.0;
+    let mut dy = 0.42;
+    for _ in 0..6 {
+        t += Duration::from_millis(50);
+        x += 0.45;
+        y += dy;
+        dy = (dy - 0.08) * 0.98;
+        assert!(
+            ac.check_move(&cfg, pos_move(x, y, 0.0, false), t).is_none(),
+            "0.45 b/tick air strafe should pass with Speed II"
+        );
+    }
+
+    // 3. Exceeding Speed II limit (1.50 > 0.95*1.4=1.33) flags speed and reports speed_lvl=2.
+    t += Duration::from_millis(50);
+    let v = ac
+        .check_move(&cfg, pos_move(x + 1.50, y, 0.0, true), t)
+        .expect("1.50 b/tick should still flag even with Speed II");
+    assert_eq!(v.check, "speed");
+    assert!(
+        v.detail.contains("speed_lvl=2"),
+        "expected speed_lvl=2 in detail, got: {}",
+        v.detail
+    );
+
+    // 4. After effect expires (> 2s), 1.20 b/tick flags again.
+    let mut ac_exp = AntiCheatState::new(base);
+    let mut te = after_join(base);
+    ac_exp.on_entity_effect(effect_id::SPEED, 1, 20, te); // 1 second
+    assert!(
+        ac_exp
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), te)
+            .is_none()
+    );
+    te += Duration::from_millis(1200);
+    let v = ac_exp
+        .check_move(&cfg, pos_move(1.20, 64.0, 0.0, true), te)
+        .expect("expired Speed II should flag 1.20 b/tick");
+    assert_eq!(v.check, "speed");
+}
+
+#[test]
+fn jump_boost_effect_scales_highjump_and_reports_level() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // Jump Boost III (amplifier = 2): takeoff dy = 0.72, parabola reaches ~3.29 blocks.
+    let mut ac_with = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    ac_with.on_entity_effect(effect_id::JUMP_BOOST, 2, -1, t);
+    let mut y = 64.0;
+    assert!(
+        ac_with
+            .check_move(&cfg, pos_move(0.0, y, 0.0, true), t)
+            .is_none()
+    );
+    let mut dy = 0.72;
+    for tick in 0..10 {
+        t += Duration::from_millis(50);
+        y += dy;
+        let res = ac_with.check_move(&cfg, pos_move(0.0, y, 0.0, false), t);
+        assert!(
+            res.is_none(),
+            "Jump Boost III tick {tick} (dy={dy:.4}, y={y:.4}) should pass: {res:?}"
+        );
+        dy = (dy - 0.08) * 0.98;
+    }
+
+    // Same takeoff (dy = 0.72) WITHOUT Jump Boost III flags highjump.
+    let mut ac_without = AntiCheatState::new(base);
+    let mut t2 = after_join(base);
+    assert!(
+        ac_without
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t2)
+            .is_none()
+    );
+    t2 += Duration::from_millis(50);
+    let v = ac_without
+        .check_move(&cfg, pos_move(0.0, 64.72, 0.0, false), t2)
+        .expect("dy=0.72 without Jump Boost III should flag highjump");
+    assert_eq!(v.check, "highjump");
+
+    // Exceeding Jump Boost III limit (dy = 0.95) flags highjump and reports jump_lvl=3.
+    let mut ac_over = AntiCheatState::new(base);
+    let mut t3 = after_join(base);
+    ac_over.on_entity_effect(effect_id::JUMP_BOOST, 2, -1, t3);
+    assert!(
+        ac_over
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t3)
+            .is_none()
+    );
+    t3 += Duration::from_millis(50);
+    let v = ac_over
+        .check_move(&cfg, pos_move(0.0, 64.95, 0.0, false), t3)
+        .expect("dy=0.95 should flag even with Jump Boost III");
+    assert_eq!(v.check, "highjump");
+    assert!(v.detail.contains("jump_lvl=3"), "got {}", v.detail);
+}
+
+#[test]
+fn levitation_and_slow_falling_exempt_with_post_removal_grace() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // 1. Levitation exempts straight-up rising (dy = 0.20) while active and for 1s after removal.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    ac.on_entity_effect(effect_id::LEVITATION, 3, -1, t);
+    let mut y = 64.0;
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, y, 0.0, true), t)
+            .is_none()
+    );
+    for _ in 0..15 {
+        t += Duration::from_millis(50);
+        y += 0.20;
+        assert!(
+            ac.check_move(&cfg, pos_move(0.0, y, 0.0, false), t)
+                .is_none()
+        );
+    }
+    // Remove levitation: +1s post-removal grace protects for 500ms.
+    ac.on_remove_entity_effect(effect_id::LEVITATION, t);
+    for _ in 0..10 {
+        t += Duration::from_millis(50);
+        y += 0.20;
+        assert!(
+            ac.check_move(&cfg, pos_move(0.0, y, 0.0, false), t)
+                .is_none()
+        );
+    }
+    // After > 1s post-removal, continuing to float/climb flags.
+    t += Duration::from_millis(700);
+    let mut flagged = false;
+    for _ in 0..10 {
+        t += Duration::from_millis(50);
+        y += 0.20;
+        if let Some(v) = ac.check_move(&cfg, pos_move(0.0, y, 0.0, false), t) {
+            assert!(matches!(v.check, "fly" | "spider" | "highjump"));
+            flagged = true;
+            break;
+        }
+    }
+    assert!(flagged, "rising after levitation grace expires must flag");
+
+    // 2. Slow falling exempts fly + nofall while active; same movement without it flags.
+    let mut ac_sf = AntiCheatState::new(base);
+    let mut ts = after_join(base);
+    ac_sf.on_entity_effect(effect_id::SLOW_FALLING, 0, -1, ts);
+    assert!(
+        ac_sf
+            .check_move(&cfg, pos_move(0.0, 80.0, 0.0, true), ts)
+            .is_none()
+    );
+    ts += Duration::from_millis(50);
+    assert!(
+        ac_sf
+            .check_move(&cfg, pos_move(0.0, 79.0, 0.0, true), ts)
+            .is_none()
+    );
+
+    let mut ac_plain = AntiCheatState::new(base);
+    let mut tp = after_join(base);
+    assert!(
+        ac_plain
+            .check_move(&cfg, pos_move(0.0, 80.0, 0.0, true), tp)
+            .is_none()
+    );
+    tp += Duration::from_millis(50);
+    assert_eq!(
+        ac_plain
+            .check_move(&cfg, pos_move(0.0, 79.0, 0.0, true), tp)
+            .expect("without slow_falling should flag nofall")
+            .check,
+        "nofall"
+    );
+}
+
+#[test]
+fn dolphins_grace_relaxes_speed() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    ac.on_entity_effect(effect_id::DOLPHINS_GRACE, 0, -1, t);
+    let mut x = 0.0;
+    assert!(
+        ac.check_move(&cfg, pos_move(x, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    for _ in 0..10 {
+        t += Duration::from_millis(50);
+        x += 1.05;
+        assert!(
+            ac.check_move(&cfg, pos_move(x, 64.0, 0.0, false), t)
+                .is_none(),
+            "Dolphin's Grace should allow 1.05 b/tick"
+        );
+    }
+
+    // Same movement without Dolphin's Grace flags speed immediately.
+    let mut ac_no = AntiCheatState::new(base);
+    let mut t2 = after_join(base);
+    assert!(
+        ac_no
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t2)
+            .is_none()
+    );
+    t2 += Duration::from_millis(50);
+    assert_eq!(
+        ac_no
+            .check_move(&cfg, pos_move(1.05, 64.0, 0.0, false), t2)
+            .expect("1.05 b/tick without Dolphin's Grace should flag speed")
+            .check,
+        "speed"
+    );
+}
+
+#[test]
+fn attributes_scale_speed_jump_gravity_and_step() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // 1. MovementSpeed = 0.2 (2x base): 1.50 passes, 2.10 flags with attr_speed.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    ac.on_update_attributes(&[(AttributeKind::MovementSpeed, 0.2)]);
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_move(&cfg, pos_move(1.50, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    t += Duration::from_millis(50);
+    let v = ac
+        .check_move(&cfg, pos_move(3.60, 64.0, 0.0, true), t)
+        .expect("2.10 b/tick exceeds 2x speed");
+    assert_eq!(v.check, "speed");
+    assert!(v.detail.contains("attr_speed=0.200"), "got {}", v.detail);
+
+    // 2. JumpStrength = 0.8: dy = 0.80 takeoff passes; without it flags highjump.
+    let mut ac_j = AntiCheatState::new(base);
+    let mut tj = after_join(base);
+    ac_j.on_update_attributes(&[(AttributeKind::JumpStrength, 0.8)]);
+    assert!(
+        ac_j.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), tj)
+            .is_none()
+    );
+    tj += Duration::from_millis(50);
+    assert!(
+        ac_j.check_move(&cfg, pos_move(0.0, 64.80, 0.0, false), tj)
+            .is_none()
+    );
+
+    // 3. Gravity = 0.03: low-gravity jump passes; without it flags fly.
+    let mut ac_g = AntiCheatState::new(base);
+    let mut tg = after_join(base);
+    ac_g.on_update_attributes(&[(AttributeKind::Gravity, 0.03)]);
+    let mut y = 64.0;
+    assert!(
+        ac_g.check_move(&cfg, pos_move(0.0, y, 0.0, true), tg)
+            .is_none()
+    );
+    let mut dy = 0.42;
+    for tick in 0..14 {
+        tg += Duration::from_millis(50);
+        y += dy;
+        let res = ac_g.check_move(&cfg, pos_move(0.0, y, 0.0, false), tg);
+        assert!(res.is_none(), "low-gravity tick {tick} failed: {res:?}");
+        dy = (dy - 0.03) * 0.98;
+    }
+
+    let mut ac_ng = AntiCheatState::new(base);
+    let mut tng = after_join(base);
+    let mut y2 = 64.0;
+    assert!(
+        ac_ng
+            .check_move(&cfg, pos_move(0.0, y2, 0.0, true), tng)
+            .is_none()
+    );
+    let mut dy2 = 0.42;
+    let mut flagged = false;
+    for _ in 0..14 {
+        tng += Duration::from_millis(50);
+        y2 += dy2;
+        if let Some(v) = ac_ng.check_move(&cfg, pos_move(0.0, y2, 0.0, false), tng) {
+            assert!(matches!(v.check, "fly" | "highjump" | "spider"));
+            flagged = true;
+            break;
+        }
+        dy2 = (dy2 - 0.03) * 0.98;
+    }
+    assert!(
+        flagged,
+        "low-gravity curve without gravity attribute should flag"
+    );
+
+    // 4. StepHeight = 1.2: dy = 1.1 ground step passes both step & fly; without it flags step.
+    let mut ac_s = AntiCheatState::new(base);
+    let mut ts = after_join(base);
+    ac_s.on_update_attributes(&[(AttributeKind::StepHeight, 1.2)]);
+    assert!(
+        ac_s.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), ts)
+            .is_none()
+    );
+    ts += Duration::from_millis(50);
+    assert!(
+        ac_s.check_move(&cfg, pos_move(0.2, 65.1, 0.0, true), ts)
+            .is_none()
+    );
+
+    let mut ac_ns = AntiCheatState::new(base);
+    let mut tns = after_join(base);
+    assert!(
+        ac_ns
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), tns)
+            .is_none()
+    );
+    tns += Duration::from_millis(50);
+    assert_eq!(
+        ac_ns
+            .check_move(&cfg, pos_move(0.2, 65.1, 0.0, true), tns)
+            .expect("1.1 step without StepHeight attr should flag step")
+            .check,
+        "step"
+    );
+}
+
+#[test]
+fn elytra_riptide_and_swimming_metadata_exemptions() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // 1. Elytra (shared_flags 0x80): high-speed firework glide passes while active + 2s after.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    ac.on_entity_metadata(
+        EntityMetadataFlags {
+            entity_id: 1,
+            shared_flags: Some(0x80),
+            living_flags: None,
+        },
+        t,
+    );
+    let mut x = 0.0;
+    let mut y = 100.0;
+    assert!(ac.check_move(&cfg, pos_move(x, y, 0.0, false), t).is_none());
+    for _ in 0..15 {
+        t += Duration::from_millis(50);
+        x += 1.6;
+        y += 0.3;
+        assert!(ac.check_move(&cfg, pos_move(x, y, 0.0, false), t).is_none());
+    }
+    // Stop gliding -> 2s grace protects for 1.5s, then cheating flags after > 2s.
+    ac.on_entity_metadata(
+        EntityMetadataFlags {
+            entity_id: 1,
+            shared_flags: Some(0x00),
+            living_flags: None,
+        },
+        t,
+    );
+    t += Duration::from_millis(1000);
+    x += 1.5;
+    assert!(ac.check_move(&cfg, pos_move(x, y, 0.0, false), t).is_none());
+    t += Duration::from_millis(1500);
+    let v = ac
+        .check_move(&cfg, pos_move(x + 1.5, y, 0.0, false), t)
+        .expect("speed after elytra 2s grace expires must flag");
+    assert_eq!(v.check, "speed");
+
+    // 2. Riptide (living_flags 0x04): 2.2 b/tick 3D launch passes for 2s; flags without.
+    let mut ac_r = AntiCheatState::new(base);
+    let mut tr = after_join(base);
+    ac_r.on_entity_metadata(
+        EntityMetadataFlags {
+            entity_id: 1,
+            shared_flags: None,
+            living_flags: Some(0x04),
+        },
+        tr,
+    );
+    assert!(
+        ac_r.check_move(&cfg, pos_move(0.0, 64.0, 0.0, false), tr)
+            .is_none()
+    );
+    tr += Duration::from_millis(50);
+    assert!(
+        ac_r.check_move(&cfg, pos_move(2.2, 65.5, 0.0, false), tr)
+            .is_none()
+    );
+
+    let mut ac_nr = AntiCheatState::new(base);
+    let mut tnr = after_join(base);
+    assert!(
+        ac_nr
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, false), tnr)
+            .is_none()
+    );
+    tnr += Duration::from_millis(50);
+    assert!(
+        ac_nr
+            .check_move(&cfg, pos_move(2.2, 65.5, 0.0, false), tnr)
+            .is_some()
+    );
+
+    // 3. Swimming (shared_flags 0x10): airborne hover/swim passes; flags when swimming clears.
+    let mut ac_sw = AntiCheatState::new(base);
+    let mut tsw = after_join(base);
+    ac_sw.on_entity_metadata(
+        EntityMetadataFlags {
+            entity_id: 1,
+            shared_flags: Some(0x10),
+            living_flags: None,
+        },
+        tsw,
+    );
+    let mut sx = 0.0;
+    assert!(
+        ac_sw
+            .check_move(&cfg, pos_move(sx, 60.0, 0.0, false), tsw)
+            .is_none()
+    );
+    for _ in 0..12 {
+        tsw += Duration::from_millis(50);
+        sx += 0.35;
+        assert!(
+            ac_sw
+                .check_move(&cfg, pos_move(sx, 60.0, 0.0, false), tsw)
+                .is_none()
+        );
+    }
+    ac_sw.on_entity_metadata(
+        EntityMetadataFlags {
+            entity_id: 1,
+            shared_flags: Some(0x00),
+            living_flags: None,
+        },
+        tsw,
+    );
+    let mut flagged = false;
+    for _ in 0..15 {
+        tsw += Duration::from_millis(50);
+        sx += 0.35;
+        if let Some(v) = ac_sw.check_move(&cfg, pos_move(sx, 60.0, 0.0, false), tsw) {
+            assert_eq!(v.check, "fly");
+            flagged = true;
+            break;
+        }
+    }
+    assert!(flagged, "hovering after leaving swimming should flag fly");
+}
+
+#[test]
+fn vehicle_passenger_skips_checks_and_dismount_grants_grace() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+    let mut t = after_join(base);
+
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+
+    // Mount vehicle 100.
+    ac.on_set_passengers(100, &[42], t);
+    t += Duration::from_millis(50);
+    // Extreme move while riding is skipped.
+    assert!(
+        ac.check_move(&cfg, pos_move(20.0, 64.0, 0.0, false), t)
+            .is_none()
+    );
+
+    // Dismount -> TELEPORT_GRACE protects post-dismount adjustment.
+    t += Duration::from_millis(50);
+    ac.on_set_passengers(100, &[], t);
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_move(&cfg, pos_move(22.0, 64.5, 0.0, false), t)
+            .is_none()
+    );
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_move(&cfg, pos_move(25.0, 64.5, 0.0, false), t)
+            .is_none()
+    );
+
+    // After TELEPORT_GRACE (> 2s) expires, speed cheat flags normally.
+    t += Duration::from_secs(3);
+    assert!(
+        ac.check_move(&cfg, pos_move(25.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    t += Duration::from_millis(50);
+    assert_eq!(
+        ac.check_move(&cfg, pos_move(27.0, 64.0, 0.0, true), t)
+            .expect("speed after dismount grace should flag")
+            .check,
+        "speed"
+    );
+
+    // Vehicle destruction also triggers dismount grace.
+    ac.on_set_passengers(200, &[42], t);
+    ac.on_vehicle_entities_removed(&[200], t);
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_move(&cfg, pos_move(30.0, 65.0, 0.0, false), t)
+            .is_none()
+    );
+}
+
+#[test]
+fn explosion_knockback_grants_grace_and_zero_explosion_does_not() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // Non-zero explosion knockback (e.g. wind charge / TNT) grants grace.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    ac.on_explosion(Some((1.5, 0.9, 0.0)), t);
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_move(&cfg, pos_move(1.8, 65.2, 0.0, false), t)
+            .is_none()
+    );
+
+    // Explosion with None knockback does NOT grant grace -> flags speed.
+    let mut ac2 = AntiCheatState::new(base);
+    let mut t2 = after_join(base);
+    assert!(
+        ac2.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t2)
+            .is_none()
+    );
+    ac2.on_explosion(None, t2);
+    t2 += Duration::from_millis(50);
+    assert_eq!(
+        ac2.check_move(&cfg, pos_move(1.8, 64.0, 0.0, true), t2)
+            .expect("explosion without player knockback must not grant grace")
+            .check,
+        "speed"
+    );
+}
+
+#[test]
+fn velocity_check_flags_after_three_misses_and_passes_legit_kb() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // 1. Legit player takes knockback (rises >= 50% of vy within 3 packets) -> never flags.
+    let mut ac_legit = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    assert!(
+        ac_legit
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    for _ in 0..5 {
+        ac_legit.on_velocity_vec(0.2, 0.4, 0.0, t);
+        t += Duration::from_millis(50);
+        // 1 packet of latency before reacting
+        assert!(
+            ac_legit
+                .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+                .is_none()
+        );
+        t += Duration::from_millis(50);
+        // Rises 0.35 (>= 0.20 = 50% of 0.40) -> accepted!
+        assert!(
+            ac_legit
+                .check_move(&cfg, pos_move(0.5, 64.35, 0.0, false), t)
+                .is_none()
+        );
+        t += Duration::from_millis(50);
+        assert!(
+            ac_legit
+                .check_move(&cfg, pos_move(0.5, 64.0, 0.0, true), t)
+                .is_none()
+        );
+        t += Duration::from_secs(3);
+    }
+
+    // 2. Anti-KB cheater ignores 3 vertical knockbacks within 60s -> flags "velocity" on 3rd.
+    let mut ac_cheat = AntiCheatState::new(base);
+    let mut tc = after_join(base);
+    assert!(
+        ac_cheat
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), tc)
+            .is_none()
+    );
+    let mut flagged = None;
+    for hit in 0..3 {
+        ac_cheat.on_velocity_vec(0.0, 0.4, 0.0, tc);
+        for _ in 0..3 {
+            tc += Duration::from_millis(50);
+            if let Some(v) = ac_cheat.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), tc) {
+                flagged = Some((hit, v));
+            }
+        }
+        tc += Duration::from_secs(5);
+    }
+    let (hit_idx, v) = flagged.expect("3 ignored knockbacks within 60s should flag velocity");
+    assert_eq!(hit_idx, 2, "must require 3 separate misses before flagging");
+    assert_eq!(v.check, "velocity");
+    assert_eq!(v.vl, 2);
+
+    // 3. Misses spread > 60s apart do not accumulate to 3.
+    let mut ac_sparse = AntiCheatState::new(base);
+    let mut ts = after_join(base);
+    assert!(
+        ac_sparse
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), ts)
+            .is_none()
+    );
+    for _ in 0..4 {
+        ac_sparse.on_velocity_vec(0.0, 0.4, 0.0, ts);
+        for _ in 0..3 {
+            ts += Duration::from_millis(50);
+            assert!(
+                ac_sparse
+                    .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), ts)
+                    .is_none()
+            );
+        }
+        ts += Duration::from_secs(65);
+    }
+}
+
+#[test]
+fn bypass_fixes_teleport_confirm_spam_and_unconfirmed_expiry() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "kick".into();
+    cfg.vl_kick = 1; // verify first unknown confirm does NOT kick even with vl_kick = 1!
+    let base = Instant::now();
+
+    // 7a. Forged teleport-confirm does not grant grace and flags bad_packets (VL 1, no kick on first).
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    match ac.on_teleport_confirm_checked(&cfg, Some(999), t) {
+        TeleportConfirmResult::Unknown(Some(v)) => {
+            assert_eq!(v.check, "bad_packets");
+            assert_eq!(v.vl, 1);
+            assert!(
+                !v.should_kick,
+                "first unknown teleport_confirm must not kick"
+            );
+        }
+        other => panic!("expected Unknown(Some(v)), got {other:?}"),
+    }
+    // Grace was NOT granted: speed move immediately flags!
+    t += Duration::from_millis(50);
+    assert_eq!(
+        ac.check_move(&cfg, pos_move(2.5, 64.0, 0.0, true), t)
+            .expect("forged teleport_confirm must not grant grace")
+            .check,
+        "speed"
+    );
+
+    // Real backend teleport ID is accepted and grants grace.
+    let mut ac2 = AntiCheatState::new(base);
+    let mut t2 = after_join(base);
+    ac2.on_server_position_with_id(
+        ServerPosition {
+            x: 10.0,
+            y: 64.0,
+            z: 10.0,
+            rel_x: false,
+            rel_y: false,
+            rel_z: false,
+        },
+        Some(77),
+        t2,
+    );
+    assert_eq!(
+        ac2.on_teleport_confirm_checked(&cfg, Some(77), t2),
+        TeleportConfirmResult::AcceptBackend
+    );
+    t2 += Duration::from_millis(50);
+    assert!(
+        ac2.check_move(&cfg, pos_move(14.0, 64.0, 10.0, false), t2)
+            .is_none()
+    );
+
+    // 7b. Unconfirmed pending teleport expires after 3s, flags bad_packets once, and ends grace.
+    let mut ac3 = AntiCheatState::new(base);
+    let mut t3 = after_join(base);
+    ac3.on_server_position_with_id(
+        ServerPosition {
+            x: 50.0,
+            y: 64.0,
+            z: 50.0,
+            rel_x: false,
+            rel_y: false,
+            rel_z: false,
+        },
+        Some(88),
+        t3,
+    );
+    // At +2.5s still pending (< 3s): grace still active.
+    t3 += Duration::from_millis(2500);
+    assert!(
+        ac3.check_move(&cfg, pos_move(53.0, 64.0, 50.0, true), t3)
+            .is_none()
+    );
+    // At +3.1s total (> 3s): pending teleport expired -> flags bad_packets once on movement.
+    t3 += Duration::from_millis(700);
+    let v = ac3
+        .check_move(&cfg, pos_move(53.2, 64.0, 50.0, true), t3)
+        .expect("moving after unconfirmed teleport expires should flag bad_packets once");
+    assert_eq!(v.check, "bad_packets");
+    assert_eq!(v.vl, 1);
+    // Grace is now over: next speed hack flags speed (not bad_packets again).
+    t3 += Duration::from_millis(50);
+    assert_eq!(
+        ac3.check_move(&cfg, pos_move(56.0, 64.0, 50.0, true), t3)
+            .expect("cheating after expired pending teleport must flag")
+            .check,
+        "speed"
+    );
+    // Late confirm for expired id 88 is forwarded (AcceptBackend) without granting grace.
+    assert_eq!(
+        ac3.on_teleport_confirm_checked(&cfg, Some(88), t3),
+        TeleportConfirmResult::AcceptBackend
+    );
+    t3 += Duration::from_millis(50);
+    assert_eq!(
+        ac3.check_move(&cfg, pos_move(59.0, 64.0, 50.0, true), t3)
+            .expect("late confirm of expired teleport must not grant grace")
+            .check,
+        "speed"
+    );
+}
+
+#[test]
+fn bypass_fixes_rot_preserves_prev_dy_respawn_resets_fly_and_air_ground_spoof() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // 7c. Interleaving MoveRot(false) does NOT reset prev_dy or air_speed_violations.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 100.0, 0.0, false), t)
+            .is_none()
+    );
+    let mut y = 100.0;
+    let mut flagged = false;
+    for i in 0..12 {
+        t += Duration::from_millis(50);
+        if i % 2 == 1 {
+            // Interleave look packet!
+            assert!(
+                ac.check_move(
+                    &cfg,
+                    MovePacket {
+                        pos: None,
+                        rot: Some((i as f32 * 5.0, 0.0)),
+                        on_ground: false,
+                    },
+                    t,
+                )
+                .is_none()
+            );
+        } else {
+            y += if i == 0 { -0.5 } else { 0.30 };
+            if let Some(v) = ac.check_move(&cfg, pos_move(0.0, y, 0.0, false), t) {
+                assert_eq!(v.check, "fly");
+                flagged = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        flagged,
+        "interleaving rot packets must not bypass gravity prediction"
+    );
+
+    // 7d. on_respawn with survival gamemode resets flying_allowed from prior creative/abilities.
+    let mut ac_r = AntiCheatState::new(base);
+    ac_r.on_login(1, 1, base); // creative
+    ac_r.on_abilities(true);
+    let mut tr = base + Duration::from_secs(1);
+    ac_r.on_respawn(Some(0), tr); // respawn in survival!
+    tr += JOIN_GRACE + Duration::from_secs(1);
+    assert!(
+        ac_r.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), tr)
+            .is_none()
+    );
+    let mut respawn_flagged = false;
+    for i in 1..=15 {
+        tr += Duration::from_millis(50);
+        if let Some(v) = ac_r.check_move(&cfg, pos_move(i as f64 * 0.2, 64.42, 0.0, false), tr) {
+            assert_eq!(v.check, "fly");
+            respawn_flagged = true;
+            break;
+        }
+    }
+    assert!(
+        respawn_flagged,
+        "respawn into survival must reset flying_allowed"
+    );
+
+    // 7e-1. on_gamemode(0) also resets flying_allowed from creative.
+    let mut ac_g = AntiCheatState::new(base);
+    ac_g.on_gamemode(1, base);
+    ac_g.on_gamemode(0, base);
+    let mut tg = after_join(base);
+    assert!(
+        ac_g.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), tg)
+            .is_none()
+    );
+    let mut gm_flagged = false;
+    for i in 1..=15 {
+        tg += Duration::from_millis(50);
+        if let Some(v) = ac_g.check_move(&cfg, pos_move(i as f64 * 0.2, 64.42, 0.0, false), tg) {
+            assert_eq!(v.check, "fly");
+            gm_flagged = true;
+            break;
+        }
+    }
+    assert!(
+        gm_flagged,
+        "switching creative -> survival must reset flying_allowed"
+    );
+
+    // 7e-2. Spoofed airborne MoveGround(on_ground=true) while rising cannot reset air_ticks.
+    let mut ac_ag = AntiCheatState::new(base);
+    let mut tag = after_join(base);
+    let mut yag = 64.0;
+    assert!(
+        ac_ag
+            .check_move(&cfg, pos_move(0.0, yag, 0.0, true), tag)
+            .is_none()
+    );
+    let mut ag_flagged = false;
+    for step in 0..9 {
+        tag += Duration::from_millis(50);
+        if step % 3 == 2 {
+            // Try to spoof MoveGround(true) mid-climb to reset air_ticks!
+            let _ = ac_ag.check_move(
+                &cfg,
+                MovePacket {
+                    pos: None,
+                    rot: None,
+                    on_ground: true,
+                },
+                tag,
+            );
+        } else {
+            yag += 0.42;
+            if let Some(v) = ac_ag.check_move(&cfg, pos_move(0.0, yag, 0.0, false), tag) {
+                assert!(matches!(v.check, "fly" | "highjump"));
+                ag_flagged = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        ag_flagged,
+        "spoofing MoveGround(true) while rising must not bypass fly/highjump"
+    );
+}
+
+#[test]
+fn ladder_and_water_patterns_do_not_false_flag_fly_or_spider() {
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    // 1. Standing still on a ladder for 30 ticks (pos=None, on_ground=false) passes.
+    let mut ac_still = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    for _ in 0..30 {
+        t += Duration::from_millis(50);
+        assert!(
+            ac_still
+                .check_move(
+                    &cfg,
+                    MovePacket {
+                        pos: None,
+                        rot: None,
+                        on_ground: false,
+                    },
+                    t,
+                )
+                .is_none()
+        );
+    }
+
+    // 2. Tall ladder climb (+0.1176 b/tick for 30 ticks = 3.5 blocks) passes with fly+spider+highjump ALL enabled.
+    let mut ac_lad = AntiCheatState::new(base);
+    let mut tl = after_join(base);
+    let mut yl = 64.0;
+    assert!(
+        ac_lad
+            .check_move(&cfg, pos_move(0.0, yl, 0.0, true), tl)
+            .is_none()
+    );
+    for _ in 0..30 {
+        tl += Duration::from_millis(50);
+        yl += 0.1176;
+        assert!(
+            ac_lad
+                .check_move(&cfg, pos_move(0.0, yl, 0.0, false), tl)
+                .is_none()
+        );
+    }
+    // Climbing down ladder (-0.15 b/tick for 20 ticks) also passes.
+    for _ in 0..20 {
+        tl += Duration::from_millis(50);
+        yl -= 0.15;
+        assert!(
+            ac_lad
+                .check_move(&cfg, pos_move(0.0, yl, 0.0, false), tl)
+                .is_none()
+        );
+    }
+
+    // 3. Water rise (+0.04) and water sink (-0.08) pass with fly+spider+highjump ALL enabled.
+    let mut ac_w = AntiCheatState::new(base);
+    let mut tw = after_join(base);
+    let mut xw = 0.0;
+    let mut yw = 60.0;
+    assert!(
+        ac_w.check_move(&cfg, pos_move(xw, yw, 0.0, false), tw)
+            .is_none()
+    );
+    for _ in 0..25 {
+        tw += Duration::from_millis(50);
+        xw += 0.08;
+        yw += 0.04;
+        assert!(
+            ac_w.check_move(&cfg, pos_move(xw, yw, 0.0, false), tw)
+                .is_none()
+        );
+    }
+    for _ in 0..25 {
+        tw += Duration::from_millis(50);
+        xw += 0.05;
+        yw -= 0.08;
+        assert!(
+            ac_w.check_move(&cfg, pos_move(xw, yw, 0.0, false), tw)
+                .is_none()
+        );
+    }
+}
+
+fn write_lp_vec3(w: &mut Writer, x: f64, y: f64, z: f64) {
+    let max_abs = x.abs().max(y.abs()).max(z.abs());
+    if max_abs < 1e-6 {
+        w.0.push(0x00);
+        return;
+    }
+    let scale = max_abs.ceil().max(1.0) as u64;
+    let pack =
+        |v: f64| -> u64 { ((v / scale as f64 + 1.0) * 0.5 * 32766.0).round() as u64 & 0x7FFF };
+    let low = (scale & 0x03) | if scale > 3 { 0x04 } else { 0 };
+    let packed: u64 = low | (pack(x) << 3) | (pack(y) << 18) | (pack(z) << 33);
+    w.0.push((packed & 0xFF) as u8);
+    w.0.push(((packed >> 8) & 0xFF) as u8);
+    let hi = ((packed >> 16) & 0xFFFF_FFFF) as u32;
+    w.bytes(&hi.to_be_bytes());
+    if scale > 3 {
+        w.varint((scale >> 2) as i32);
+    }
+}
+
+#[test]
+fn parsers_per_protocol_layout_764_766_768_773_775() {
+    // 1. entity_effect: 764 (u8 amp) vs 766/768/773/775 (VarInt amp)
+    let mut w764 = Writer::new();
+    w764.varint(42)
+        .varint(effect_id::SPEED + 1) // 1-based before 1.20.5
+        .bytes(&[2u8])
+        .varint(200)
+        .bytes(&[0u8])
+        .bool(false);
+    assert_eq!(
+        parse_cb_entity_effect(&w764.0, p::V1_20_2),
+        Some(EntityEffectPacket {
+            entity_id: 42,
+            effect_id: effect_id::SPEED,
+            amplifier: 2,
+            duration_ticks: 200,
+        })
+    );
+    for proto in [p::V1_20_5, p::V1_21_2, p::V1_21_9, p::V26_1] {
+        let mut w = Writer::new();
+        w.varint(42)
+            .varint(effect_id::JUMP_BOOST)
+            .varint(3)
+            .varint(-1)
+            .bytes(&[0x07u8]);
+        assert_eq!(
+            parse_cb_entity_effect(&w.0, proto),
+            Some(EntityEffectPacket {
+                entity_id: 42,
+                effect_id: effect_id::JUMP_BOOST,
+                amplifier: 3,
+                duration_ticks: -1,
+            })
+        );
+    }
+
+    // 2. remove_entity_effect
+    let mut w = Writer::new();
+    w.varint(42).varint(effect_id::LEVITATION);
+    assert_eq!(
+        parse_cb_remove_entity_effect(&w.0, p::V1_20_5),
+        Some((42, effect_id::LEVITATION))
+    );
+    let mut w = Writer::new();
+    w.varint(42).varint(effect_id::LEVITATION + 1);
+    assert_eq!(
+        parse_cb_remove_entity_effect(&w.0, p::V1_20_3),
+        Some((42, effect_id::LEVITATION))
+    );
+
+    // 3. update_attributes: 764 (string+UUID), 766 (VarInt+UUID), 768 (VarInt+string), 773 & 775 (shifted VarInt+string)
+    // Test modifier math: base=0.1, +0.05 (op 0) -> 0.15, +20% base (op 1) -> 0.18, *1.5 total (op 2) -> 0.27
+    let mut wa764 = Writer::new();
+    wa764
+        .varint(42)
+        .varint(1)
+        .string("minecraft:generic.movement_speed")
+        .bytes(&0.1_f64.to_be_bytes())
+        .varint(3)
+        .bytes(&[1u8; 16])
+        .bytes(&0.05_f64.to_be_bytes())
+        .bytes(&[0u8])
+        .bytes(&[2u8; 16])
+        .bytes(&0.2_f64.to_be_bytes())
+        .bytes(&[1u8])
+        .bytes(&[3u8; 16])
+        .bytes(&0.5_f64.to_be_bytes())
+        .bytes(&[2u8]);
+    let (eid, attrs) = parse_cb_update_attributes(&wa764.0, p::V1_20_2).unwrap();
+    assert_eq!(eid, 42);
+    assert_eq!(attrs.len(), 1);
+    assert_eq!(attrs[0].0, AttributeKind::MovementSpeed);
+    assert!((attrs[0].1 - 0.27).abs() < 1e-9);
+
+    // 766: VarInt key 17 = movement_speed, 11 = gravity, 21 = step_height; UUID modifiers
+    let mut wa766 = Writer::new();
+    wa766
+        .varint(42)
+        .varint(2)
+        .varint(17)
+        .bytes(&0.15_f64.to_be_bytes())
+        .varint(1)
+        .bytes(&[0u8; 16])
+        .bytes(&0.2_f64.to_be_bytes())
+        .bytes(&[2u8])
+        .varint(21)
+        .bytes(&1.0_f64.to_be_bytes())
+        .varint(0);
+    let (_, attrs766) = parse_cb_update_attributes(&wa766.0, p::V1_20_5).unwrap();
+    assert_eq!(attrs766.len(), 2);
+    assert_eq!(attrs766[0].0, AttributeKind::MovementSpeed);
+    assert!((attrs766[0].1 - 0.18).abs() < 1e-9);
+    assert_eq!(attrs766[1], (AttributeKind::StepHeight, 1.0));
+
+    // 768: VarInt key 21 = movement_speed, 14 = jump_strength; string modifier id
+    let mut wa768 = Writer::new();
+    wa768
+        .varint(42)
+        .varint(2)
+        .varint(21)
+        .bytes(&0.1_f64.to_be_bytes())
+        .varint(1)
+        .string("minecraft:effect.speed")
+        .bytes(&0.4_f64.to_be_bytes())
+        .bytes(&[2u8])
+        .varint(14)
+        .bytes(&0.6_f64.to_be_bytes())
+        .varint(0);
+    let (_, attrs768) = parse_cb_update_attributes(&wa768.0, p::V1_21_2).unwrap();
+    assert_eq!(attrs768.len(), 2);
+    assert_eq!(attrs768[0].0, AttributeKind::MovementSpeed);
+    assert!((attrs768[0].1 - 0.14).abs() < 1e-9);
+    assert_eq!(attrs768[1], (AttributeKind::JumpStrength, 0.6));
+
+    // 773 & 775: VarInt key 22 = movement_speed, 14 = gravity, 28 = step_height
+    for proto in [p::V1_21_9, p::V26_1] {
+        let mut wa = Writer::new();
+        wa.varint(42)
+            .varint(3)
+            .varint(22)
+            .bytes(&0.2_f64.to_be_bytes())
+            .varint(0)
+            .varint(14)
+            .bytes(&0.04_f64.to_be_bytes())
+            .varint(0)
+            .varint(28)
+            .bytes(&1.25_f64.to_be_bytes())
+            .varint(0);
+        let (_, attrs) = parse_cb_update_attributes(&wa.0, proto).unwrap();
+        assert_eq!(
+            attrs,
+            vec![
+                (AttributeKind::MovementSpeed, 0.2),
+                (AttributeKind::Gravity, 0.04),
+                (AttributeKind::StepHeight, 1.25),
+            ]
+        );
+    }
+
+    // 4. entity_metadata: index 0 + intermediate fields (custom_name, pose) + index 8 across layouts
+    for proto in [p::V1_20_2, p::V1_20_5, p::V1_21_2, p::V1_21_9, p::V26_1] {
+        let mut wm = Writer::new();
+        wm.varint(42);
+        // index 0: byte (type 0) -> elytra (0x80) | swimming (0x10)
+        wm.bytes(&[0u8]).varint(0).bytes(&[0x90u8]);
+        // index 1: air_supply varint (type 1)
+        wm.bytes(&[1u8]).varint(1).varint(300);
+        // index 2: optional_component (type 6) present
+        wm.bytes(&[2u8]).varint(6).bool(true);
+        if proto < p::V1_20_3 {
+            wm.string(r#"{"text":"Steve"}"#);
+        } else {
+            // Anonymous NBT TAG_String (type 8, len 5, "Steve")
+            wm.bytes(&[8u8]).u16(5).bytes(b"Steve");
+        }
+        // index 6: pose (type 20 on 764 & 773+, type 21 on 766..=772)
+        let pose_type = if (p::V1_20_5..p::V1_21_9).contains(&proto) {
+            21
+        } else {
+            20
+        };
+        wm.bytes(&[6u8]).varint(pose_type).varint(1);
+        // index 8: living_entity_flags (type 0) -> riptide (0x04)
+        wm.bytes(&[8u8]).varint(0).bytes(&[0x04u8]);
+        wm.bytes(&[0xFFu8]);
+        assert_eq!(
+            parse_cb_entity_metadata_flags(&wm.0, proto),
+            Some(EntityMetadataFlags {
+                entity_id: 42,
+                shared_flags: Some(0x90),
+                living_flags: Some(0x04),
+            }),
+            "metadata parse failed for proto {proto}"
+        );
+    }
+
+    // 5. set_passengers
+    let mut wp = Writer::new();
+    wp.varint(100).varint(2).varint(42).varint(43);
+    assert_eq!(parse_cb_set_passengers(&wp.0), Some((100, vec![42, 43])));
+
+    // 6. explosion: 764/766 (records + 3*f32), 768 (optional 3*f64), 773/775 (radius+block_count+optional 3*f64)
+    for proto in [p::V1_20_2, p::V1_20_5] {
+        let mut we = Writer::new();
+        we.bytes(&0.0_f64.to_be_bytes())
+            .bytes(&64.0_f64.to_be_bytes())
+            .bytes(&0.0_f64.to_be_bytes())
+            .bytes(&4.0_f32.to_be_bytes())
+            .varint(2)
+            .bytes(&[1, 0, 0, 0, 1, 0])
+            .bytes(&0.5_f32.to_be_bytes())
+            .bytes(&1.25_f32.to_be_bytes())
+            .bytes(&(-0.5_f32).to_be_bytes());
+        assert_eq!(
+            parse_cb_explosion(&we.0, proto),
+            Some(Some((0.5, 1.25, -0.5)))
+        );
+    }
+    let mut we768 = Writer::new();
+    we768
+        .bytes(&0.0_f64.to_be_bytes())
+        .bytes(&64.0_f64.to_be_bytes())
+        .bytes(&0.0_f64.to_be_bytes())
+        .bool(true)
+        .bytes(&0.25_f64.to_be_bytes())
+        .bytes(&0.9_f64.to_be_bytes())
+        .bytes(&(-0.25_f64).to_be_bytes());
+    assert_eq!(
+        parse_cb_explosion(&we768.0, p::V1_21_2),
+        Some(Some((0.25, 0.9, -0.25)))
+    );
+    let mut we768_none = Writer::new();
+    we768_none
+        .bytes(&0.0_f64.to_be_bytes())
+        .bytes(&64.0_f64.to_be_bytes())
+        .bytes(&0.0_f64.to_be_bytes())
+        .bool(false);
+    assert_eq!(parse_cb_explosion(&we768_none.0, p::V1_21_2), Some(None));
+
+    for proto in [p::V1_21_9, p::V26_1] {
+        let mut we = Writer::new();
+        we.bytes(&0.0_f64.to_be_bytes())
+            .bytes(&64.0_f64.to_be_bytes())
+            .bytes(&0.0_f64.to_be_bytes())
+            .bytes(&3.0_f32.to_be_bytes())
+            .bytes(&12_i32.to_be_bytes())
+            .bool(true)
+            .bytes(&0.0_f64.to_be_bytes())
+            .bytes(&1.1_f64.to_be_bytes())
+            .bytes(&0.3_f64.to_be_bytes());
+        assert_eq!(
+            parse_cb_explosion(&we.0, proto),
+            Some(Some((0.0, 1.1, 0.3)))
+        );
+    }
+
+    // 7. entity_velocity: 764/766/768 (3*i16 / 8000) vs 773/775 (LpVec3)
+    for proto in [p::V1_20_2, p::V1_20_5, p::V1_21_2] {
+        let mut wv = Writer::new();
+        wv.varint(42)
+            .bytes(&1600_i16.to_be_bytes())
+            .bytes(&3200_i16.to_be_bytes())
+            .bytes(&(-800_i16).to_be_bytes());
+        assert_eq!(
+            parse_cb_entity_velocity(&wv.0, proto),
+            Some((42, 0.2, 0.4, -0.1))
+        );
+    }
+    for proto in [p::V1_21_9, p::V26_1] {
+        // Zero LpVec3
+        let mut w0 = Writer::new();
+        w0.varint(42);
+        write_lp_vec3(&mut w0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            parse_cb_entity_velocity(&w0.0, proto),
+            Some((42, 0.0, 0.0, 0.0))
+        );
+
+        // Small LpVec3 (scale = 1)
+        let mut w1 = Writer::new();
+        w1.varint(42);
+        write_lp_vec3(&mut w1, 0.2, 0.4, -0.1);
+        let (eid, vx, vy, vz) = parse_cb_entity_velocity(&w1.0, proto).unwrap();
+        assert_eq!(eid, 42);
+        assert!((vx - 0.2).abs() < 1e-3 && (vy - 0.4).abs() < 1e-3 && (vz + 0.1).abs() < 1e-3);
+
+        // Large LpVec3 with continuation VarInt (scale = 10)
+        let mut w2 = Writer::new();
+        w2.varint(42);
+        write_lp_vec3(&mut w2, -5.0, 9.25, 2.5);
+        let (eid, vx, vy, vz) = parse_cb_entity_velocity(&w2.0, proto).unwrap();
+        assert_eq!(eid, 42);
+        assert!((vx + 5.0).abs() < 1e-2 && (vy - 9.25).abs() < 1e-2 && (vz - 2.5).abs() < 1e-2);
+    }
+
+    // 8. Malformed / over-cap payloads return None without panicking.
+    assert_eq!(parse_cb_entity_effect(&[], p::V1_21_2), None);
+    assert_eq!(parse_cb_remove_entity_effect(&[42], p::V1_21_2), None);
+    let mut bad_attr = Writer::new();
+    bad_attr.varint(42).varint(9999);
+    assert_eq!(parse_cb_update_attributes(&bad_attr.0, p::V1_21_2), None);
+    let mut bad_pass = Writer::new();
+    bad_pass.varint(100).varint(500);
+    assert_eq!(parse_cb_set_passengers(&bad_pass.0), None);
+    assert_eq!(parse_cb_explosion(&[0u8; 10], p::V1_21_9), None);
+    assert_eq!(
+        parse_cb_entity_velocity(&[42, 0x05, 0x00], p::V1_21_9),
+        None
+    );
 }

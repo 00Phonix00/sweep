@@ -16,6 +16,7 @@ pub mod p {
     pub const V1_20_5: i32 = 766;
     pub const V1_21: i32 = 767;
     pub const V1_21_2: i32 = 768;
+    pub const V1_21_4: i32 = 769;
     pub const V1_21_5: i32 = 770;
     pub const V1_21_6: i32 = 771;
     pub const V1_21_9: i32 = 773;
@@ -151,6 +152,12 @@ pub struct Ids {
     pub play_cb_entity_position_sync: Option<i32>,
     pub play_cb_block_change: i32,
     pub play_cb_multi_block_change: i32,
+    pub play_sb_held_item_slot: Option<i32>,
+    pub play_cb_held_item_slot: i32,
+    pub play_sb_entity_action: i32,
+    pub play_sb_player_input: Option<i32>,
+    pub play_cb_update_health: i32,
+    pub play_cb_open_horse_window: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -875,6 +882,84 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_3, 0x56),
             ],
         ),
+        // 26.3 (777): an extra serverbound packet was inserted between player_loaded (0x2C) and
+        // update_command_block_minecart (0x38, was 0x37 in 775), so held_item_slot (0x35 in 775)
+        // cannot be derived with certainty for 777; None disables the slot check on 26.3.
+        play_sb_held_item_slot: (pr < V26_3).then(|| {
+            pick(
+                pr,
+                &[
+                    (V1_20_2, 0x2B),
+                    (V1_20_3, 0x2C),
+                    (V1_20_5, 0x2F),
+                    (V1_21_2, 0x31),
+                    (V1_21_4, 0x33),
+                    (V1_21_6, 0x34),
+                    (V26_1, 0x35),
+                ],
+            )
+        }),
+        play_cb_held_item_slot: pick(
+            pr,
+            &[
+                (V1_20_2, 0x4F),
+                (V1_20_3, 0x51),
+                (V1_20_5, 0x53),
+                (V1_21_2, 0x63),
+                (V1_21_5, 0x62),
+                (V1_21_9, 0x67),
+                (V26_1, 0x69),
+                (V26_3, 0x6B),
+            ],
+        ),
+        play_sb_entity_action: pick(
+            pr,
+            &[
+                (V1_20_2, 0x21),
+                (V1_20_3, 0x22),
+                (V1_20_5, 0x25),
+                (V1_21_2, 0x27),
+                (V1_21_4, 0x28),
+                (V1_21_6, 0x29),
+                (V26_1, 0x2A),
+            ],
+        ),
+        play_sb_player_input: (pr >= V1_21_2).then(|| {
+            pick(
+                pr,
+                &[
+                    (V1_21_2, 0x28),
+                    (V1_21_4, 0x29),
+                    (V1_21_6, 0x2A),
+                    (V26_1, 0x2B),
+                ],
+            )
+        }),
+        play_cb_update_health: pick(
+            pr,
+            &[
+                (V1_20_2, 0x59),
+                (V1_20_3, 0x5B),
+                (V1_20_5, 0x5D),
+                (V1_21_2, 0x62),
+                (V1_21_5, 0x61),
+                (V1_21_9, 0x66),
+                (V26_1, 0x68),
+                (V26_3, 0x6A),
+            ],
+        ),
+        play_cb_open_horse_window: pick(
+            pr,
+            &[
+                (V1_20_2, 0x21),
+                (V1_20_5, 0x23),
+                (V1_21_2, 0x24),
+                (V1_21_5, 0x23),
+                (V1_21_9, 0x28),
+                (V26_1, 0x29),
+                (V26_3, 0x2A),
+            ],
+        ),
     })
 }
 
@@ -953,6 +1038,12 @@ mod tests {
         assert_eq!(v.play_cb_entity_position_sync, None);
         assert_eq!(v.play_cb_block_change, 0x09);
         assert_eq!(v.play_cb_multi_block_change, 0x45);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x2B));
+        assert_eq!(v.play_cb_held_item_slot, 0x4F);
+        assert_eq!(v.play_sb_entity_action, 0x21);
+        assert_eq!(v.play_sb_player_input, None);
+        assert_eq!(v.play_cb_update_health, 0x59);
+        assert_eq!(v.play_cb_open_horse_window, 0x21);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -973,6 +1064,12 @@ mod tests {
         assert_eq!(v.play_sb_move_pos_rot, 0x18);
         assert_eq!(v.play_cb_block_change, 0x09);
         assert_eq!(v.play_cb_multi_block_change, 0x47);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x2C));
+        assert_eq!(v.play_cb_held_item_slot, 0x51);
+        assert_eq!(v.play_sb_entity_action, 0x22);
+        assert_eq!(v.play_sb_player_input, None);
+        assert_eq!(v.play_cb_update_health, 0x5B);
+        assert_eq!(v.play_cb_open_horse_window, 0x21);
 
         let v = ids(769).unwrap(); // 1.21.4
         assert_eq!(v.play_cb_update_objectives, 0x64);
@@ -991,6 +1088,12 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x1C);
         assert_eq!(v.play_sb_move_pos_rot, 0x1D);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x33));
+        assert_eq!(v.play_cb_held_item_slot, 0x63);
+        assert_eq!(v.play_sb_entity_action, 0x28);
+        assert_eq!(v.play_sb_player_input, Some(0x29));
+        assert_eq!(v.play_cb_update_health, 0x62);
+        assert_eq!(v.play_cb_open_horse_window, 0x24);
 
         let v = ids(774).unwrap(); // 1.21.11
         assert_eq!(v.play_cb_system_chat, 0x77);
@@ -1027,6 +1130,12 @@ mod tests {
         assert_eq!(v.play_sb_move_pos_rot, 0x1E);
         assert_eq!(v.play_cb_block_change, 0x08);
         assert_eq!(v.play_cb_multi_block_change, 0x52);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x34));
+        assert_eq!(v.play_cb_held_item_slot, 0x67);
+        assert_eq!(v.play_sb_entity_action, 0x29);
+        assert_eq!(v.play_sb_player_input, Some(0x2A));
+        assert_eq!(v.play_cb_update_health, 0x66);
+        assert_eq!(v.play_cb_open_horse_window, 0x28);
 
         let v = ids(766).unwrap(); // 1.20.5-1.20.6
         assert_eq!(v.play_cb_block_change, 0x09);
@@ -1052,6 +1161,12 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x1A);
         assert_eq!(v.play_sb_move_pos_rot, 0x1B);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x2F));
+        assert_eq!(v.play_cb_held_item_slot, 0x53);
+        assert_eq!(v.play_sb_entity_action, 0x25);
+        assert_eq!(v.play_sb_player_input, None);
+        assert_eq!(v.play_cb_update_health, 0x5D);
+        assert_eq!(v.play_cb_open_horse_window, 0x23);
 
         let v = ids(768).unwrap(); // 1.21.2-1.21.3
         assert_eq!(v.play_cb_block_change, 0x09);
@@ -1077,6 +1192,12 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x1C);
         assert_eq!(v.play_sb_move_pos_rot, 0x1D);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x31));
+        assert_eq!(v.play_cb_held_item_slot, 0x63);
+        assert_eq!(v.play_sb_entity_action, 0x27);
+        assert_eq!(v.play_sb_player_input, Some(0x28));
+        assert_eq!(v.play_cb_update_health, 0x62);
+        assert_eq!(v.play_cb_open_horse_window, 0x24);
 
         let v = ids(770).unwrap(); // 1.21.5
         assert_eq!(v.play_cb_block_change, 0x08);
@@ -1102,6 +1223,12 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x1C);
         assert_eq!(v.play_sb_move_pos_rot, 0x1D);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x33));
+        assert_eq!(v.play_cb_held_item_slot, 0x62);
+        assert_eq!(v.play_sb_entity_action, 0x28);
+        assert_eq!(v.play_sb_player_input, Some(0x29));
+        assert_eq!(v.play_cb_update_health, 0x61);
+        assert_eq!(v.play_cb_open_horse_window, 0x23);
 
         let v = ids(771).unwrap(); // 1.21.6
         assert_eq!(v.play_cb_teams, 0x66);
@@ -1125,6 +1252,12 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x1D);
         assert_eq!(v.play_sb_move_pos_rot, 0x1E);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x34));
+        assert_eq!(v.play_cb_held_item_slot, 0x62);
+        assert_eq!(v.play_sb_entity_action, 0x29);
+        assert_eq!(v.play_sb_player_input, Some(0x2A));
+        assert_eq!(v.play_cb_update_health, 0x61);
+        assert_eq!(v.play_cb_open_horse_window, 0x23);
 
         let v = ids(775).unwrap(); // 26.1
         assert_eq!(v.play_cb_spawn_entity, 0x01);
@@ -1197,6 +1330,12 @@ mod tests {
         assert_eq!(v.play_cb_rel_entity_move, 0x35);
         assert_eq!(v.play_cb_entity_move_look, 0x36);
         assert_eq!(v.play_cb_entity_position_sync, Some(0x23));
+        assert_eq!(v.play_sb_held_item_slot, Some(0x35));
+        assert_eq!(v.play_cb_held_item_slot, 0x69);
+        assert_eq!(v.play_sb_entity_action, 0x2A);
+        assert_eq!(v.play_sb_player_input, Some(0x2B));
+        assert_eq!(v.play_cb_update_health, 0x68);
+        assert_eq!(v.play_cb_open_horse_window, 0x29);
         assert_eq!(ids(766).unwrap().play_cb_rel_entity_move, 0x2E);
         assert_eq!(ids(766).unwrap().play_cb_entity_move_look, 0x2F);
         assert_eq!(ids(766).unwrap().play_cb_entity_position_sync, None);
@@ -1290,5 +1429,11 @@ mod tests {
         assert_eq!(v.play_cb_entity_position_sync, Some(0x23));
         assert_eq!(v.play_cb_block_change, 0x08);
         assert_eq!(v.play_cb_multi_block_change, 0x56);
+        assert_eq!(v.play_sb_held_item_slot, None);
+        assert_eq!(v.play_cb_held_item_slot, 0x6B);
+        assert_eq!(v.play_sb_entity_action, 0x2A);
+        assert_eq!(v.play_sb_player_input, Some(0x2B));
+        assert_eq!(v.play_cb_update_health, 0x6A);
+        assert_eq!(v.play_cb_open_horse_window, 0x2A);
     }
 }

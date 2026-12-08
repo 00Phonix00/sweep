@@ -12,6 +12,7 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 
 mod combat;
+pub mod entities;
 mod movement;
 mod parse;
 #[cfg(test)]
@@ -30,7 +31,7 @@ const TIMER_DRIFT_MS: f64 = 120.0;
 const TIMER_THRESHOLD_MS: f64 = 120.0;
 const MAX_PENDING_SETBACKS: usize = 32;
 const MAX_TRACKED_ENTITIES: usize = 2048;
-const ENTITY_POS_HISTORY: usize = 4;
+const ENTITY_POS_HISTORY: usize = 32;
 const KILLAURA_WINDOW: Duration = Duration::from_millis(100);
 const MAX_RECENT_ATTACKS: usize = 32;
 
@@ -93,6 +94,14 @@ pub struct AntiCheatConfig {
     pub killaura: bool,
     /// Detect attacks whose look ray misses the target entity's generously expanded hitbox.
     pub hitboxes: bool,
+    /// Detect sustained high click rates exceeding `max_cps` or machine-like constant click intervals.
+    pub autoclicker: bool,
+    /// Maximum allowed clicks (swings) per second before flagging `autoclicker`.
+    pub max_cps: u32,
+    /// Detect repeated attacks without a matching arm-swing packet within 50ms.
+    pub noswing: bool,
+    /// Detect attacking an entity while a non-inventory container screen is open.
+    pub multi_interact: bool,
 }
 
 impl Default for AntiCheatConfig {
@@ -124,6 +133,10 @@ impl Default for AntiCheatConfig {
             max_reach: 3.4,
             killaura: true,
             hitboxes: true,
+            autoclicker: true,
+            max_cps: 20,
+            noswing: true,
+            multi_interact: true,
         }
     }
 }
@@ -150,6 +163,9 @@ impl AntiCheatConfig {
         }
         if !self.max_reach.is_finite() || self.max_reach <= 0.0 {
             bail!("anticheat.max_reach must be a positive finite number");
+        }
+        if self.max_cps == 0 {
+            bail!("anticheat.max_cps must be at least 1");
         }
         Ok(())
     }
@@ -209,6 +225,9 @@ pub struct AntiCheatState {
     last_pos: Option<(f64, f64, f64)>,
     last_valid_pos: Option<(f64, f64, f64)>,
     last_rot: (f32, f32),
+    prev_rot: Option<(f32, f32)>,
+    has_rot: bool,
+    sneaking: bool,
     on_ground: bool,
     prev_dy: f64,
     prev_horiz: f64,
@@ -233,7 +252,19 @@ pub struct AntiCheatState {
     next_setback_id: i32,
     pending_setback_ids: VecDeque<i32>,
     entities: HashMap<i32, EntityTrack>,
+    scalable_entities: usize,
     recent_attacks: VecDeque<(Instant, i32)>,
+    last_multi_aura: Option<Instant>,
+    digging: bool,
+    swing_times: VecDeque<Instant>,
+    high_cps_since: Option<Instant>,
+    last_click_at: Option<Instant>,
+    click_intervals_ms: VecDeque<f64>,
+    last_unused_swing_at: Option<Instant>,
+    pending_swing_attacks: VecDeque<Instant>,
+    noswing_window: VecDeque<bool>,
+    open_container_id: Option<i32>,
+    container_attack_flagged: bool,
     vl: u32,
     last_vl_decay: Instant,
 }
@@ -251,6 +282,9 @@ impl AntiCheatState {
             last_pos: None,
             last_valid_pos: None,
             last_rot: (0.0, 0.0),
+            prev_rot: None,
+            has_rot: false,
+            sneaking: false,
             on_ground: true,
             prev_dy: 0.0,
             prev_horiz: 0.0,
@@ -275,7 +309,19 @@ impl AntiCheatState {
             next_setback_id: SETBACK_TELEPORT_ID_BASE,
             pending_setback_ids: VecDeque::with_capacity(8),
             entities: HashMap::new(),
+            scalable_entities: 0,
             recent_attacks: VecDeque::new(),
+            last_multi_aura: None,
+            digging: false,
+            swing_times: VecDeque::new(),
+            high_cps_since: None,
+            last_click_at: None,
+            click_intervals_ms: VecDeque::new(),
+            last_unused_swing_at: None,
+            pending_swing_attacks: VecDeque::new(),
+            noswing_window: VecDeque::new(),
+            open_container_id: None,
+            container_attack_flagged: false,
             vl: 0,
             last_vl_decay: now,
         }
@@ -293,6 +339,9 @@ impl AntiCheatState {
     pub fn on_reset(&mut self, now: Instant) {
         self.last_pos = None;
         self.last_valid_pos = None;
+        self.prev_rot = None;
+        self.has_rot = false;
+        self.sneaking = false;
         self.on_ground = true;
         self.prev_dy = 0.0;
         self.prev_horiz = 0.0;
@@ -313,7 +362,19 @@ impl AntiCheatState {
         self.pending_teleports = 0;
         self.pending_setback_ids.clear();
         self.entities.clear();
+        self.scalable_entities = 0;
         self.recent_attacks.clear();
+        self.last_multi_aura = None;
+        self.digging = false;
+        self.swing_times.clear();
+        self.high_cps_since = None;
+        self.last_click_at = None;
+        self.click_intervals_ms.clear();
+        self.last_unused_swing_at = None;
+        self.pending_swing_attacks.clear();
+        self.noswing_window.clear();
+        self.open_container_id = None;
+        self.container_attack_flagged = false;
         self.grant_grace(now, JOIN_GRACE);
     }
 

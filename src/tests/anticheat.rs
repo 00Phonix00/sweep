@@ -803,7 +803,11 @@ async fn anticheat_combat_reach_killaura_hitboxes_drops_attacks_and_flags() {
         .await
         .unwrap();
 
-    // 3. Turn 45 deg off-axis (yaw = 45 looks toward -X/+Z, misses entity 100 at x=0, z=2.5) -> flag "hitboxes" & drop.
+    // 3. Turn 45 deg off-axis (2 rotation packets so both last/prev rotations miss entity 100) -> flag "hitboxes" & drop.
+    player
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 45.0, 0.0, true))
+        .await
+        .unwrap();
     player
         .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 45.0, 0.0, true))
         .await
@@ -813,7 +817,11 @@ async fn anticheat_combat_reach_killaura_hitboxes_drops_attacks_and_flags() {
         .await
         .unwrap();
 
-    // 4. Turn 180 deg (yaw = 180 looks toward -Z, entity 100 is behind back) -> flag "killaura" & drop.
+    // 4. Turn 180 deg (2 rotation packets so both last/prev rotations face away) -> flag "killaura" & drop.
+    player
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 180.0, 0.0, true))
+        .await
+        .unwrap();
     player
         .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 180.0, 0.0, true))
         .await
@@ -857,5 +865,315 @@ async fn anticheat_combat_reach_killaura_hitboxes_drops_attacks_and_flags() {
     assert!(
         rendered.contains(r#"sweep_anticheat_flags_total{check="killaura"} 1"#),
         "expected killaura flag in metrics: {rendered}"
+    );
+}
+
+fn spawn_typed_entity_packet(
+    ids: &versions::Ids,
+    entity_id: i32,
+    entity_type: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Packet {
+    let mut w = Writer::new();
+    w.varint(entity_id)
+        .bytes(&[0u8; 16])
+        .varint(entity_type)
+        .bytes(&x.to_be_bytes())
+        .bytes(&y.to_be_bytes())
+        .bytes(&z.to_be_bytes())
+        .bytes(&[0u8; 3])
+        .varint(0)
+        .bytes(&[0u8; 6]);
+    w.packet(ids.play_cb_spawn_entity)
+}
+
+fn slime_size_metadata_packet(ids: &versions::Ids, entity_id: i32, size: i32) -> Packet {
+    let mut w = Writer::new();
+    w.varint(entity_id)
+        .bytes(&[16])
+        .varint(1)
+        .varint(size)
+        .bytes(&[0xFF]);
+    w.packet(ids.play_cb_entity_metadata)
+}
+
+fn open_screen_packet(ids: &versions::Ids, window_id: i32) -> Packet {
+    let mut w = Writer::new();
+    w.varint(window_id).varint(2).bytes(
+        &crate::component::Text::new()
+            .push("Chest", "white")
+            .encode(PROTO),
+    );
+    w.packet(ids.play_cb_open_screen)
+}
+
+fn swing_packet(ids: &versions::Ids) -> Packet {
+    let mut w = Writer::new();
+    w.varint(0);
+    w.packet(ids.play_sb_swing.expect("PROTO 767 has play_sb_swing"))
+}
+
+/// Fake backend that spawns a ghast (45) and a slime (93), and triggers metadata/container
+/// packets in response to chat cues.
+async fn extended_combat_backend(tx: mpsc::UnboundedSender<Packet>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = extended_combat_backend_conn(s, tx).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn extended_combat_backend_conn(
+    s: TcpStream,
+    tx: mpsc::UnboundedSender<Packet>,
+) -> anyhow::Result<()> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let mut c = Conn::new(s);
+    let _hs = c.read().await?;
+    let _start = c.read().await?;
+
+    let mut w = Writer::new();
+    w.varint(16);
+    c.send(&w.packet(0x03)).await?;
+    c.set_compression(16);
+
+    let mut w = Writer::new();
+    w.varint(7).string("velocity:player_info").bytes(&[4]);
+    c.send(&w.packet(0x04)).await?;
+    let resp = c.read().await?;
+    let mut r = resp.reader();
+    let _ = r.varint()?;
+    let _ = r.bytes(1)?;
+    let (sig, payload) = r.remaining().split_at(32);
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(payload);
+    mac.verify_slice(sig).unwrap();
+
+    c.send(&Packet::new(0x02, vec![])).await?;
+    assert_eq!(c.read().await?.id, 0x03);
+
+    let mut w = Writer::new();
+    w.string("sweep:server").bytes(b"lobby");
+    c.send(&w.packet(0x01)).await?;
+    c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+        .await?;
+    loop {
+        if c.read().await?.id == 0x00 {
+            break;
+        }
+    }
+    c.send(&Packet::new(0x03, vec![])).await?;
+    loop {
+        if c.read().await?.id == 0x03 {
+            break;
+        }
+    }
+
+    let ids = versions::ids(PROTO).unwrap();
+    let mut w = Writer::new();
+    w.bytes(
+        &crate::component::Text::new()
+            .push("welcome to lobby", "white")
+            .encode(PROTO),
+    )
+    .bytes(&[0]);
+    c.send(&w.packet(ids.play_cb_system_chat)).await?;
+
+    let mut w = Writer::new();
+    w.varint(2)
+        .bytes(&[0x00])
+        .varint(1)
+        .varint(1)
+        .bytes(&[0x05])
+        .varint(0)
+        .string("spawn")
+        .varint(0);
+    c.send(&w.packet(ids.play_cb_commands)).await?;
+
+    let mut w = Writer::new();
+    w.bytes(&42i32.to_be_bytes())
+        .bool(false)
+        .varint(1)
+        .string("minecraft:overworld")
+        .varint(20)
+        .varint(10)
+        .varint(10)
+        .bool(false)
+        .bool(true)
+        .bool(false)
+        .varint(0)
+        .string("minecraft:overworld")
+        .bytes(&0i64.to_be_bytes())
+        .bytes(&[0u8]);
+    c.send(&w.packet(ids.play_cb_login)).await?;
+
+    // Entity 300: Ghast (type 45 in 1.21.1, 4x4) at z = 5.0 (edge 2.9 -> valid!).
+    c.send(&spawn_typed_entity_packet(&ids, 300, 45, 0.0, 64.0, 5.0))
+        .await?;
+    // Entity 301: Slime (type 93 in 1.21.1) at z = 4.2 (default size 4 -> edge 3.06 -> valid).
+    c.send(&spawn_typed_entity_packet(&ids, 301, 93, 0.0, 64.0, 4.2))
+        .await?;
+    // Entity 302: Player (type 128 in 1.21.1) at z = 2.0 (in range).
+    c.send(&spawn_typed_entity_packet(&ids, 302, 128, 0.0, 64.0, 2.0))
+        .await?;
+
+    loop {
+        let p = c.read().await?;
+        let _ = tx.send(p.clone());
+        if p.id == ids.play_sb_chat {
+            let mut r = p.reader();
+            let msg = r.string(256).unwrap_or_default();
+            if msg == "shrink-slime" {
+                c.send(&slime_size_metadata_packet(&ids, 301, 1)).await?;
+            } else if msg == "open-chest" {
+                c.send(&open_screen_packet(&ids, 1)).await?;
+            }
+            let mut w = Writer::new();
+            w.string(&format!("echo:{msg}")).bool(false);
+            c.send(&w.packet(ids.play_cb_system_chat)).await?;
+        }
+    }
+}
+
+#[tokio::test]
+async fn anticheat_combat_entity_sizes_multi_interact_and_noswing() {
+    let (pkt_tx, mut pkt_rx) = mpsc::unbounded_channel();
+    let lobby = extended_combat_backend(pkt_tx).await;
+    let ac_cfg = AntiCheatConfig {
+        enabled: true,
+        action: "alert".into(),
+        ..Default::default()
+    };
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            anticheat: ac_cfg,
+            ..Default::default()
+        },
+        &[("lobby", lobby)],
+    )
+    .await;
+
+    let ids = versions::ids(PROTO).unwrap();
+    let (mut player, _) = join_as(addr, "CombatNew", "localhost", None).await;
+
+    // Drain the 3 entity spawns so proxy has observed them.
+    for _ in 0..3 {
+        let _ = read_until(&mut player, ids.play_cb_spawn_entity).await;
+    }
+
+    // Position facing +Z.
+    player
+        .send(&move_pos_rot_packet(&ids, 0.0, 64.0, 0.0, 0.0, 0.0, true))
+        .await
+        .unwrap();
+
+    // 1. Attack Ghast (300) at z=5.0 + swing -> must PASS (real 4x4 size).
+    player
+        .send(&interact_attack_packet(&ids, 300))
+        .await
+        .unwrap();
+    player.send(&swing_packet(&ids)).await.unwrap();
+
+    // 2. Attack Slime (301) at z=4.2 before size metadata -> assumed size 4 -> must PASS.
+    player
+        .send(&interact_attack_packet(&ids, 301))
+        .await
+        .unwrap();
+    player.send(&swing_packet(&ids)).await.unwrap();
+
+    // 3. Ask backend to send metadata shrinking Slime 301 to size 1, wait until observed.
+    let mut w = Writer::new();
+    w.string("shrink-slime");
+    player.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    let _ = read_until(&mut player, ids.play_cb_entity_metadata).await;
+    let _ = read_until(&mut player, ids.play_cb_system_chat).await;
+
+    // Now attacking Slime 301 at z=4.2 must flag reach & drop!
+    player
+        .send(&interact_attack_packet(&ids, 301))
+        .await
+        .unwrap();
+    player.send(&swing_packet(&ids)).await.unwrap();
+
+    // 4. Open chest (window 1), attack entity 302 -> flags multi_interact once & drops!
+    let mut w = Writer::new();
+    w.string("open-chest");
+    player.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    let _ = read_until(&mut player, ids.play_cb_open_screen).await;
+    let _ = read_until(&mut player, ids.play_cb_system_chat).await;
+
+    player
+        .send(&interact_attack_packet(&ids, 302))
+        .await
+        .unwrap();
+    player.send(&swing_packet(&ids)).await.unwrap();
+
+    // Close chest (window 1), attack entity 302 -> passes!
+    let mut w = Writer::new();
+    w.bytes(&[1u8]); // u8 window_id for PROTO 767 (< 1.21.2)
+    player
+        .send(&w.packet(ids.play_sb_container_close))
+        .await
+        .unwrap();
+    player
+        .send(&interact_attack_packet(&ids, 302))
+        .await
+        .unwrap();
+    player.send(&swing_packet(&ids)).await.unwrap();
+
+    // 5. NoSwing: 6 attacks spaced 65ms apart with NO swings -> flags noswing!
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        player
+            .send(&interact_attack_packet(&ids, 302))
+            .await
+            .unwrap();
+    }
+
+    // Sync barrier.
+    let mut w = Writer::new();
+    w.string("done");
+    player.send(&w.packet(ids.play_sb_chat)).await.unwrap();
+    let echo = read_until(&mut player, ids.play_cb_system_chat).await;
+    assert!(contains(&echo.data, "echo:done"));
+
+    let mut received = Vec::new();
+    while let Ok(p) = pkt_rx.try_recv() {
+        if p.id == ids.play_sb_interact
+            && let Some(eid) = anticheat::parse_sb_interact_attack(&p.data, PROTO)
+        {
+            received.push(eid);
+        }
+    }
+    assert!(received.contains(&300), "ghast hit at z=5.0 must pass");
+    assert_eq!(
+        received.iter().filter(|&&id| id == 301).count(),
+        1,
+        "only pre-shrink slime hit should reach backend; size-1 reach hit must drop"
+    );
+
+    let rendered = proxy.metrics.render(proxy.as_ref());
+    assert!(
+        rendered.contains(r#"sweep_anticheat_flags_total{check="reach"} 1"#),
+        "expected 1 reach flag (size-1 slime): {rendered}"
+    );
+    assert!(
+        rendered.contains(r#"sweep_anticheat_flags_total{check="multi_interact"} 1"#),
+        "expected 1 multi_interact flag: {rendered}"
+    );
+    assert!(
+        rendered.contains(r#"sweep_anticheat_flags_total{check="noswing"} 1"#),
+        "expected 1 noswing flag: {rendered}"
     );
 }

@@ -304,6 +304,10 @@ reach = true
 max_reach = 3.4
 killaura = true
 hitboxes = true
+autoclicker = true
+max_cps = 20
+noswing = true
+multi_interact = true
 "#
     )
 }

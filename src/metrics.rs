@@ -107,6 +107,8 @@ pub struct Metrics {
     bytes_to_backend: AtomicU64,
     rejected: Mutex<BTreeMap<&'static str, u64>>,
     anticheat_flags: Mutex<BTreeMap<&'static str, u64>>,
+    anticheat_punishments: Mutex<BTreeMap<&'static str, u64>>,
+    anticheat_log_dropped: AtomicU64,
     plugin_failures: Mutex<BTreeMap<String, u64>>,
     started: Instant,
 }
@@ -134,6 +136,8 @@ impl Metrics {
             bytes_to_backend: AtomicU64::new(0),
             rejected: Mutex::new(BTreeMap::new()),
             anticheat_flags: Mutex::new(BTreeMap::new()),
+            anticheat_punishments: Mutex::new(BTreeMap::new()),
+            anticheat_log_dropped: AtomicU64::new(0),
             plugin_failures: Mutex::new(BTreeMap::new()),
             started: Instant::now(),
         }
@@ -204,6 +208,20 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *map.entry(check).or_insert(0) += 1;
+    }
+
+    /// Call when the integrated anti-cheat triggers a punishment for `check`.
+    pub fn anticheat_punishment(&self, check: &'static str) {
+        let mut map = self
+            .anticheat_punishments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *map.entry(check).or_insert(0) += 1;
+    }
+
+    /// Call when an anti-cheat JSONL log record is dropped because the bounded queue was full.
+    pub fn anticheat_log_dropped(&self) {
+        self.anticheat_log_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Call when a plugin traps, times out, or returns an error.
@@ -411,6 +429,38 @@ impl Metrics {
                 );
             }
         }
+
+        write_header(
+            &mut out,
+            "sweep_anticheat_punishments_total",
+            "counter",
+            "Total number of anti-cheat punishments triggered by check.",
+        );
+        {
+            let map = self
+                .anticheat_punishments
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (check, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "sweep_anticheat_punishments_total{{check=\"{}\"}} {count}",
+                    escape_label(check)
+                );
+            }
+        }
+
+        write_header(
+            &mut out,
+            "sweep_anticheat_log_dropped_total",
+            "counter",
+            "Total number of anti-cheat log records dropped due to a full queue.",
+        );
+        let _ = writeln!(
+            out,
+            "sweep_anticheat_log_dropped_total {}",
+            self.anticheat_log_dropped.load(Ordering::Relaxed)
+        );
 
         write_header(
             &mut out,

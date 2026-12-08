@@ -6,6 +6,7 @@
 - [Server Switching](./server-switching.md)
 - [Integrated Limbo](./limbo.md)
 - [Bedrock (Geyser + Floodgate)](./bedrock.md)
+- [Anti-Cheat](./anticheat.md)
 - [Commands](./commands.md)
 - [Permissions](./permissions.md)
 - [Plugins](./plugins.md)

@@ -113,6 +113,9 @@ pub struct Proxy {
     restarting_watch: tokio::sync::watch::Sender<bool>,
     restart_tx: OnceLock<mpsc::Sender<()>>,
     control_socket_path: OnceLock<PathBuf>,
+    ac_logger: anticheat::AcLogger,
+    ac_log_rx: Mutex<Option<mpsc::Receiver<(PathBuf, anticheat::AcLogEntry)>>>,
+    perm_epoch: AtomicU64,
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +201,8 @@ struct PlayerEntry {
     control: mpsc::UnboundedSender<Control>,
     open_gui: Option<gui::OpenGuiMeta>,
     bedrock: Option<FloodgateData>,
+    ac_snapshot: Arc<Mutex<anticheat::AcSnapshot>>,
+    ac_alerts_enabled: bool,
 }
 
 struct JoiningEntry {
@@ -346,6 +351,13 @@ pub enum Control {
         port: u16,
     },
     Restart,
+    AntiCheatReset {
+        check: Option<String>,
+    },
+    AntiCheatExempt {
+        until: Option<Instant>,
+        check: Option<String>,
+    },
 }
 
 impl Proxy {
@@ -354,6 +366,8 @@ impl Proxy {
         rand::thread_rng().fill_bytes(&mut resume_key);
         let limiter = Limiter::new(&cfg.limits);
         let (console_tx, console_rx) = mpsc::unbounded_channel();
+        let (ac_logger, ac_log_rx) =
+            anticheat::AcLogger::new(anticheat::staff::AC_LOG_CHANNEL_CAPACITY);
         let (restarting_watch, _) = tokio::sync::watch::channel(false);
         let proxy = Self {
             cfg: std::sync::RwLock::new(Arc::new(cfg)),
@@ -416,6 +430,9 @@ impl Proxy {
             restarting_watch,
             restart_tx: OnceLock::new(),
             control_socket_path: OnceLock::new(),
+            ac_logger,
+            ac_log_rx: Mutex::new(Some(ac_log_rx)),
+            perm_epoch: AtomicU64::new(0),
         };
         proxy.limbo.load_from_dir(&proxy.limbo_dir());
         Ok(proxy)
@@ -1116,6 +1133,10 @@ impl Proxy {
 
         self.spawn_auto_reload(Duration::from_secs(2));
 
+        if let Some(rx) = self.ac_log_rx.lock().unwrap().take() {
+            tokio::spawn(anticheat::staff::run_log_writer(rx));
+        }
+
         if let Some(mut rx) = self.console_rx.lock().unwrap().take() {
             let console_proxy = self.clone();
             tokio::spawn(async move {
@@ -1323,12 +1344,183 @@ impl Proxy {
         count
     }
 
+    pub fn bump_perm_epoch(&self) {
+        self.perm_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn perm_epoch(&self) -> u64 {
+        self.perm_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn enqueue_console_command(&self, cmd: String) {
+        let _ = self.console_tx.send(cmd);
+    }
+
+    pub fn log_anticheat(&self, entry: anticheat::AcLogEntry) {
+        let cfg = self.cfg();
+        let path_str = cfg.anticheat.log_file.trim();
+        if path_str.is_empty() {
+            return;
+        }
+        let path = self.data_dir().join(path_str);
+        if !self.ac_logger.try_log(path, entry) {
+            self.metrics.anticheat_log_dropped();
+        }
+    }
+
+    pub fn ac_log_dropped(&self) -> u64 {
+        self.ac_logger.dropped()
+    }
+
+    pub fn toggle_ac_alerts(&self, uuid: Uuid) -> Option<bool> {
+        let mut players = self.players.lock().unwrap();
+        let entry = players.get_mut(&uuid)?;
+        entry.ac_alerts_enabled = !entry.ac_alerts_enabled;
+        Some(entry.ac_alerts_enabled)
+    }
+
+    pub fn ac_player_summary(&self, target: &str) -> Option<anticheat::staff::PlayerAcSummary> {
+        let cfg = self.cfg();
+        let now = Instant::now();
+        let (uuid, name, server, protocol, ping_raw, bedrock, snap_arc) = {
+            let players = self.players.lock().unwrap();
+            let (uuid, entry) = find_player_with_uuid(&players, target)?;
+            (
+                uuid,
+                entry.name.clone(),
+                entry.server.clone(),
+                entry.protocol,
+                entry.ping.load(Ordering::Relaxed),
+                entry.bedrock.is_some(),
+                Arc::clone(&entry.ac_snapshot),
+            )
+        };
+        let bypass_perm = !cfg.anticheat.bypass_permission.is_empty()
+            && self
+                .perms
+                .check(
+                    uuid,
+                    &cfg.anticheat.bypass_permission,
+                    (!server.is_empty()).then_some(server.as_str()),
+                )
+                .or(false);
+        let snapshot = snap_arc
+            .lock()
+            .unwrap()
+            .decayed_at(cfg.anticheat.vl_decay_secs, now);
+        Some(anticheat::staff::PlayerAcSummary {
+            uuid,
+            name,
+            server,
+            protocol,
+            ping_ms: (ping_raw != u32::MAX).then_some(ping_raw),
+            bedrock,
+            bypass_perm,
+            snapshot,
+        })
+    }
+
+    pub fn ac_all_summaries(&self) -> Vec<anticheat::staff::PlayerAcSummary> {
+        let cfg = self.cfg();
+        let now = Instant::now();
+        let raw: Vec<_> = {
+            let players = self.players.lock().unwrap();
+            players
+                .iter()
+                .map(|(&uuid, entry)| {
+                    (
+                        uuid,
+                        entry.name.clone(),
+                        entry.server.clone(),
+                        entry.protocol,
+                        entry.ping.load(Ordering::Relaxed),
+                        entry.bedrock.is_some(),
+                        Arc::clone(&entry.ac_snapshot),
+                    )
+                })
+                .collect()
+        };
+        raw.into_iter()
+            .map(
+                |(uuid, name, server, protocol, ping_raw, bedrock, snap_arc)| {
+                    let bypass_perm = !cfg.anticheat.bypass_permission.is_empty()
+                        && self
+                            .perms
+                            .check(
+                                uuid,
+                                &cfg.anticheat.bypass_permission,
+                                (!server.is_empty()).then_some(server.as_str()),
+                            )
+                            .or(false);
+                    let snapshot = snap_arc
+                        .lock()
+                        .unwrap()
+                        .decayed_at(cfg.anticheat.vl_decay_secs, now);
+                    anticheat::staff::PlayerAcSummary {
+                        uuid,
+                        name,
+                        server,
+                        protocol,
+                        ping_ms: (ping_raw != u32::MAX).then_some(ping_raw),
+                        bedrock,
+                        bypass_perm,
+                        snapshot,
+                    }
+                },
+            )
+            .collect()
+    }
+
+    pub fn ac_reset(&self, target: &str, check: Option<&str>) -> Option<String> {
+        let (name, snap_arc, control) = {
+            let players = self.players.lock().unwrap();
+            let entry = find_player_entry(&players, target)?;
+            (
+                entry.name.clone(),
+                Arc::clone(&entry.ac_snapshot),
+                entry.control.clone(),
+            )
+        };
+        snap_arc.lock().unwrap().reset(check);
+        let _ = control.send(Control::AntiCheatReset {
+            check: check.map(str::to_string),
+        });
+        Some(name)
+    }
+
+    pub fn ac_exempt(
+        &self,
+        target: &str,
+        duration: Option<Duration>,
+        check: Option<&str>,
+    ) -> Option<String> {
+        let until = duration.map(|d| Instant::now() + d);
+        let (name, snap_arc, control) = {
+            let players = self.players.lock().unwrap();
+            let entry = find_player_entry(&players, target)?;
+            (
+                entry.name.clone(),
+                Arc::clone(&entry.ac_snapshot),
+                entry.control.clone(),
+            )
+        };
+        snap_arc.lock().unwrap().set_exempt(check, until);
+        let _ = control.send(Control::AntiCheatExempt {
+            until,
+            check: check.map(str::to_string),
+        });
+        Some(name)
+    }
+
     pub fn alert_anticheat(&self, alert_perm: &str, text: Text) {
         if alert_perm.is_empty() {
             return;
         }
         let players = self.players.lock().unwrap();
         for (uuid, entry) in players.iter() {
+            if !entry.ac_alerts_enabled {
+                continue;
+            }
             let server = (!entry.server.is_empty()).then_some(entry.server.as_str());
             if self.perms.check(*uuid, alert_perm, server).or(false) {
                 let _ = entry.control.send(Control::Message(text.clone()));
@@ -2979,6 +3171,7 @@ impl Proxy {
         let perms = Arc::clone(&self.perms);
         match block_on_runtime(async move { perms.set_user_node(uuid, node).await }) {
             Ok(Ok(())) => {
+                self.bump_perm_epoch();
                 self.mark_hud_dirty();
                 serde_json::json!({"ok": true})
             }
@@ -3022,6 +3215,7 @@ impl Proxy {
         ) {
             Ok(Ok(removed)) => {
                 if removed {
+                    self.bump_perm_epoch();
                     self.mark_hud_dirty();
                 }
                 serde_json::json!({"ok": true, "removed": removed})
@@ -3073,6 +3267,7 @@ impl Proxy {
         let perms = Arc::clone(&self.perms);
         match block_on_runtime(async move { perms.set_user_node(uuid, node).await }) {
             Ok(Ok(())) => {
+                self.bump_perm_epoch();
                 self.mark_hud_dirty();
                 serde_json::json!({"ok": true})
             }
@@ -3117,6 +3312,7 @@ impl Proxy {
         ) {
             Ok(Ok(removed)) => {
                 if removed {
+                    self.bump_perm_epoch();
                     self.mark_hud_dirty();
                 }
                 serde_json::json!({"ok": true, "removed": removed})
@@ -3124,6 +3320,84 @@ impl Proxy {
             Ok(Err(e)) => err_json(&format!("failed to remove group: {e:#}")),
             Err(e) => err_json(&e),
         }
+    }
+
+    fn op_anticheat_info(&self, request: &Value) -> Value {
+        let Some(target) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let Some(summary) = self.ac_player_summary(target) else {
+            return Value::Null;
+        };
+        let now = Instant::now();
+        let exempt = summary.bypass_perm || summary.snapshot.has_temp_exemption(now);
+        let checks: serde_json::Map<String, Value> = summary
+            .snapshot
+            .check_vls
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::from(v)))
+            .collect();
+        serde_json::json!({
+            "total": summary.snapshot.total_vl,
+            "checks": Value::Object(checks),
+            "exempt": exempt,
+        })
+    }
+
+    fn op_anticheat_exempt(&self, request: &Value) -> Value {
+        let Some(target) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let duration = match request.get("seconds") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(0) => None,
+                Some(secs) => Some(Duration::from_secs(secs)),
+                None => return err_json("invalid 'seconds' (expected non-negative integer)"),
+            },
+        };
+        let check = match request.get("check") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => {
+                if !anticheat::is_known_check(s) {
+                    return err_json(&format!("unknown check '{s}'"));
+                }
+                Some(s.as_str())
+            }
+            Some(_) => return err_json("invalid 'check'"),
+        };
+        let ok = self.ac_exempt(target, duration, check).is_some();
+        serde_json::json!({"ok": ok})
+    }
+
+    fn op_anticheat_reset(&self, request: &Value) -> Value {
+        let Some(target) = request
+            .get("player")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return err_json("missing or empty 'player'");
+        };
+        let check = match request.get("check") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => {
+                if !anticheat::is_known_check(s) {
+                    return err_json(&format!("unknown check '{s}'"));
+                }
+                Some(s.as_str())
+            }
+            Some(_) => return err_json("invalid 'check'"),
+        };
+        let ok = self.ac_reset(target, check).is_some();
+        serde_json::json!({"ok": ok})
     }
 
     fn op_player_position(&self, request: &Value) -> Value {
@@ -4205,6 +4479,9 @@ impl Host for Proxy {
             "perm_user_unset" => self.op_perm_user_unset(plugin, request),
             "perm_user_group_add" => self.op_perm_user_group_add(plugin, request),
             "perm_user_group_remove" => self.op_perm_user_group_remove(plugin, request),
+            "anticheat_info" => self.op_anticheat_info(request),
+            "anticheat_exempt" => self.op_anticheat_exempt(request),
+            "anticheat_reset" => self.op_anticheat_reset(request),
             other => err_json(&format!("unknown op '{other}'")),
         }
     }
@@ -5044,6 +5321,7 @@ struct ReadyLogin<'a> {
     ping: Arc<AtomicU32>,
     in_play: Arc<AtomicBool>,
     position: Arc<Mutex<Option<TrackedPosition>>>,
+    ac_snapshot: Arc<Mutex<anticheat::AcSnapshot>>,
     _online_guard: OnlineGuard<'a>,
     _perms_guard: PermsGuard<'a>,
     resume_server: Option<String>,
@@ -5293,6 +5571,7 @@ async fn login_inner<'a>(
     let ping = Arc::new(AtomicU32::new(u32::MAX));
     let in_play = Arc::new(AtomicBool::new(false));
     let position = Arc::new(Mutex::new(None));
+    let ac_snapshot = Arc::new(Mutex::new(anticheat::AcSnapshot::default()));
     let properties = Arc::new(profile.properties.clone());
     enum InsertOutcome {
         Inserted(Option<mpsc::UnboundedSender<Control>>),
@@ -5331,6 +5610,8 @@ async fn login_inner<'a>(
                             control: control_tx,
                             open_gui: None,
                             bedrock: floodgate_data.clone(),
+                            ac_snapshot: ac_snapshot.clone(),
+                            ac_alerts_enabled: true,
                         },
                     )
                     .map(|old| old.control);
@@ -5430,6 +5711,7 @@ async fn login_inner<'a>(
         ping,
         in_play,
         position,
+        ac_snapshot,
         _perms_guard: perms_guard,
         _online_guard: online_guard,
         resume_server,
@@ -5479,6 +5761,7 @@ async fn login(
         ping,
         in_play,
         position,
+        ac_snapshot,
         _perms_guard,
         _online_guard,
         resume_server,
@@ -5570,6 +5853,9 @@ async fn login(
         dimension_heights: HashMap::new(),
         pending_transfer: None,
         anticheat: AntiCheatState::default(),
+        ac_snapshot,
+        ac_alerts: anticheat::AlertLimiter::new(),
+        ac_bypass_cache: std::cell::Cell::new(None),
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -5808,6 +6094,31 @@ struct Session<'a> {
     pending_transfer: Option<(String, u16)>,
     /// Integrated proxy-level anti-cheat state.
     anticheat: AntiCheatState,
+    /// Shared per-player anti-cheat snapshot for `/ac` commands and plugin ops.
+    ac_snapshot: Arc<Mutex<anticheat::AcSnapshot>>,
+    /// Per-session alert rate-limiter and repeat aggregator.
+    ac_alerts: anticheat::AlertLimiter,
+    /// 5-second cache of the `bypass_permission` check for `anticheat_active`.
+    ac_bypass_cache: std::cell::Cell<Option<AcBypassCache>>,
+}
+
+#[derive(Clone, Copy)]
+struct AcBypassCache {
+    bypassed: bool,
+    checked_at: Instant,
+    perm_epoch: u64,
+    key_hash: u64,
+}
+
+const AC_BYPASS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn hash_bypass_key(perm: &str, server: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    perm.hash(&mut h);
+    0xffu8.hash(&mut h);
+    server.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Default)]
@@ -6724,6 +7035,14 @@ impl Session<'_> {
                     Ok(Flow::Stop)
                 }
             }
+            Control::AntiCheatReset { check } => {
+                self.anticheat.reset_vl(check.as_deref());
+                Ok(Flow::Continue)
+            }
+            Control::AntiCheatExempt { until, check } => {
+                self.anticheat.set_exempt(check.as_deref(), until);
+                Ok(Flow::Continue)
+            }
         }
     }
 
@@ -6884,13 +7203,29 @@ impl Session<'_> {
         let bypass = &cfg.anticheat.bypass_permission;
         if !bypass.is_empty() {
             let server = self.current();
+            let key_hash = hash_bypass_key(bypass, &server);
+            let perm_epoch = self.proxy.perm_epoch();
+            let now = Instant::now();
+            if let Some(cached) = self.ac_bypass_cache.get()
+                && cached.perm_epoch == perm_epoch
+                && cached.key_hash == key_hash
+                && now.saturating_duration_since(cached.checked_at) < AC_BYPASS_CACHE_TTL
+            {
+                return !cached.bypassed;
+            }
             let server_opt = (!server.is_empty()).then_some(server.as_str());
-            if self
+            let bypassed = self
                 .proxy
                 .perms
                 .check(self.player.profile.uuid, bypass, server_opt)
-                .or(false)
-            {
+                .or(false);
+            self.ac_bypass_cache.set(Some(AcBypassCache {
+                bypassed,
+                checked_at: now,
+                perm_epoch,
+                key_hash,
+            }));
+            if bypassed {
                 return false;
             }
         }
@@ -6902,27 +7237,144 @@ impl Session<'_> {
         v: anticheat::Violation,
         drop_without_setback: bool,
     ) -> Result<AntiCheatAction> {
+        if v.exempt {
+            return Ok(AntiCheatAction::Allow);
+        }
         let cfg = self.proxy.cfg();
+        let now = Instant::now();
+        let server = self.current();
+
+        // Re-verify bypass permission fresh before acting on a violation so a player
+        // who was just granted bypass permission (e.g. via external DB sync or API)
+        // is never flagged or kicked during the 5s cache window.
+        let bypass = &cfg.anticheat.bypass_permission;
+        if !bypass.is_empty() {
+            let server_opt = (!server.is_empty()).then_some(server.as_str());
+            let bypassed = self
+                .proxy
+                .perms
+                .check(self.player.profile.uuid, bypass, server_opt)
+                .or(false);
+            self.ac_bypass_cache.set(Some(AcBypassCache {
+                bypassed,
+                checked_at: now,
+                perm_epoch: self.proxy.perm_epoch(),
+                key_hash: hash_bypass_key(bypass, &server),
+            }));
+            if bypassed {
+                self.anticheat.reset_vl(Some(v.check));
+                return Ok(AntiCheatAction::Allow);
+            }
+        }
+
+        // Dispatch plugin event synchronously (same non-blocking in-process path as other
+        // session-side events); a plugin returning {"cancel": true} suppresses alerts & punishment.
+        let plugin_resp = self.proxy.plugins().dispatch(
+            &Event::AnticheatFlag {
+                player: self.player_json(),
+                check: v.check.to_string(),
+                vl: v.vl,
+                detail: v.detail.clone(),
+                server: server.clone(),
+            },
+            self.proxy,
+        );
+        if plugin_resp
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.is_cancelled())
+        {
+            if v.action != anticheat::ViolationAction::None {
+                self.anticheat.undo_punish(v.check, v.prev_punish_at);
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+
+        let ping_raw = self.ping.load(Ordering::Relaxed);
+        let ping_ms = (ping_raw != u32::MAX).then_some(ping_raw);
+        let brand = self
+            .brand
+            .as_deref()
+            .and_then(anticheat::staff::parse_client_brand);
+
         self.proxy.metrics.anticheat_flag(v.check);
+        {
+            let mut snap = self.ac_snapshot.lock().unwrap();
+            snap.sync_vls(self.anticheat.all_vls_with_decay());
+            snap.push_flag(v.check, v.vl, v.detail.clone(), now);
+            if brand.is_some() {
+                snap.brand = brand.clone();
+            }
+        }
+
+        self.proxy.log_anticheat(anticheat::AcLogEntry::now(
+            self.player.profile.uuid,
+            self.player.profile.name.clone(),
+            server.clone(),
+            v.check,
+            v.vl,
+            v.detail.clone(),
+            ping_ms,
+        ));
+
         tracing::warn!(
             player = %self.player.profile.name,
-            server = %self.current(),
+            server = %server,
             check = v.check,
             vl = v.vl,
             detail = %v.detail,
             "anticheat flag"
         );
-        let alert = messages::legacy(&format!(
-            "&8[&cAC&8] &e{} &7flagged &c{} &8(VL {}) &7{}",
-            self.player.profile.name, v.check, v.vl, v.detail
-        ));
-        self.proxy
-            .alert_anticheat(&cfg.anticheat.alert_permission, alert);
-        if v.should_kick {
-            let reason = messages::legacy(&cfg.anticheat.kick_reason(v.check));
-            self.disconnect(&reason).await?;
-            return Ok(AntiCheatAction::Disconnect);
+
+        if v.should_alert {
+            let cooldown = Duration::from_millis(cfg.anticheat.alert_cooldown_ms);
+            if let Some(count) = self.ac_alerts.record(v.check, cooldown, now) {
+                let alert = anticheat::staff::build_alert_text(
+                    &cfg.anticheat.alert_format,
+                    &anticheat::staff::AlertContext {
+                        player: &self.player.profile.name,
+                        check: v.check,
+                        vl: v.vl,
+                        detail: &v.detail,
+                        server: &server,
+                        ping_ms,
+                        protocol: self.player.protocol,
+                        brand: brand.as_deref(),
+                        bedrock: self.player.floodgate.is_some(),
+                        count,
+                    },
+                );
+                self.proxy
+                    .alert_anticheat(&cfg.anticheat.alert_permission, alert);
+            }
         }
+
+        match v.action {
+            anticheat::ViolationAction::Kick => {
+                self.proxy.metrics.anticheat_punishment(v.check);
+                let reason = messages::legacy(&cfg.anticheat.kick_reason(v.check));
+                self.disconnect(&reason).await?;
+                return Ok(AntiCheatAction::Disconnect);
+            }
+            anticheat::ViolationAction::Commands => {
+                self.proxy.metrics.anticheat_punishment(v.check);
+                for template in &cfg.anticheat.punish_commands {
+                    let cmd = anticheat::staff::format_punish_command(
+                        template,
+                        &self.player.profile.name,
+                        self.player.profile.uuid,
+                        v.check,
+                        v.vl,
+                        &server,
+                    );
+                    if !cmd.is_empty() {
+                        self.proxy.enqueue_console_command(cmd);
+                    }
+                }
+            }
+            anticheat::ViolationAction::None => {}
+        }
+
         if let Some(sb) = v.setback {
             let pkt = anticheat::encode_cb_position(
                 self.ids.play_cb_position,
@@ -8538,6 +8990,10 @@ impl Session<'_> {
         if self.has_perm("sweep.command.plugin", false) {
             cmds.push("plugin".into());
         }
+        if self.has_perm("sweep.command.anticheat", false) {
+            cmds.push("ac".into());
+            cmds.push("anticheat".into());
+        }
         if self.has_perm("sweep.command.restart", false) {
             cmds.push("restart".into());
         }
@@ -8574,6 +9030,7 @@ impl Session<'_> {
             Reload,
             Perm,
             PluginAdmin,
+            AntiCheat,
             Restart,
             Plugin(crate::plugins::CommandInfo),
         }
@@ -8587,6 +9044,7 @@ impl Session<'_> {
             "reload" => Kind::Reload,
             "perm" => Kind::Perm,
             "plugin" => Kind::PluginAdmin,
+            "ac" | "anticheat" => Kind::AntiCheat,
             "restart" => Kind::Restart,
             _ => match self
                 .proxy
@@ -8719,6 +9177,7 @@ impl Session<'_> {
                 }
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 let lines = admin::perm_command(&self.proxy.perms, &args).await;
+                self.proxy.bump_perm_epoch();
                 self.proxy.mark_hud_dirty();
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
@@ -8731,6 +9190,18 @@ impl Session<'_> {
                 }
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 let lines = admin::plugin_command(self.proxy, &args).await;
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::AntiCheat => {
+                if !self.has_perm("sweep.command.anticheat", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let args: Vec<&str> = rest.split_whitespace().collect();
+                let lines =
+                    anticheat::staff::ac_command(self.proxy, &args, Some(self.player.profile.uuid));
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
                 }
@@ -8915,6 +9386,12 @@ impl Session<'_> {
                     return Ok(false);
                 }
                 Some(admin::plugin_suggestions(self.proxy, &args))
+            }
+            "ac" | "anticheat" => {
+                if !self.has_perm("sweep.command.anticheat", false) {
+                    return Ok(false);
+                }
+                Some(anticheat::staff::ac_suggestions(self.proxy, &args))
             }
             "kick" => {
                 if !self.has_perm("sweep.command.kick", false) {

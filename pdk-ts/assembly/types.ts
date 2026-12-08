@@ -134,6 +134,7 @@ export enum EventKind {
   Disable = 17,
   ServerStatus = 18,
   PlayerCommand = 19,
+  AnticheatFlag = 20,
   Unknown = 255,
 }
 
@@ -179,6 +180,8 @@ export function eventKindToString(kind: EventKind): string {
       return "server_status";
     case EventKind.PlayerCommand:
       return "player_command";
+    case EventKind.AnticheatFlag:
+      return "anticheat_flag";
     default:
       return "unknown";
   }
@@ -205,6 +208,7 @@ export function parseEventKind(name: string): EventKind {
   if (name == "disable") return EventKind.Disable;
   if (name == "server_status") return EventKind.ServerStatus;
   if (name == "player_command") return EventKind.PlayerCommand;
+  if (name == "anticheat_flag") return EventKind.AnticheatFlag;
   return EventKind.Unknown;
 }
 
@@ -489,6 +493,12 @@ export class Event {
   online: bool = false;
   /** Backend player count for `server_status` events (added in 1.8). */
   players: i32 = 0;
+  /** Anti-cheat check name for `anticheat_flag` events (added in 1.9). */
+  check: string = "";
+  /** Per-check violation level for `anticheat_flag` events (added in 1.9). */
+  vl: i32 = 0;
+  /** Flag detail string for `anticheat_flag` events (added in 1.9). */
+  detail: string = "";
 
   private constructor(kind: EventKind, eventName: string, raw: JsonValue) {
     this.kind = kind;
@@ -591,6 +601,12 @@ export class Event {
         ev.server = val.getStringOr("server", "");
         ev.online = val.getBool("online", false);
         ev.players = val.getI32("players", 0);
+        break;
+      case EventKind.AnticheatFlag:
+        ev.check = val.getStringOr("check", "");
+        ev.vl = val.getI32("vl", 0);
+        ev.detail = val.getStringOr("detail", "");
+        ev.server = val.getStringOr("server", "");
         break;
       default:
         break;

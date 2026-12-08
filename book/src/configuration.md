@@ -154,6 +154,11 @@ setback = true
 kick_message = "&cKicked for unfair advantage (<check>)"
 vl_kick = 15
 vl_decay_secs = 60
+punish_commands = []
+punish_cooldown_secs = 30
+alert_cooldown_ms = 1000
+alert_format = "&8[&cAC&8] &e<player> &7flagged &c<check> &8(VL <vl><count>) &7<detail>"
+log_file = "logs/anticheat.log"
 ignore_bedrock = true
 bypass_permission = "sweep.anticheat.bypass"
 alert_permission = "sweep.anticheat.alerts"
@@ -293,16 +298,22 @@ Configures Bedrock player logins through Geyser with `auth-type: floodgate` (see
 
 ## `[anticheat]`
 
-Configures Sweep's integrated, lightweight proxy-level anti-cheat. Hot-reloadable with `/reload` or `SIGHUP`. When disabled (or for players holding `bypass_permission`, or Bedrock players when `ignore_bedrock = true`), packets stay on the zero-copy raw passthrough path.
+Configures Sweep's integrated, lightweight proxy-level anti-cheat (see [Anti-Cheat](./anticheat.md) for check details, per-check overrides, staff commands, and plugin hooks). Hot-reloadable with `/reload` or `SIGHUP`. When disabled (or for players holding `bypass_permission`, or Bedrock players when `ignore_bedrock = true`), packets stay on the zero-copy raw passthrough path.
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Enable proxy-level anti-cheat checks. |
-| `action` | `"alert"` | Action when a player reaches `vl_kick`: `"alert"` (log and notify staff only) or `"kick"` (disconnect with `kick_message`). |
-| `setback` | `true` | Rubberband players back to their last valid position via a synthesized `play_cb_position` packet and drop cheated movement packets on `fly`, `speed`, `clicktp`, `blink`, `timer`, `highjump`, `step`, and `spider` violations. |
-| `kick_message` | `"&cKicked for unfair advantage (<check>)"` | Disconnect message used when `action = "kick"`. Supports `&` color codes and `<check>`. |
-| `vl_kick` | `15` | Violation level threshold before kicking when `action = "kick"`. |
-| `vl_decay_secs` | `60` | Seconds between decaying 1 violation level (`0` disables decay). |
+| `action` | `"alert"` | Fallback punishment when `punish_commands` is empty and a check reaches `punish_vl`: `"alert"` (log and notify staff only) or `"kick"` (disconnect with `kick_message`). |
+| `setback` | `true` | Rubberband players back to their last valid position via a synthesized `play_cb_position` packet and drop cheated movement packets on movement violations. |
+| `kick_message` | `"&cKicked for unfair advantage (<check>)"` | Disconnect message used when `action = "kick"` and `punish_commands` is empty. Supports `&` color codes and `<check>`. |
+| `vl_kick` | `15` | Default per-check violation level threshold before punishing. |
+| `vl_decay_secs` | `60` | Seconds between decaying 1 violation level per check (`0` disables decay). |
+| `punish_commands` | `[]` | Proxy console command lines executed when a check crosses `punish_vl` (placeholders: `<player>`, `<uuid>`, `<check>`, `<vl>`, `<server>`). |
+| `punish_cooldown_secs` | `30` | Minimum seconds between punishments for the same player (`0` disables cooldown). |
+| `alert_cooldown_ms` | `1000` | Minimum milliseconds between alerts for the same player and check (`0` disables rate limit). Repeats are aggregated as `xN`. |
+| `alert_format` | `"&8[&cAC&8] &e<player> &7flagged &c<check> &8(VL <vl><count>) &7<detail>"` | Staff alert format string (placeholders: `<player>`, `<check>`, `<vl>`, `<detail>`, `<server>`, `<ping>`, `<count>`). |
+| `log_file` | `"logs/anticheat.log"` | JSON-lines flag log path relative to `sweep.toml` (`""` disables file logging). |
+| `checks.<check>` | unset | Per-check override table with optional `vl_alert` (default `1`), `vl_setback` (default `0`), `punish_vl` (default `vl_kick`), and `weight` (default `1.0`). |
 | `ignore_bedrock` | `true` | Skip checks for Bedrock (Floodgate) players to avoid Geyser false positives. |
 | `bypass_permission` | `"sweep.anticheat.bypass"` | Permission node that exempts a player from all anti-cheat checks. |
 | `alert_permission` | `"sweep.anticheat.alerts"` | Permission node required to receive in-game anti-cheat alert messages. |

@@ -850,3 +850,77 @@ export function permUserGroupRemove(
   if (server !== null) req.setString("server", server);
   return parseRemoved(hostCall(req));
 }
+
+// ---------------------------------------------------------------- added in 1.9
+
+/** Anti-cheat status snapshot returned by `anticheatInfo` (added in 1.9). */
+export class AnticheatInfo {
+  total: i32 = 0;
+  checks: Map<string, i32> = new Map<string, i32>();
+  exempt: bool = false;
+
+  static fromJson(val: JsonValue): AnticheatInfo | null {
+    if (!val.isObject()) return null;
+    const info = new AnticheatInfo();
+    info.total = val.getI32("total", 0);
+    info.exempt = val.getBool("exempt", false);
+    const checksVal = val.getObject("checks");
+    if (checksVal !== null) {
+      const map = checksVal.asMap();
+      const keys = map.keys();
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        info.checks.set(k, map.get(k).asI32(0));
+      }
+    }
+    return info;
+  }
+}
+
+/**
+ * Queries a player's anti-cheat violation levels and exemption status (added in 1.9).
+ * Returns `null` when the player is offline or on host error (inspect `lastError()`).
+ */
+export function anticheatInfo(playerName: string): AnticheatInfo | null {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "anticheat_info")
+    .setString("player", playerName);
+  const res = hostCall(req);
+  if (checkError(res) || res.isNull()) return null;
+  return AnticheatInfo.fromJson(res);
+}
+
+/**
+ * Temporarily exempts `playerName` from anti-cheat checks for `seconds` (or clears the
+ * exemption when `seconds <= 0`), optionally scoped to a single `check` (added in 1.9).
+ */
+export function anticheatExempt(
+  playerName: string,
+  seconds: u64 = 0,
+  check: string | null = null
+): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "anticheat_exempt")
+    .setString("player", playerName);
+  if (seconds > 0) req.setI64("seconds", <i64>seconds);
+  if (check !== null) req.setString("check", check);
+  return parseOk(hostCall(req));
+}
+
+/**
+ * Resets `playerName`'s anti-cheat violation levels (all checks when `check` is `null`,
+ * or a single check) (added in 1.9).
+ */
+export function anticheatReset(
+  playerName: string,
+  check: string | null = null
+): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "anticheat_reset")
+    .setString("player", playerName);
+  if (check !== null) req.setString("check", check);
+  return parseOk(hostCall(req));
+}

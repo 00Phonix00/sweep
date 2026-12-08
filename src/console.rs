@@ -37,6 +37,8 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             "kick <player> [reason]      disconnect a player".into(),
             "alert <message>             broadcast a message to all players".into(),
             "perm <...>                  manage permissions and groups".into(),
+            "ac <...>                    manage anti-cheat (info, top, reset, exempt, checks)"
+                .into(),
             "plugin <...>                list, load, reload, or unload plugins".into(),
             "plugins                     list loaded plugins".into(),
             "reload                      reload sweep.toml".into(),
@@ -51,8 +53,13 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
         "perm" => {
             let args: Vec<&str> = rest.split_whitespace().collect();
             let lines = admin::perm_command(&proxy.perms, &args).await;
+            proxy.bump_perm_epoch();
             proxy.mark_hud_dirty();
             Outcome::Lines(lines)
+        }
+        "ac" | "anticheat" => {
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            Outcome::Lines(crate::anticheat::staff::ac_command(proxy, &args, None))
         }
         "plugin" => {
             let args: Vec<&str> = rest.split_whitespace().collect();

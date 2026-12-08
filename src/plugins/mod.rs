@@ -1,5 +1,5 @@
 //! WebAssembly plugins, run with the wasmi interpreter.
-//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.8).
+//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.9).
 //!
 //! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] (or
 //! [`Plugins::dispatch_to`] for plugin-owned events such as timers) with an event and
@@ -9,7 +9,7 @@
 mod runtime;
 
 /// Plugin API version implemented by this host (ABI version 1).
-pub const API_VERSION: &str = "1.8";
+pub const API_VERSION: &str = "1.9";
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -204,6 +204,15 @@ pub enum Event {
         player: Value,
         command: String,
         args: Vec<String>,
+    },
+    /// Integrated anti-cheat violation flag (added in 1.9; cancellable).
+    #[serde(rename = "anticheat_flag")]
+    AnticheatFlag {
+        player: Value,
+        check: String,
+        vl: u32,
+        detail: String,
+        server: String,
     },
 }
 
@@ -828,6 +837,11 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
         },
         Event::PlayerCommand { .. } => EventMeta {
             name: "player_command",
+            command: None,
+            channel: None,
+        },
+        Event::AnticheatFlag { .. } => EventMeta {
+            name: "anticheat_flag",
             command: None,
             channel: None,
         },
@@ -2671,7 +2685,7 @@ mod tests {
 
     #[test]
     fn api_1_8_events_serialize_and_dispatch() {
-        assert_eq!(API_VERSION, "1.8");
+        assert_eq!(API_VERSION, "1.9");
         let host = FakeHost::default();
         let mut plugins = Plugins::none();
         let sub = echo_event_wat(
@@ -2779,5 +2793,44 @@ mod tests {
         assert!(plugins.permissions_allowed("p_yes"));
         assert!(!plugins.permissions_allowed("p_no"));
         assert!(!plugins.permissions_allowed("missing"));
+    }
+
+    #[test]
+    fn api_1_9_anticheat_flag_event_and_reserved_commands() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let sub = echo_event_wat(
+            r#"{"abi":1,"name":"ac_sub","version":"1.0","events":["anticheat_flag"],"commands":[{"name":"ac","description":"clashes"},{"name":"anticheat","description":"clashes"},{"name":"myac","description":"ok"}]}"#,
+        );
+        plugins.load_bytes("a.wasm", &sub, &host).unwrap();
+
+        let cmds = plugins.commands();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].name, "myac");
+
+        let _ = plugins.dispatch(
+            &Event::AnticheatFlag {
+                player: json!({"name": "Cheater"}),
+                check: "speed".into(),
+                vl: 4,
+                detail: "horiz=1.5".into(),
+                server: "lobby".into(),
+            },
+            &host,
+        );
+        assert_eq!(
+            host.recorded(),
+            vec![(
+                "ac_sub".to_string(),
+                json!({
+                    "event": "anticheat_flag",
+                    "player": {"name": "Cheater"},
+                    "check": "speed",
+                    "vl": 4,
+                    "detail": "horiz=1.5",
+                    "server": "lobby"
+                }),
+            )]
+        );
     }
 }

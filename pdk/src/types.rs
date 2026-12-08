@@ -92,6 +92,7 @@ pub enum EventKind {
     Disable,
     ServerStatus,
     PlayerCommand,
+    AnticheatFlag,
 }
 
 impl EventKind {
@@ -118,6 +119,7 @@ impl EventKind {
             EventKind::Disable => "disable",
             EventKind::ServerStatus => "server_status",
             EventKind::PlayerCommand => "player_command",
+            EventKind::AnticheatFlag => "anticheat_flag",
         }
     }
 }
@@ -457,6 +459,15 @@ pub enum Event {
         player: Player,
         command: String,
         args: Vec<String>,
+    },
+    /// Fired when Sweep's integrated anti-cheat flags a player (added in 1.9; cancellable).
+    #[serde(rename = "anticheat_flag")]
+    AnticheatFlag {
+        player: Player,
+        check: String,
+        vl: u32,
+        detail: String,
+        server: String,
     },
 }
 

@@ -17,6 +17,7 @@ Sweep injects permitted proxy commands into the client's command tree so they su
 | `/reload` | Reload `sweep.toml` (every setting except `bind`). | `sweep.command.reload` | Denied unless granted |
 | `/perm <...>` | Manage users, groups, and permission nodes. | `sweep.command.perm` | Denied unless granted |
 | `/plugin <list\|load\|reload\|unload> ...` | Manage plugins without restarting (see the console command below). | `sweep.command.plugin` | Denied unless granted |
+| `/ac <alerts\|info\|reset\|exempt\|top\|checks>` | Manage Sweep's integrated anti-cheat (alias `/anticheat`). | `sweep.command.anticheat` | Denied unless granted |
 | `/restart` | Restart Sweep without dropping 1.20.5+ clients (Unix only; Linux and macOS). | `sweep.command.restart` | Denied unless granted |
 
 Plugin commands check the `permission` field declared in the plugin's manifest (if any) and are denied unless granted.
@@ -34,6 +35,7 @@ Sweep reads commands from standard input while running. The console runs without
 | `kick <player> [reason]` | Disconnect a player with an optional reason. |
 | `alert <message>` | Broadcast a message to all players. |
 | `perm <...>` | Manage users, groups, and permissions. |
+| `ac <info\|reset\|exempt\|top\|checks>` | Inspect and manage Sweep's integrated anti-cheat (alias `anticheat`). |
 | `plugins` | List loaded plugins and their versions. |
 | `plugin list` | List plugins with version, file, enabled/disabled state and subscribed events. |
 | `plugin load <file.wasm>` | Load a new plugin file from `plugins_dir`. |

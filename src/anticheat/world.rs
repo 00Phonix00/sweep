@@ -1544,6 +1544,16 @@ mod tests {
 
         assert_eq!(table.lookup(STATE_AIR as u32), BlockClass::AIR);
         assert_eq!(table.lookup(STATE_STONE as u32), BlockClass::SOLID);
+        // Thin full-height blocks are partial (never full cubes for `phase`).
+        for state in [
+            5454u32, /* oak_door */
+            8099,    /* glass_pane */
+            7757,    /* iron_bars */
+        ] {
+            let class = table.lookup(state);
+            assert!(class.contains(BlockClass::SHORT), "{state}");
+            assert!(!class.is_solid_full(), "{state}");
+        }
         assert_eq!(table.lookup(STATE_WATER as u32), BlockClass::WATER);
         assert_eq!(
             table.lookup(STATE_OAK_STAIRS_WATERLOGGED as u32),

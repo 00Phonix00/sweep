@@ -241,6 +241,14 @@ SHORT_EXACT = {
     "ender_chest",
     "amethyst_cluster",
     "copper_golem_statue",
+    # Full-height but thin or partial collision shapes (never a full cube: `phase` skips them).
+    "iron_bars",
+    "glass_pane",
+    "chain",
+    "end_rod",
+    "lightning_rod",
+    "decorated_pot",
+    "pitcher_crop",
 }
 
 SHORT_SUFFIXES = (
@@ -255,6 +263,11 @@ SHORT_SUFFIXES = (
     "_chest",
     "_amethyst_bud",
     "_copper_golem_statue",
+    "_door",
+    "_pane",
+    "_bars",
+    "_chain",
+    "_lightning_rod",
 )
 
 
@@ -316,7 +329,7 @@ def _classify_base(name: str, props: dict[str, str]) -> int:
     if name.endswith("_slab"):
         return SHORT if props.get("type") == "bottom" else SOLID
 
-    # Other short / partial-height solid blocks.
+    # Other solid blocks whose collision shape is not a full cube (lower than a block, or thin).
     if (
         name in SHORT_EXACT
         or name.startswith("potted_")

@@ -5,7 +5,7 @@
 //! `timer`, `highjump`, `step`, `spider`, `reach`, `killaura`, `hitboxes`) with
 //! zero overhead when disabled, bypassed, or skipped for Bedrock players.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -18,11 +18,13 @@ pub mod entities;
 mod movement;
 pub mod packets;
 mod parse;
+pub mod staff;
 #[cfg(test)]
 mod tests;
 pub mod world;
 
 pub use parse::*;
+pub use staff::{AcLogEntry, AcLogger, AcSnapshot, AlertLimiter, RecentFlag};
 
 use combat::EntityTrack;
 
@@ -49,6 +51,8 @@ const MAX_TRACKED_ENTITIES: usize = 2048;
 const ENTITY_POS_HISTORY: usize = 32;
 const KILLAURA_WINDOW: Duration = Duration::from_millis(100);
 const MAX_RECENT_ATTACKS: usize = 32;
+const MAX_TRACKED_CHECKS: usize = 64;
+const MAX_EXEMPT_CHECKS: usize = 64;
 
 const DEFAULT_MOVEMENT_SPEED: f64 = 0.1;
 const DEFAULT_JUMP_STRENGTH: f64 = 0.42;
@@ -68,6 +72,59 @@ pub mod effect_id {
 
 /// Starting teleport ID for Sweep-synthesized anti-cheat setback packets.
 pub const SETBACK_TELEPORT_ID_BASE: i32 = 0x4000_0000;
+
+/// Canonical list of known anti-cheat check names (used for config override validation,
+/// `/ac checks`, `/ac exempt`, `/ac reset`, and plugin ops).
+/// Checks that only alert by default (see [`AntiCheatConfig::check_punish_vl`]).
+pub const ALERT_ONLY_CHECKS: &[&str] = &["aim"];
+
+pub const KNOWN_CHECKS: &[&str] = &[
+    "bad_packets",
+    "fly",
+    "nofall",
+    "speed",
+    "clicktp",
+    "blink",
+    "timer",
+    "highjump",
+    "step",
+    "spider",
+    "reach",
+    "killaura",
+    "hitboxes",
+    "velocity",
+    "autoclicker",
+    "noswing",
+    "multi_interact",
+    "badpackets_slot",
+    "badpackets_action",
+    "aim",
+    "inventory",
+    "invalid_interact",
+];
+
+/// Returns `true` if `name` is in [`KNOWN_CHECKS`].
+pub fn is_known_check(name: &str) -> bool {
+    KNOWN_CHECKS.contains(&name)
+}
+
+/// Default alert format string (matches the legacy `[AC]` format, with `<count>` for repeats).
+pub const DEFAULT_ALERT_FORMAT: &str =
+    "&8[&cAC&8] &e<player> &7flagged &c<check> &8(VL <vl><count>) &7<detail>";
+
+/// Per-check threshold and weight overrides (`[anticheat.checks.<check>]` in `sweep.toml`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckOverride {
+    /// Minimum per-check VL before staff alerts are sent (default `1`).
+    pub vl_alert: Option<u32>,
+    /// Minimum per-check VL before movement setbacks are sent (default `0` = always).
+    pub vl_setback: Option<u32>,
+    /// Per-check VL threshold that triggers punishment (default = top-level `vl_kick`).
+    pub punish_vl: Option<u32>,
+    /// Multiplier applied to `add_vl` for this check (float, default `1.0`).
+    pub weight: Option<f64>,
+}
 
 /// `[anticheat]` in `sweep.toml`.
 #[derive(Debug, Clone, Deserialize)]
@@ -147,6 +204,20 @@ pub struct AntiCheatConfig {
     pub noswing: bool,
     /// Detect attacking an entity while a non-inventory container screen is open.
     pub multi_interact: bool,
+    /// Proxy console commands executed when a check's VL reaches its `punish_vl`.
+    /// Supports `<player>`, `<uuid>`, `<check>`, `<vl>`, `<server>`.
+    /// When empty and `action = "kick"`, uses the built-in kick behaviour.
+    pub punish_commands: Vec<String>,
+    /// Minimum seconds between punishments for the same player (0 disables cooldown).
+    pub punish_cooldown_secs: u64,
+    /// Minimum milliseconds between staff alerts for the same player and check (0 disables rate limit).
+    pub alert_cooldown_ms: u64,
+    /// Configurable staff alert format string (`<player>`, `<check>`, `<vl>`, `<detail>`, `<server>`, `<ping>`, `<count>`).
+    pub alert_format: String,
+    /// Path to the JSON-lines anti-cheat flag log file (empty string disables file logging).
+    pub log_file: String,
+    /// Per-check overrides (`[anticheat.checks.<check>]`).
+    pub checks: BTreeMap<String, CheckOverride>,
 }
 
 impl Default for AntiCheatConfig {
@@ -189,6 +260,12 @@ impl Default for AntiCheatConfig {
             max_cps: 20,
             noswing: true,
             multi_interact: true,
+            punish_commands: Vec::new(),
+            punish_cooldown_secs: 30,
+            alert_cooldown_ms: 1000,
+            alert_format: DEFAULT_ALERT_FORMAT.into(),
+            log_file: "logs/anticheat.log".into(),
+            checks: BTreeMap::new(),
         }
     }
 }
@@ -219,6 +296,28 @@ impl AntiCheatConfig {
         if self.max_cps == 0 {
             bail!("anticheat.max_cps must be at least 1");
         }
+        for (idx, cmd) in self.punish_commands.iter().enumerate() {
+            if cmd.trim().is_empty() {
+                bail!("anticheat.punish_commands[{idx}] must not be empty");
+            }
+        }
+        for (name, ov) in &self.checks {
+            if !is_known_check(name) {
+                bail!(
+                    "unknown anticheat check override {:?} (known checks: {})",
+                    name,
+                    KNOWN_CHECKS.join(", ")
+                );
+            }
+            if ov.punish_vl == Some(0) {
+                bail!("anticheat.checks.{name}.punish_vl must be at least 1");
+            }
+            if let Some(w) = ov.weight
+                && (!w.is_finite() || w < 0.0)
+            {
+                bail!("anticheat.checks.{name}.weight must be a non-negative finite number");
+            }
+        }
         Ok(())
     }
 
@@ -228,6 +327,56 @@ impl AntiCheatConfig {
 
     pub fn should_kick_action(&self) -> bool {
         self.action == "kick"
+    }
+
+    /// Minimum per-check VL required before emitting a staff alert (default `1`).
+    pub fn check_vl_alert(&self, check: &str) -> u32 {
+        self.checks.get(check).and_then(|c| c.vl_alert).unwrap_or(1)
+    }
+
+    /// Minimum per-check VL required before issuing a movement setback (default `0` = always).
+    pub fn check_vl_setback(&self, check: &str) -> u32 {
+        self.checks
+            .get(check)
+            .and_then(|c| c.vl_setback)
+            .unwrap_or(0)
+    }
+
+    /// Per-check VL threshold that triggers punishment (default = top-level `vl_kick`).
+    ///
+    /// Heuristic checks listed in [`ALERT_ONLY_CHECKS`] never punish unless a `punish_vl` is set
+    /// for them explicitly: they can misfire for unusual but legit input (e.g. trackpads).
+    pub fn check_punish_vl(&self, check: &str) -> u32 {
+        match self.checks.get(check).and_then(|c| c.punish_vl) {
+            Some(vl) => vl,
+            None if ALERT_ONLY_CHECKS.contains(&check) => u32::MAX,
+            None => self.vl_kick,
+        }
+    }
+
+    /// VL multiplier for `check` (default `1.0`).
+    pub fn check_weight(&self, check: &str) -> f64 {
+        self.checks.get(check).and_then(|c| c.weight).unwrap_or(1.0)
+    }
+
+    /// Whether a known check is currently enabled in top-level config, if it has a toggle.
+    pub fn check_enabled(&self, check: &str) -> Option<bool> {
+        match check {
+            "bad_packets" => Some(self.bad_packets),
+            "fly" => Some(self.fly),
+            "nofall" => Some(self.nofall),
+            "speed" => Some(self.speed),
+            "clicktp" => Some(self.click_tp),
+            "blink" => Some(self.blink),
+            "timer" => Some(self.timer),
+            "highjump" => Some(self.high_jump),
+            "step" => Some(self.step),
+            "spider" => Some(self.spider),
+            "reach" => Some(self.reach),
+            "killaura" => Some(self.killaura),
+            "hitboxes" => Some(self.hitboxes),
+            _ => None,
+        }
     }
 }
 
@@ -242,13 +391,34 @@ pub struct Setback {
     pub teleport_id: i32,
 }
 
+/// Punishment action triggered when a check crosses its `punish_vl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViolationAction {
+    /// No punishment (alert-only, below `punish_vl`, already punished this crossing, or on cooldown).
+    None,
+    /// Legacy direct disconnect (`punish_commands` is empty and `action = "kick"`).
+    Kick,
+    /// Run `cfg.punish_commands` through the proxy console executor.
+    Commands,
+}
+
 /// A flagged anti-cheat violation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Violation {
     pub check: &'static str,
     pub detail: String,
+    /// Per-check violation level after this flag.
     pub vl: u32,
+    /// True when `action == ViolationAction::Kick` (kept for backward compatibility).
     pub should_kick: bool,
+    /// Punishment action triggered by this flag.
+    pub action: ViolationAction,
+    /// True when `vl >= check_vl_alert(check)` and the player is not exempt.
+    pub should_alert: bool,
+    /// True when the player had an active temporary exemption covering `check`.
+    pub exempt: bool,
+    /// Previous punishment timestamp before this flag (used to roll back if a plugin cancels).
+    pub prev_punish_at: Option<Instant>,
     pub setback: Option<Setback>,
 }
 
@@ -300,6 +470,13 @@ struct PendingVelocity {
     remaining_packets: u8,
     max_observed_dy: f64,
     created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct CheckVl {
+    vl: u32,
+    last_decay: Instant,
+    punished: bool,
 }
 
 /// Per-session anti-cheat state.
@@ -369,10 +546,14 @@ pub struct AntiCheatState {
     noswing_window: VecDeque<bool>,
     open_container_id: Option<i32>,
     container_attack_flagged: bool,
-    vl: u32,
-    last_vl_decay: Instant,
     packets: packets::PacketCheckState,
     aim: aim::AimState,
+    check_vls: HashMap<&'static str, CheckVl>,
+    last_tick: Instant,
+    last_punish_at: Option<Instant>,
+    exempt_all_until: Option<Instant>,
+    exempt_checks: HashMap<String, Instant>,
+    vl_dirty: bool,
 }
 
 impl Default for AntiCheatState {
@@ -449,10 +630,14 @@ impl AntiCheatState {
             noswing_window: VecDeque::new(),
             open_container_id: None,
             container_attack_flagged: false,
-            vl: 0,
-            last_vl_decay: now,
             packets: packets::PacketCheckState::new(),
             aim: aim::AimState::new(),
+            check_vls: HashMap::new(),
+            last_tick: now,
+            last_punish_at: None,
+            exempt_all_until: None,
+            exempt_checks: HashMap::new(),
+            vl_dirty: false,
         }
     }
 
@@ -460,8 +645,93 @@ impl AntiCheatState {
         self.entity_id
     }
 
+    /// Total violation level summed across all checks.
     pub fn vl(&self) -> u32 {
-        self.vl
+        self.check_vls
+            .values()
+            .fold(0u32, |acc, e| acc.saturating_add(e.vl))
+    }
+
+    /// Current violation level for a specific check.
+    pub fn check_vl(&self, check: &str) -> u32 {
+        self.check_vls.get(check).map_or(0, |e| e.vl)
+    }
+
+    /// Sorted map of all non-zero per-check violation levels with their last decay timestamps.
+    pub fn all_vls_with_decay(&self) -> BTreeMap<&'static str, (u32, Instant)> {
+        self.check_vls
+            .iter()
+            .filter(|(_, e)| e.vl > 0)
+            .map(|(&k, e)| (k, (e.vl, e.last_decay)))
+            .collect()
+    }
+
+    /// Returns `true` if VL changed since the last call, clearing the dirty flag.
+    pub fn take_vl_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.vl_dirty)
+    }
+
+    /// Clears VLs (and punishment-crossing state) for a single check or all checks.
+    pub fn reset_vl(&mut self, check: Option<&str>) {
+        match check {
+            Some(name) => {
+                if self.check_vls.remove(name).is_some() {
+                    self.vl_dirty = true;
+                }
+            }
+            None => {
+                if !self.check_vls.is_empty() {
+                    self.check_vls.clear();
+                    self.vl_dirty = true;
+                }
+                self.last_punish_at = None;
+            }
+        }
+    }
+
+    /// Sets or clears a temporary exemption (global when `check` is `None`, or for a single check).
+    pub fn set_exempt(&mut self, check: Option<&str>, until: Option<Instant>) {
+        match check {
+            None => {
+                self.exempt_all_until = until;
+                if until.is_none() {
+                    self.exempt_checks.clear();
+                }
+            }
+            Some(name) => match until {
+                Some(deadline) => {
+                    if self.exempt_checks.contains_key(name)
+                        || self.exempt_checks.len() < MAX_EXEMPT_CHECKS
+                    {
+                        self.exempt_checks.insert(name.to_string(), deadline);
+                    }
+                }
+                None => {
+                    self.exempt_checks.remove(name);
+                }
+            },
+        }
+    }
+
+    /// Returns `true` if `check` is covered by an active temporary exemption at `now`.
+    pub fn is_exempt(&self, check: &str, now: Instant) -> bool {
+        if self.exempt_all_until.is_some_and(|t| now < t) {
+            return true;
+        }
+        self.exempt_checks.get(check).is_some_and(|&t| now < t)
+    }
+
+    /// Undoes the punishment-crossing marker if a plugin cancelled the triggering flag.
+    pub fn undo_punish(&mut self, check: &str, prev_punish_at: Option<Instant>) {
+        if let Some(entry) = self.check_vls.get_mut(check) {
+            entry.punished = false;
+        }
+        self.last_punish_at = prev_punish_at;
+    }
+
+    /// Returns the timestamp of the last triggered punishment (used for rollback on cancel).
+    pub fn last_punish_at(&self) -> Option<Instant> {
+        self.last_punish_at
     }
 
     /// Resets transient movement tracking and grants join/switch grace.
@@ -1052,23 +1322,42 @@ impl AntiCheatState {
     }
 
     fn decay_vl(&mut self, cfg: &AntiCheatConfig, now: Instant) {
-        if self.vl == 0 {
-            self.last_vl_decay = now;
+        self.last_tick = now;
+        if self.exempt_all_until.is_some_and(|t| now >= t) {
+            self.exempt_all_until = None;
+        }
+        if !self.exempt_checks.is_empty() {
+            self.exempt_checks.retain(|_, &mut t| now < t);
+        }
+        if self.check_vls.is_empty() || cfg.vl_decay_secs == 0 {
             return;
         }
-        if cfg.vl_decay_secs == 0 {
-            return;
-        }
-        let elapsed = now.saturating_duration_since(self.last_vl_decay).as_secs();
-        let steps = elapsed / cfg.vl_decay_secs;
-        if steps > 0 {
-            let dec = steps.min(u64::from(u32::MAX)) as u32;
-            self.vl = self.vl.saturating_sub(dec);
-            if self.vl == 0 {
-                self.last_vl_decay = now;
-            } else {
-                self.last_vl_decay += Duration::from_secs(steps * cfg.vl_decay_secs);
+        let mut changed = false;
+        for (&check, entry) in self.check_vls.iter_mut() {
+            if entry.vl == 0 {
+                entry.last_decay = now;
+                entry.punished = false;
+                continue;
             }
+            let elapsed = now.saturating_duration_since(entry.last_decay).as_secs();
+            let steps = elapsed / cfg.vl_decay_secs;
+            if steps > 0 {
+                let dec = steps.min(u64::from(u32::MAX)) as u32;
+                entry.vl = entry.vl.saturating_sub(dec);
+                changed = true;
+                if entry.vl == 0 {
+                    entry.last_decay = now;
+                } else {
+                    entry.last_decay += Duration::from_secs(steps * cfg.vl_decay_secs);
+                }
+                if entry.vl < cfg.check_punish_vl(check) {
+                    entry.punished = false;
+                }
+            }
+        }
+        if changed {
+            self.check_vls.retain(|_, e| e.vl > 0);
+            self.vl_dirty = true;
         }
     }
 
@@ -1079,13 +1368,80 @@ impl AntiCheatState {
         detail: String,
         add_vl: u32,
     ) -> Violation {
-        self.vl = self.vl.saturating_add(add_vl);
-        let should_kick = cfg.should_kick_action() && self.vl >= cfg.vl_kick;
+        let now = self.last_tick;
+        let prev_punish_at = self.last_punish_at;
+        if self.is_exempt(check, now) {
+            let current = self.check_vl(check);
+            return Violation {
+                check,
+                detail,
+                vl: current,
+                should_kick: false,
+                action: ViolationAction::None,
+                should_alert: false,
+                exempt: true,
+                prev_punish_at,
+                setback: None,
+            };
+        }
+
+        let weight = cfg.check_weight(check);
+        let weighted_add = if (weight - 1.0).abs() <= f64::EPSILON {
+            add_vl
+        } else if weight <= 0.0 || add_vl == 0 {
+            0
+        } else {
+            let scaled = (f64::from(add_vl) * weight).round();
+            scaled.clamp(0.0, f64::from(u32::MAX)) as u32
+        };
+
+        let punish_vl = cfg.check_punish_vl(check);
+        let has_commands = !cfg.punish_commands.is_empty();
+        let wants_punish = has_commands || cfg.should_kick_action();
+        let on_cooldown = cfg.punish_cooldown_secs > 0
+            && self.last_punish_at.is_some_and(|t| {
+                now.saturating_duration_since(t) < Duration::from_secs(cfg.punish_cooldown_secs)
+            });
+
+        let (check_vl, action) = if self.check_vls.contains_key(check)
+            || self.check_vls.len() < MAX_TRACKED_CHECKS
+        {
+            let entry = self.check_vls.entry(check).or_insert_with(|| CheckVl {
+                vl: 0,
+                last_decay: now,
+                punished: false,
+            });
+            entry.vl = entry.vl.saturating_add(weighted_add);
+            if weighted_add > 0 {
+                self.vl_dirty = true;
+            }
+            let act = if wants_punish && entry.vl >= punish_vl && !entry.punished && !on_cooldown {
+                entry.punished = true;
+                self.last_punish_at = Some(now);
+                if has_commands {
+                    ViolationAction::Commands
+                } else {
+                    ViolationAction::Kick
+                }
+            } else {
+                ViolationAction::None
+            };
+            (entry.vl, act)
+        } else {
+            (weighted_add, ViolationAction::None)
+        };
+
+        let should_kick = action == ViolationAction::Kick;
+        let should_alert = check_vl >= cfg.check_vl_alert(check);
         Violation {
             check,
             detail,
-            vl: self.vl,
+            vl: check_vl,
             should_kick,
+            action,
+            should_alert,
+            exempt: false,
+            prev_punish_at,
             setback: None,
         }
     }
@@ -1099,7 +1455,9 @@ impl AntiCheatState {
     ) -> Violation {
         let mut v = self.flag(cfg, check, detail, add_vl);
         if cfg.setback
+            && !v.exempt
             && !v.should_kick
+            && v.vl >= cfg.check_vl_setback(check)
             && matches!(
                 check,
                 "fly" | "speed" | "clicktp" | "blink" | "timer" | "highjump" | "step" | "spider"

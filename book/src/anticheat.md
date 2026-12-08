@@ -1,0 +1,174 @@
+# Anti-Cheat
+
+Sweep includes an integrated, lightweight proxy-level anti-cheat that inspects Play-phase packets to catch blatant movement, combat, and protocol cheats before they reach your backend servers.
+
+When `[anticheat] enabled = false`, or when a player holds `bypass_permission`, is in limbo, or is a Bedrock player with `ignore_bedrock = true`, Sweep keeps the connection on the zero-copy raw passthrough path with no per-packet parsing or allocation overhead. The `bypass_permission` lookup is cached per session for 5 seconds and invalidated immediately when permissions change through Sweep.
+
+## Enabling and Basic Configuration
+
+Add or edit `[anticheat]` in `sweep.toml` (hot-reloadable with `/reload` or `SIGHUP`):
+
+```toml
+[anticheat]
+enabled = true
+action = "alert"
+setback = true
+kick_message = "&cKicked for unfair advantage (<check>)"
+vl_kick = 15
+vl_decay_secs = 60
+punish_commands = []
+punish_cooldown_secs = 30
+alert_cooldown_ms = 1000
+alert_format = "&8[&cAC&8] &e<player> &7flagged &c<check> &8(VL <vl><count>) &7<detail>"
+log_file = "logs/anticheat.log"
+ignore_bedrock = true
+bypass_permission = "sweep.anticheat.bypass"
+alert_permission = "sweep.anticheat.alerts"
+```
+
+## Checks Reference
+
+Sweep tracks violation levels **per check** (alongside a total VL across all checks). Below are all known checks, what they detect, and false-positive notes.
+
+### Movement Checks
+
+| Check | What it detects | Notes and False-Positive Guidance |
+| --- | --- | --- |
+| `bad_packets` | Impossible pitch (`|pitch| > 90`), `NaN`/infinite coordinates or rotations, and out-of-bounds coordinates (`> 3e7`). | Always active (even during grace). Cannot false-positive on unmodified vanilla clients. |
+| `fly` | Vertical gravity prediction violations, stationary mid-air hovering, slow-glide bobbing, and ground-spoofed vertical climbs. | Creative/spectator mode, `allow_flying` abilities, server teleports, and knockback velocity are exempt. Custom backend flight plugins that do not set `allow_flying` should grant temporary exemptions via `/ac exempt` or the plugin API. |
+| `nofall` | Spoofed `on_ground = true` while falling, including off-`1/64`-grid ground spoofing. | Single steep landings onto valid `1/64`-aligned blocks pass. Custom client-side block collision mods can trigger groundspoof; lower `weight` or disable `nofall` on heavily modded backends. |
+| `speed` | Single-tick horizontal spikes (`> max_horizontal_speed`), sustained high speed, and mid-air horizontal air-drag violations (`bhop`/`strafe`). | Raise `max_horizontal_speed` (default `0.95`) or adjust `[anticheat.checks.speed]` if your backends give high Speed potions, Soul Speed, Depth Strider, or ice boat highways. |
+| `clicktp` | Single-tick 3D teleports exceeding `max_teleport_distance` (default `4.0` blocks) without a server teleport packet. | Protected by server teleport and velocity grace windows. |
+| `blink` | Withholding movement packets (`>= 600ms` silence) followed by a rapid burst covering `> 3` blocks. | Severe client lag spikes followed by TCP flush can occasionally resemble Blink; keep `vl_kick` / `punish_vl` above a single flag. |
+| `timer` | Game-clock acceleration (`> 1.0x` tick rate) and Blink packet flushes using a 50ms balance clock with drift clamping. | Brief symmetric network jitter is absorbed by the balance window. |
+| `highjump` | Impossible takeoff velocity (`dy > 0.65`) or mid-air height exceeding Jump Boost II (`> 2.65` blocks above takeoff). | Custom jump pads or Jump Boost III+ without a velocity packet may trigger; exempt or raise `vl_alert`/`punish_vl` on minigame servers with custom launch pads. |
+| `step` | Instant ground-to-ground vertical steps exceeding vanilla `0.62` blocks. | Vanilla slabs (`0.5`) and full step height (`0.6`) pass. |
+| `spider` | Sustained straight-up wall climbs faster than vanilla ladders/vines (`0.1176` b/tick). | Exempt during flight abilities and grace. |
+| `velocity` | Anti-knockback (ignoring or severely reducing server-applied `entity_velocity` knockback). | High latency or immediately colliding with a wall/cobweb can reduce observed knockback; tune `weight` or `punish_vl` conservatively on high-ping networks. |
+
+### Combat Checks
+
+| Check | What it detects | Notes and False-Positive Guidance |
+| --- | --- | --- |
+| `reach` | Melee attacks exceeding `max_reach` blocks (default `3.4`) across lag-compensated entity position history. | Creative mode is exempt. Keep `max_reach` above `3.0` (`3.3`–`3.5`) to account for latency and entity interpolation. |
+| `killaura` | Multi-target aura (`>= 3` distinct entities attacked within `100ms`) and back-attacks aimed away from the target. | Uses entity position history to tolerate fast strafing. |
+| `hitboxes` | Melee attacks whose look ray misses the target's generously expanded hitbox across recent positions. | Expanded bounds absorb normal client/server desync. |
+| `autoclicker` | Abnormally high click rates (CPS) or robotic click-interval consistency. | Legitimate jitter/butterfly/drag clicking can produce high CPS on PvP servers; prefer alerting first or tuning `[anticheat.checks.autoclicker]`. |
+| `noswing` | Attacking entities without sending the corresponding arm-swing (`swing_arm`) packet. | Always sent by unmodified vanilla clients on melee attacks. |
+| `aim` | Rotation heuristics (snaps, impossible GCD/pitch patterns, or robotic aim smoothing). | High DPI mice or touchpad/controller input can produce unusual deltas, so `aim` only alerts by default: it never punishes unless you set `[anticheat.checks.aim] punish_vl`. |
+
+### Protocol, Interaction, and Inventory Checks
+
+| Check | What it detects | Notes and False-Positive Guidance |
+| --- | --- | --- |
+| `multi_interact` | Attacking or interacting while a container/inventory window is open. | Should never occur on unmodified vanilla clients. |
+| `badpackets_slot` | Invalid held hotbar slot indices (outside `0..=8`) or duplicate redundant slot selections. | Protocol-level check; zero false positives on vanilla clients. |
+| `badpackets_action` | Invalid or impossible `entity_action` packets (e.g., out-of-range action IDs or conflicting states). | Protocol-level check. |
+| `inventory` | Clicking container/inventory slots while actively moving or sprinting (`InvMove`). | Brief residual movement on the tick an inventory opens is tolerated; sustained movement while clicking flags. |
+| `invalid_interact` | Interacting with self (`entity_id == player_entity_id`) or impossible/invalid entity targets. | Protocol-level check; cannot happen on unmodified vanilla clients. |
+
+## Violation Model and Per-Check Overrides
+
+Each check maintains its own violation level (VL) and decays independently by `1` every `vl_decay_secs` seconds (`0` disables decay). A player's total VL is the sum of all active per-check VLs.
+
+You can override thresholds and VL weights for any known check using `[anticheat.checks.<check>]`:
+
+```toml
+[anticheat.checks.speed]
+vl_alert = 2      # Minimum check VL before alerts are sent (default: 1)
+vl_setback = 2    # Minimum check VL before rubberband setbacks apply (default: 0 = always)
+punish_vl = 20    # Check VL that triggers punishment (default: top-level vl_kick; aim: never)
+weight = 1.0      # Multiplier applied to each flag's VL increment (default: 1.0)
+
+[anticheat.checks.bad_packets]
+punish_vl = 5
+weight = 1.0
+```
+
+Unknown check names under `[anticheat.checks.*]` are rejected on startup and `/reload` so typos are caught immediately.
+
+## Punishments
+
+Sweep supports two punishment modes when a check's VL reaches its `punish_vl` (or top-level `vl_kick`):
+
+1. **Built-in kick (compatible default):** Leave `punish_commands = []` and set `action = "kick"`. Sweep disconnects the player with `kick_message` (supporting `&` color codes and `<check>`). Set `action = "alert"` with `punish_commands = []` for alert-only mode.
+2. **Custom proxy console commands:** Populate `punish_commands` with one or more proxy console commands. Each command runs through the exact same executor as the Sweep console (supporting built-in commands like `kick`, `send`, `alert`, `perm`, `ac`, and any registered plugin command).
+
+Available placeholders in `punish_commands`: `<player>`, `<uuid>`, `<check>`, `<vl>`, `<server>`.
+
+Examples:
+
+```toml
+# Kick with a custom reason:
+punish_commands = [
+  "kick <player> &cUnfair advantage (<check>, VL <vl>)"
+]
+
+# Notify staff, move to limbo, or call a ban plugin command:
+punish_commands = [
+  "send <player> limbo",
+  "ban <player> 1d Automated anti-cheat (<check>)"
+]
+punish_cooldown_secs = 30
+```
+
+Punishment safeguards:
+- **Once per crossing:** A check triggers punishment at most once when crossing `punish_vl`. It will not trigger again for that check until the check's VL decays below `punish_vl` (or is reset with `/ac reset`).
+- **Per-player cooldown:** `punish_cooldown_secs` (default `30`, `0` disables) prevents firing multiple punishments for the same player within the cooldown window.
+
+## Staff Alerts
+
+Staff members holding `alert_permission` (`sweep.anticheat.alerts`) receive in-game alerts by default:
+
+- **Rate-limiting and aggregation:** At most one alert is sent per player and check within `alert_cooldown_ms` (default `1000` ms). Repeated flags during the cooldown are counted and displayed on the next alert as `x5`.
+- **Configurable format:** `alert_format` supports `&` / `&#RRGGBB` colors and placeholders `<player>`, `<check>`, `<vl>`, `<detail>`, `<server>`, `<ping>`, and `<count>` (empty when there were no suppressed repeats, ` xN` otherwise).
+- **Interactive hover and click:** Hovering an alert displays the flag detail, server, ping, and client brand/version (if known). Clicking the alert runs `/server <server>` to jump to the player's server.
+- **Session toggle:** Staff can mute or unmute alerts for their current session with `/ac alerts`.
+
+## Staff Command (`/ac`)
+
+Command `/ac` (alias `/anticheat`) works both in-game (requiring `sweep.command.anticheat`) and from the proxy console, with tab completion for subcommands, online players, and check names:
+
+| Subcommand | Description |
+| --- | --- |
+| `/ac alerts` | Toggle in-game anti-cheat alerts on/off for your session (in-game only). |
+| `/ac info <player>` | Show per-check VLs, total VL, last 5 flags with age, ping, protocol/brand, Bedrock status, and active exemptions. |
+| `/ac reset <player> [check]` | Reset all VLs (or a single check's VL) for an online player. |
+| `/ac exempt <player> <seconds\|off> [check]` | Grant or clear an in-memory temporary exemption for a player (all checks or one check). |
+| `/ac top` | List online players sorted by total VL. |
+| `/ac checks` | List all checks, their enabled status, and effective alert/setback/punish/weight settings. |
+
+Use the global `/reload` command (or `SIGHUP`) to reload `[anticheat]` settings from `sweep.toml`.
+
+## Permissions
+
+| Permission | Description | Default |
+| --- | --- | --- |
+| `sweep.anticheat.bypass` | Bypass all anti-cheat checks (configurable via `bypass_permission`). | Denied unless granted |
+| `sweep.anticheat.alerts` | Receive in-game anti-cheat alerts (configurable via `alert_permission`). | Denied unless granted |
+| `sweep.command.anticheat` | Use `/ac` and `/anticheat` in-game. | Denied unless granted |
+
+## JSON-Lines Log File and Metrics
+
+Every non-exempt, non-cancelled flag is appended as a JSON line to `log_file` (default `"logs/anticheat.log"`, resolved relative to `sweep.toml`; set `log_file = ""` to disable). Parent directories are created automatically.
+
+Writes happen on a background task fed by a bounded channel (`1024` entries) so disk I/O never blocks player sessions. If the channel fills up, excess records are dropped and counted.
+
+Example log line:
+
+```json
+{"time":"2026-12-08T18:30:05.142Z","uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Steve","server":"survival","check":"speed","vl":4,"detail":"horiz=1.50 max=0.95","ping":32}
+```
+
+When `[metrics]` is enabled, Sweep exports:
+- `sweep_anticheat_flags_total{check="<check>"}` — total flags per check.
+- `sweep_anticheat_punishments_total{check="<check>"}` — total punishments triggered per check.
+- `sweep_anticheat_log_dropped_total` — total JSONL log entries dropped due to a full queue.
+
+## Plugin Integration (API 1.9)
+
+WebAssembly plugins targeting API **1.9** can:
+- Subscribe to the `anticheat_flag` event (`player`, `check`, `vl`, `detail`, `server`) and optionally return `{"cancel": true}` to suppress alerts, logging, setbacks, and punishments for custom mechanics.
+- Query and control anti-cheat state via the `anticheat_info`, `anticheat_exempt`, and `anticheat_reset` host operations.
+
+See [Plugin ABI (v1)](./plugins-abi.md) for the exact wire format and PDK helpers.

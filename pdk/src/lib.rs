@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.8) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.9) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -46,12 +46,13 @@ pub use abi::{
 };
 pub use base64::{decode as base64_decode, encode as base64_encode};
 pub use host::{
-    ClickAction, ClickEvent, HoverContent, HttpRequest, MessageFilter, ProxyInfo, TextComponent,
-    broadcast, broadcast_component, cancel, config, console, data_delete, data_get, data_keys,
-    data_set, has_permission, http, kick, log_debug, log_error, log_info, log_warn, login_decision,
-    message, message_component, message_component_with, message_permission, message_server,
-    message_with, perm_user_group_add, perm_user_group_remove, perm_user_set, perm_user_unset,
-    player, players, plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
+    AnticheatInfo, ClickAction, ClickEvent, HoverContent, HttpRequest, MessageFilter, ProxyInfo,
+    TextComponent, anticheat_exempt, anticheat_info, anticheat_reset, broadcast,
+    broadcast_component, cancel, config, console, data_delete, data_get, data_keys, data_set,
+    has_permission, http, kick, log_debug, log_error, log_info, log_warn, login_decision, message,
+    message_component, message_component_with, message_permission, message_server, message_with,
+    perm_user_group_add, perm_user_group_remove, perm_user_set, perm_user_unset, player, players,
+    plugin_message, proxy_info, schedule_after, schedule_after_ms, schedule_every,
     schedule_every_ms, send, servers, time_ms, transfer,
 };
 pub use hud::{
@@ -867,7 +868,7 @@ mod tests {
 
     #[test]
     fn api_v1_8_manifest_and_events() {
-        assert_eq!(API_VERSION, "1.8");
+        assert_eq!(API_VERSION, "1.9");
 
         let manifest = Manifest::new("admin", "0.1.0")
             .events([
@@ -954,6 +955,53 @@ mod tests {
                 assert_eq!(player.name, "Notch");
                 assert_eq!(command, "msg");
                 assert_eq!(args, vec!["Alex", "hello"]);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_v1_9_anticheat_flag_manifest_and_event() {
+        let manifest = Manifest::new("ac-bridge", "0.1.0").event(EventKind::AnticheatFlag);
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap(),
+            json!({
+                "abi": 1,
+                "name": "ac-bridge",
+                "version": "0.1.0",
+                "events": ["anticheat_flag"],
+                "commands": []
+            })
+        );
+
+        let ev: Event = serde_json::from_value(json!({
+            "event": "anticheat_flag",
+            "player": {
+                "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+                "name": "Notch",
+                "ip": "203.0.113.7",
+                "server": "lobby",
+                "protocol": 774
+            },
+            "check": "speed",
+            "vl": 4,
+            "detail": "horiz=1.50 max=0.95",
+            "server": "lobby"
+        }))
+        .expect("deserialize anticheat_flag");
+        match ev {
+            Event::AnticheatFlag {
+                player,
+                check,
+                vl,
+                detail,
+                server,
+            } => {
+                assert_eq!(player.name, "Notch");
+                assert_eq!(check, "speed");
+                assert_eq!(vl, 4);
+                assert_eq!(detail, "horiz=1.50 max=0.95");
+                assert_eq!(server, "lobby");
             }
             other => panic!("unexpected event: {other:?}"),
         }

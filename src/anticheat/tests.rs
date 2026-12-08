@@ -2058,12 +2058,12 @@ fn bypass_fixes_teleport_confirm_spam_and_unconfirmed_expiry() {
         TeleportConfirmResult::AcceptBackend
     );
     t3 += Duration::from_millis(50);
-    assert_eq!(
-        ac3.check_move(&cfg, pos_move(59.0, 64.0, 50.0, true), t3)
-            .expect("late confirm of expired teleport must not grant grace")
-            .check,
-        "speed"
-    );
+    // Still checked (no grace). After the setback above this is caught as speed or clicktp.
+    let check = ac3
+        .check_move(&cfg, pos_move(59.0, 64.0, 50.0, true), t3)
+        .expect("late confirm of expired teleport must not grant grace")
+        .check;
+    assert!(matches!(check, "speed" | "clicktp"), "{check}");
 }
 
 #[test]
@@ -2591,4 +2591,19 @@ fn parsers_per_protocol_layout_764_766_768_773_775() {
         parse_cb_entity_velocity(&[42, 0x05, 0x00], p::V1_21_9),
         None
     );
+}
+
+#[test]
+fn aim_is_alert_only_unless_punish_vl_is_set() {
+    let mut cfg = AntiCheatConfig::default();
+    assert_eq!(cfg.check_punish_vl("aim"), u32::MAX);
+    assert_eq!(cfg.check_punish_vl("speed"), cfg.vl_kick);
+    cfg.checks.insert(
+        "aim".into(),
+        CheckOverride {
+            punish_vl: Some(40),
+            ..Default::default()
+        },
+    );
+    assert_eq!(cfg.check_punish_vl("aim"), 40);
 }

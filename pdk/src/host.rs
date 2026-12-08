@@ -969,6 +969,83 @@ pub fn perm_user_group_remove(
     parse_removed(val)
 }
 
+// ---------------------------------------------------------------- added in 1.9
+
+/// Anti-cheat status snapshot returned by [`anticheat_info`] (added in 1.9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct AnticheatInfo {
+    /// Total violation level across all checks.
+    pub total: u32,
+    /// Non-zero per-check violation levels.
+    #[serde(default)]
+    pub checks: BTreeMap<String, u32>,
+    /// Whether the player is currently exempt (via bypass permission or temporary exemption).
+    pub exempt: bool,
+}
+
+fn anticheat_info_request(player: &str) -> Value {
+    json!({
+        "op": "anticheat_info",
+        "player": player,
+    })
+}
+
+fn parse_anticheat_info(val: Value) -> Result<Option<AnticheatInfo>, Error> {
+    check_host_error(&val)?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(val)?))
+}
+
+fn anticheat_exempt_request(player: &str, seconds: Option<u64>, check: Option<&str>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("op".into(), json!("anticheat_exempt"));
+    obj.insert("player".into(), json!(player));
+    if let Some(secs) = seconds {
+        obj.insert("seconds".into(), json!(secs));
+    }
+    if let Some(c) = check {
+        obj.insert("check".into(), json!(c));
+    }
+    Value::Object(obj)
+}
+
+fn anticheat_reset_request(player: &str, check: Option<&str>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("op".into(), json!("anticheat_reset"));
+    obj.insert("player".into(), json!(player));
+    if let Some(c) = check {
+        obj.insert("check".into(), json!(c));
+    }
+    Value::Object(obj)
+}
+
+/// Queries a player's anti-cheat violation levels and exemption status (added in 1.9).
+///
+/// Returns `Ok(None)` when the player is offline.
+pub fn anticheat_info(player: &str) -> Result<Option<AnticheatInfo>, Error> {
+    parse_anticheat_info(host_call(&anticheat_info_request(player))?)
+}
+
+/// Temporarily exempts `player` from anti-cheat checks for `seconds` (or clears exemption when
+/// `seconds` is `None` or `Some(0)`), optionally scoped to a single `check` (added in 1.9).
+pub fn anticheat_exempt(
+    player: &str,
+    seconds: Option<u64>,
+    check: Option<&str>,
+) -> Result<bool, Error> {
+    parse_ok(host_call(&anticheat_exempt_request(
+        player, seconds, check,
+    ))?)
+}
+
+/// Resets `player`'s anti-cheat violation levels (all checks when `check` is `None`, or a
+/// single check) (added in 1.9).
+pub fn anticheat_reset(player: &str, check: Option<&str>) -> Result<bool, Error> {
+    parse_ok(host_call(&anticheat_reset_request(player, check))?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1350,5 +1427,61 @@ mod tests {
             parse_removed(json!({ "error": "permissions not declared" })),
             Err(Error::Host(msg)) if msg == "permissions not declared"
         ));
+    }
+
+    #[test]
+    fn v1_9_anticheat_requests_and_responses() {
+        assert_eq!(
+            anticheat_info_request("Notch"),
+            json!({ "op": "anticheat_info", "player": "Notch" })
+        );
+        let parsed = parse_anticheat_info(json!({
+            "total": 7,
+            "checks": { "speed": 4, "fly": 3 },
+            "exempt": false
+        }))
+        .expect("parse anticheat_info")
+        .expect("some info");
+        assert_eq!(parsed.total, 7);
+        assert_eq!(parsed.checks.get("speed"), Some(&4));
+        assert_eq!(parsed.checks.get("fly"), Some(&3));
+        assert!(!parsed.exempt);
+        assert_eq!(parse_anticheat_info(Value::Null).unwrap(), None);
+        assert!(matches!(
+            parse_anticheat_info(json!({ "error": "missing player" })),
+            Err(Error::Host(msg)) if msg == "missing player"
+        ));
+
+        assert_eq!(
+            anticheat_exempt_request("Notch", Some(30), Some("fly")),
+            json!({
+                "op": "anticheat_exempt",
+                "player": "Notch",
+                "seconds": 30,
+                "check": "fly"
+            })
+        );
+        assert_eq!(
+            anticheat_exempt_request("Notch", None, None),
+            json!({
+                "op": "anticheat_exempt",
+                "player": "Notch"
+            })
+        );
+        assert_eq!(
+            anticheat_reset_request("Notch", None),
+            json!({
+                "op": "anticheat_reset",
+                "player": "Notch"
+            })
+        );
+        assert_eq!(
+            anticheat_reset_request("Notch", Some("speed")),
+            json!({
+                "op": "anticheat_reset",
+                "player": "Notch",
+                "check": "speed"
+            })
+        );
     }
 }

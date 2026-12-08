@@ -12,8 +12,8 @@ For TypeScript (via [AssemblyScript](https://www.assemblyscript.org/)), there is
 plugin kit, `@sweep/pdk` (in `pdk-ts/`), providing typed events, responses, and host
 helpers for this ABI.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.8**).
-All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6**, **1.7** or **1.8** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.9**).
+All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6**, **1.7**, **1.8** or **1.9** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -152,6 +152,7 @@ file names and the **first** one that sets a field wins.
 | `disable` *(added in 1.8)* | `reason`: `"unload"`, `"reload"` or `"shutdown"` | none |
 | `server_status` *(added in 1.8)* | `server`, `online` (boolean), `players` (number) | none |
 | `player_command` *(added in 1.8)* | `player`, `command` (lowercased, without leading `/`), `args` (array of strings) | `{"cancel": true}` or `{"cancel": "message"}` stops forwarding the command to the backend. |
+| `anticheat_flag` *(added in 1.9)* | `player`, `check` (string), `vl` (number, per-check VL), `detail` (string), `server` (string) | `{"cancel": true}` suppresses the staff alert, punishment, and action for this flag. |
 
 Notes on events:
 
@@ -189,6 +190,10 @@ Notes on events:
   `{"cancel": "message"}` drops it and sends that message (`&` / `&#RRGGBB` codes) to the
   player. Proxy built-in commands and registered plugin commands do not fire
   `player_command`.
+- `anticheat_flag` *(added in 1.9)* fires when Sweep's integrated anti-cheat flags a
+  non-exempt player. Returning `{"cancel": true}` suppresses alerts, logging, setbacks,
+  and punishments for that flag (useful when a plugin implements custom movement abilities
+  or minigame mechanics). See [Anticheat](#anticheat-added-in-19).
 - `npc_click` *(added in 1.6)* is sent only to the plugin that owns the NPC, provided it
   lists `"npc_click"` in `events`. Right clicks fire once per click (main hand only), and
   clicks on proxy NPCs are never forwarded to the backend.
@@ -240,6 +245,9 @@ Every request has an `"op"` field.
 | `{"op": "npc_list"}` *(added in 1.6)* | array of NPC objects owned by this plugin. |
 | `{"op": "player_position", "player": "Notch"}` *(added in 1.6)* | `{"server": "lobby", "world": "minecraft:overworld", "x": ..., "y": ..., "z": ..., "yaw": ..., "pitch": ...}` or `null` (offline, not in play, or position not known yet). |
 | `{"op": "transfer", "player": "Notch", "host": "play.other.net", "port": 25565}` *(added in 1.7)* | `{"ok": true}` (`false` if offline or the client is older than Minecraft 1.20.5; `{"error": "..."}` if `player`, `host`, or `port` is missing or invalid). Sends a Transfer packet (1.20.5+ only) to move the player to another server or proxy. |
+| `{"op": "anticheat_info", "player": "Notch"}` *(added in 1.9)* | `{"total": 7, "checks": {"speed": 4, "fly": 3}, "exempt": false}` or `null` if the player is offline. See [Anticheat](#anticheat-added-in-19). |
+| `{"op": "anticheat_exempt", "player": "Notch", "seconds": 30, "check": "fly"}` *(added in 1.9)* | `{"ok": true}` (`false` if offline). `seconds` omitted or `0` clears the exemption; `check` omitted applies to all checks. |
+| `{"op": "anticheat_reset", "player": "Notch", "check": "speed"}` *(added in 1.9)* | `{"ok": true}` (`false` if offline). `check` is optional; omit to reset all checks. |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -704,6 +712,26 @@ Two rich-text capabilities are available:
 ## Permission mutations *(added in 1.8)*
 
 Plugins that declare `"permissions": true` in their manifest may modify player permission nodes and group memberships directly through `perm_user_set`, `perm_user_unset`, `perm_user_group_add`, and `perm_user_group_remove`. Changes are persisted to Sweep's permissions database (SQLite or MySQL/MariaDB) and immediately reflected in permission checks and HUD templates. Without `"permissions": true`, these operations return `{"error": "..."}`.
+
+## Anticheat *(added in 1.9)*
+
+Plugins can integrate with Sweep's proxy-level anti-cheat by subscribing to `"anticheat_flag"` and calling the `anticheat_*` host operations:
+
+- **`anticheat_flag` event:** Delivered synchronously when a non-exempt player triggers a check:
+  ```json
+  {
+    "event": "anticheat_flag",
+    "player": { "...": "..." },
+    "check": "speed",
+    "vl": 4,
+    "detail": "horiz=1.50 max=0.95",
+    "server": "lobby"
+  }
+  ```
+  Returning `{"cancel": true}` suppresses staff alerts, logging, setbacks, and punishments for that flag (and rolls back punishment crossing state if the flag crossed `punish_vl`).
+- **`anticheat_info`:** `{"op": "anticheat_info", "player": "Notch"}` returns `{"total": <u32>, "checks": {"<check>": <vl>, ...}, "exempt": <bool>}` (or `null` when the player is offline). `exempt` is `true` when the player holds `anticheat.bypass_permission` or has any active temporary exemption.
+- **`anticheat_exempt`:** `{"op": "anticheat_exempt", "player": "Notch", "seconds": 30, "check": "fly"}` grants a temporary in-memory exemption for `seconds` (omit `seconds` or pass `0` to clear it; omit `check` to cover all checks). Unknown check names return `{"error": "..."}`.
+- **`anticheat_reset`:** `{"op": "anticheat_reset", "player": "Notch"}` (or with optional `"check": "speed"`) resets the player's violation levels and punishment crossing state.
 
 ## Limits
 

@@ -25,7 +25,17 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 /// Built-in Sweep command names that plugins may not override.
 const RESERVED_COMMANDS: &[&str] = &[
-    "server", "send", "glist", "alert", "kick", "reload", "perm", "plugin", "restart",
+    "server",
+    "send",
+    "glist",
+    "alert",
+    "kick",
+    "reload",
+    "perm",
+    "plugin",
+    "restart",
+    "ac",
+    "anticheat",
 ];
 
 static NEXT_PLUGIN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);

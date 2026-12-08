@@ -69,6 +69,7 @@ const HARNESS_SOURCE = `
 import {
   API_VERSION,
   Animation,
+  AnticheatInfo,
   BarColor,
   BarStyle,
   BedrockInfo,
@@ -106,6 +107,9 @@ import {
   TextComponent,
   Title,
   actionbar,
+  anticheatExempt,
+  anticheatInfo,
+  anticheatReset,
   base64Decode,
   base64Encode,
   bossbar,
@@ -195,6 +199,7 @@ export function manifest(): Manifest {
       EventKind.Disable,
       EventKind.ServerStatus,
       EventKind.PlayerCommand,
+      EventKind.AnticheatFlag,
     ])
     .command(new Command("cmd").alias("c").aliases(["cc"]))
     .channel("test:chan")
@@ -281,6 +286,10 @@ export function onEvent(e: Event): Response | null {
       return e.command == "blocked"
         ? Response.cancel("&cBlocked")
         : Response.reply("pcmd=" + e.command + ":" + e.args.join(","));
+    case EventKind.AnticheatFlag:
+      return e.check == "cancelme"
+        ? Response.cancel()
+        : Response.reply("ac=" + e.check + ":" + e.vl.toString() + ":" + e.server + ":" + e.detail);
     case EventKind.HttpResponse:
       return Response.reply(
         e.httpId.toString() + ":" + e.status.toString() + ":" + e.body + ":" + (e.error !== null ? e.error! : "ok")
@@ -508,6 +517,11 @@ export function testAllHostCalls(): bool {
   if (pos === null || pos.server != "lobby" || pos.x != 1.5) return false;
   if (!npcRemove("guide")) return false;
 
+  const ac = anticheatInfo("Notch");
+  if (ac === null || ac.total != 7 || ac.exempt || !ac.checks.has("speed") || ac.checks.get("speed") != 4) return false;
+  if (!anticheatExempt("Notch", 30, "fly")) return false;
+  if (!anticheatReset("Notch")) return false;
+
   const custom = hostCall(JsonValue.object().setString("op", "custom_ping"));
   if (!custom.getBool("pong")) return false;
 
@@ -678,7 +692,7 @@ test("PDK parses all Event variants and builds all Response variants", async () 
   ]) {
     assert.deepEqual(
       plugin.sweepEvent({ event: "enable", reason }),
-      { reply: `enable:${reason}:${code}:1.8` }
+      { reply: `enable:${reason}:${code}:1.9` }
     );
   }
   assert.ok(manifest.events.includes("disable"));
@@ -704,6 +718,29 @@ test("PDK parses all Event variants and builds all Response variants", async () 
   assert.deepEqual(
     plugin.sweepEvent({ event: "player_command", player: playerJson, command: "blocked", args: [] }),
     { cancel: "&cBlocked" }
+  );
+  assert.ok(manifest.events.includes("anticheat_flag"));
+  assert.deepEqual(
+    plugin.sweepEvent({
+      event: "anticheat_flag",
+      player: playerJson,
+      check: "speed",
+      vl: 4,
+      detail: "horiz=1.5",
+      server: "lobby",
+    }),
+    { reply: "ac=speed:4:lobby:horiz=1.5" }
+  );
+  assert.deepEqual(
+    plugin.sweepEvent({
+      event: "anticheat_flag",
+      player: playerJson,
+      check: "cancelme",
+      vl: 2,
+      detail: "custom",
+      server: "lobby",
+    }),
+    { cancel: true }
   );
   assert.deepEqual(
     plugin.sweepEvent({ event: "http_response", id: 7, status: 200, body: "ok", error: null }),
@@ -840,6 +877,12 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
           yaw: 0.0,
           pitch: 0.0,
         };
+      case "anticheat_info":
+        return {
+          total: 7,
+          checks: { speed: 4, fly: 3 },
+          exempt: false,
+        };
       case "custom_ping":
         return { pong: true };
       default:
@@ -951,6 +994,20 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
     op: "perm_user_group_remove",
     player: "Notch",
     group: "vip",
+  });
+  assert.deepEqual(byOp.get("anticheat_info")[0], {
+    op: "anticheat_info",
+    player: "Notch",
+  });
+  assert.deepEqual(byOp.get("anticheat_exempt")[0], {
+    op: "anticheat_exempt",
+    player: "Notch",
+    seconds: 30,
+    check: "fly",
+  });
+  assert.deepEqual(byOp.get("anticheat_reset")[0], {
+    op: "anticheat_reset",
+    player: "Notch",
   });
   assert.deepEqual(byOp.get("custom_ping")[0], { op: "custom_ping" });
 });

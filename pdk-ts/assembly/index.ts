@@ -11,11 +11,15 @@ export {
 } from "./abi";
 export { base64Decode, base64Encode } from "./base64";
 export {
+  AnticheatInfo,
   ClickAction,
   HttpRequest,
   MessageFilter,
   ProxyInfo,
   TextComponent,
+  anticheatExempt,
+  anticheatInfo,
+  anticheatReset,
   broadcast,
   broadcastComponent,
   cancel,

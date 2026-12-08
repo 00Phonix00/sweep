@@ -60,6 +60,7 @@ Like LuckPerms, meta is stored as ordinary permission nodes in the same tables:
 | `sweep.bypass.max_players` | Join even when `max_players` is reached | Denied unless granted |
 | `sweep.anticheat.bypass` | Bypass all integrated anti-cheat checks (configurable via `anticheat.bypass_permission`) | Denied unless granted |
 | `sweep.anticheat.alerts` | Receive in-game anti-cheat flag alerts (configurable via `anticheat.alert_permission`) | Denied unless granted |
+| `sweep.command.anticheat` | Use `/ac` (alias `/anticheat`) staff anti-cheat commands | Denied unless granted |
 
 Plugin commands check the permission declared by the plugin (denied unless granted). The console can run everything without permission checks.
 
@@ -112,6 +113,7 @@ In-game admin commands match the console commands:
 - `/glist` — list online players per server.
 - `/alert <message>` — broadcast a message to all players.
 - `/kick <player> [reason]` — disconnect a player.
+- `/ac <alerts|info|reset|exempt|top|checks>` — inspect and manage the integrated anti-cheat (alias `/anticheat`).
 - `/reload` — reload `sweep.toml`.
 
 ## Quick start

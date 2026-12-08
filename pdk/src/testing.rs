@@ -567,7 +567,7 @@ impl MockHost {
                 json!({ "ok": true, "updated": updated })
             }
             "npc_list" => json!([]),
-            "player_position" => Value::Null,
+            "player_position" | "anticheat_info" => Value::Null,
             _ => json!({ "ok": true }),
         }
     }

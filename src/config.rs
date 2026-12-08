@@ -284,6 +284,11 @@ setback = true
 kick_message = "&cKicked for unfair advantage (<check>)"
 vl_kick = 15
 vl_decay_secs = 60
+punish_commands = []
+punish_cooldown_secs = 30
+alert_cooldown_ms = 1000
+alert_format = "&8[&cAC&8] &e<player> &7flagged &c<check> &8(VL <vl><count>) &7<detail>"
+log_file = "logs/anticheat.log"
 ignore_bedrock = true
 bypass_permission = "sweep.anticheat.bypass"
 alert_permission = "sweep.anticheat.alerts"
@@ -315,6 +320,12 @@ autoclicker = true
 max_cps = 20
 noswing = true
 multi_interact = true
+# Optional per-check overrides:
+# [anticheat.checks.speed]
+# vl_alert = 2
+# vl_setback = 2
+# punish_vl = 20
+# weight = 1.0
 "#
     )
 }

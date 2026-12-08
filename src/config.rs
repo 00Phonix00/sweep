@@ -304,6 +304,7 @@ reach = true
 max_reach = 3.4
 killaura = true
 hitboxes = true
+world_tracking = true
 "#
     )
 }

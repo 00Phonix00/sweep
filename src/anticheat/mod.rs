@@ -59,6 +59,13 @@ const DEFAULT_JUMP_STRENGTH: f64 = 0.42;
 const DEFAULT_GRAVITY: f64 = 0.08;
 const DEFAULT_STEP_HEIGHT: f64 = 0.6;
 const DEFAULT_SAFE_FALL_DISTANCE: f64 = 3.0;
+const DEFAULT_ENTITY_INTERACTION_RANGE: f64 = 3.0;
+const MEDIUM_LEAVE_GRACE: Duration = Duration::from_millis(500);
+const BUBBLE_LEAVE_GRACE: Duration = Duration::from_millis(1000);
+const ICE_GRACE: Duration = Duration::from_secs(1);
+const BOUNCE_BASE_GRACE_MS: u64 = 1500;
+const BOUNCE_MAX_GRACE_MS: u64 = 4000;
+const PHASE_BUFFER_WINDOW: Duration = Duration::from_secs(2);
 
 /// Stable 0-indexed `minecraft:mob_effect` registry IDs across protocols 764–777.
 pub mod effect_id {
@@ -89,6 +96,7 @@ pub const KNOWN_CHECKS: &[&str] = &[
     "highjump",
     "step",
     "spider",
+    "phase",
     "reach",
     "killaura",
     "hitboxes",
@@ -174,6 +182,8 @@ pub struct AntiCheatConfig {
     pub step: bool,
     /// Detect sustained straight-up wall climbing faster than vanilla ladders/vines.
     pub spider: bool,
+    /// Detect phasing horizontally into full solid blocks when world tracking is active.
+    pub phase: bool,
     /// Detect anti-knockback (ignoring vertical server entity velocity across repeated hits).
     pub velocity: bool,
     /// Detect melee attacks exceeding `max_reach` blocks (creative mode exempt).
@@ -245,6 +255,7 @@ impl Default for AntiCheatConfig {
             high_jump: true,
             step: true,
             spider: true,
+            phase: true,
             velocity: true,
             reach: true,
             max_reach: 3.4,
@@ -372,6 +383,7 @@ impl AntiCheatConfig {
             "highjump" => Some(self.high_jump),
             "step" => Some(self.step),
             "spider" => Some(self.spider),
+            "phase" => Some(self.phase),
             "reach" => Some(self.reach),
             "killaura" => Some(self.killaura),
             "hitboxes" => Some(self.hitboxes),
@@ -428,6 +440,112 @@ pub struct MovePacket {
     pub pos: Option<(f64, f64, f64)>,
     pub rot: Option<(f32, f32)>,
     pub on_ground: bool,
+}
+
+/// Block environment sampled around a player movement transition.
+///
+/// When world tracking is inactive or touches unloaded/unknown blocks, `known` is `false`
+/// (see [`MoveEnv::unknown`]) and movement checks fall back to pattern heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MoveEnv {
+    /// Block flags touching the player body AABB (expanded slightly horizontally) at the old position.
+    pub old: world::EnvFlags,
+    /// Block flags touching the player body AABB (expanded slightly horizontally) at the new position.
+    pub new: world::EnvFlags,
+    /// Block flags immediately below the player's feet (`[y - 0.55, y - 1e-4]`) at the new position.
+    pub below: world::EnvFlags,
+    /// Whether a solid/supportive block exists under the player's feet at the new position (`None` = unknown).
+    pub solid_below: Option<bool>,
+    /// Whether the shrunk player AABB overlapped a full `SOLID` block at the old position.
+    pub old_in_solid: bool,
+    /// Whether the shrunk player AABB overlaps a full `SOLID` block at the new position.
+    pub new_in_solid: bool,
+    /// True when world tracking is active and all sampled cells are loaded and known.
+    pub known: bool,
+}
+
+impl MoveEnv {
+    /// Environment used when world tracking is inactive, unsupported, or touches unloaded chunks.
+    pub const fn unknown() -> Self {
+        let unk = world::EnvFlags {
+            water: false,
+            lava: false,
+            bubble_column: false,
+            climbable: false,
+            slime: false,
+            honey: false,
+            bed: false,
+            ice: false,
+            cobweb: false,
+            powder_snow: false,
+            soul_sand: false,
+            sweet_berry: false,
+            solid: false,
+            short: false,
+            tall: false,
+            unknown: true,
+        };
+        Self {
+            old: unk,
+            new: unk,
+            below: unk,
+            solid_below: None,
+            old_in_solid: false,
+            new_in_solid: false,
+            known: false,
+        }
+    }
+
+    /// Samples the tracked block world for a movement transition from `old_pos` to `new_pos`.
+    pub fn sample(
+        world: &world::World,
+        old_pos: Option<(f64, f64, f64)>,
+        new_pos: (f64, f64, f64),
+        player_height: f64,
+    ) -> Self {
+        if !world.is_supported() {
+            return Self::unknown();
+        }
+        // Horizontal expansion (+0.05) catches honey-wall sliding and ladder edge contact.
+        // Starting min_y at `y + 0.07` (world::touching subtracts 0.001 -> y + 0.069) stays
+        // above a honey floor top (0.9375 + 0.069 > 1.0) while still intersecting water surfaces
+        // (0.8889 + 0.069 < 1.0) and all body-level blocks at floor(y).
+        let body_env = |x: f64, y: f64, z: f64| {
+            let hw = world::PLAYER_HALF_WIDTH + 0.05;
+            world.touching(
+                (x - hw, y + 0.07, z - hw),
+                (x + hw, y + player_height + 0.02, z + hw),
+            )
+        };
+        let new = body_env(new_pos.0, new_pos.1, new_pos.2);
+        let old = match old_pos {
+            Some((ox, oy, oz)) => body_env(ox, oy, oz),
+            None => new,
+        };
+        let foot_hw = world::PLAYER_HALF_WIDTH + 0.01;
+        let below = world.touching_below(new_pos.0, new_pos.1, new_pos.2, foot_hw);
+        let solid_below = world.solid_below(new_pos.0, new_pos.1, new_pos.2, foot_hw);
+        let old_solid = match old_pos {
+            Some((ox, oy, oz)) => world.overlaps_solid_full(ox, oy, oz, player_height),
+            None => Some(false),
+        };
+        let new_solid = world.overlaps_solid_full(new_pos.0, new_pos.1, new_pos.2, player_height);
+        let known = !old.unknown
+            && !new.unknown
+            && !below.unknown
+            && solid_below.is_some()
+            && old_solid.is_some()
+            && new_solid.is_some();
+        Self {
+            old,
+            new,
+            below,
+            solid_below,
+            old_in_solid: old_solid.unwrap_or(false),
+            new_in_solid: new_solid.unwrap_or(false),
+            known,
+        }
+    }
 }
 
 /// Decoded clientbound Synchronize Player Position (`play_cb_position`) payload.
@@ -493,12 +611,20 @@ pub struct AntiCheatState {
     prev_horiz: f64,
     air_ticks: u32,
     air_launch_y: Option<f64>,
+    air_peak_y: Option<f64>,
     hover_ticks: u32,
     gravity_violations: u32,
     air_speed_violations: u32,
     spider_ticks: u32,
     nofall_ticks: u32,
+    ground_spoof_ticks: u32,
+    phase_ticks: u32,
+    phase_last_at: Option<Instant>,
     speed_ticks: u32,
+    medium_grace_until: Option<Instant>,
+    bubble_grace_until: Option<Instant>,
+    bounce_grace_until: Option<Instant>,
+    ice_grace_until: Option<Instant>,
     timer_balance_ms: f64,
     timer_last_at: Option<Instant>,
     last_move_at: Option<Instant>,
@@ -523,6 +649,7 @@ pub struct AntiCheatState {
     attr_safe_fall_distance: f64,
     attr_movement_efficiency: f64,
     attr_water_movement_efficiency: f64,
+    attr_entity_interaction_range: f64,
     elytra_gliding: bool,
     elytra_grace_until: Option<Instant>,
     riptide_active: bool,
@@ -577,12 +704,20 @@ impl AntiCheatState {
             prev_horiz: 0.0,
             air_ticks: 0,
             air_launch_y: None,
+            air_peak_y: None,
             hover_ticks: 0,
             gravity_violations: 0,
             air_speed_violations: 0,
             spider_ticks: 0,
             nofall_ticks: 0,
+            ground_spoof_ticks: 0,
+            phase_ticks: 0,
+            phase_last_at: None,
             speed_ticks: 0,
+            medium_grace_until: None,
+            bubble_grace_until: None,
+            bounce_grace_until: None,
+            ice_grace_until: None,
             timer_balance_ms: 0.0,
             timer_last_at: None,
             last_move_at: None,
@@ -607,6 +742,7 @@ impl AntiCheatState {
             attr_safe_fall_distance: DEFAULT_SAFE_FALL_DISTANCE,
             attr_movement_efficiency: 0.0,
             attr_water_movement_efficiency: 0.0,
+            attr_entity_interaction_range: DEFAULT_ENTITY_INTERACTION_RANGE,
             elytra_gliding: false,
             elytra_grace_until: None,
             riptide_active: false,
@@ -643,6 +779,22 @@ impl AntiCheatState {
 
     pub fn entity_id(&self) -> Option<i32> {
         self.entity_id
+    }
+
+    /// Last observed player feet position, used to sample world environment across moves.
+    pub fn last_pos(&self) -> Option<(f64, f64, f64)> {
+        self.last_pos
+    }
+
+    /// Current approximate player collision height based on tracked pose flags.
+    pub fn player_height(&self) -> f64 {
+        if self.swimming || self.elytra_gliding {
+            0.6
+        } else if self.sneaking {
+            1.5
+        } else {
+            world::PLAYER_HEIGHT
+        }
     }
 
     /// Total violation level summed across all checks.
@@ -746,12 +898,20 @@ impl AntiCheatState {
         self.prev_horiz = 0.0;
         self.air_ticks = 0;
         self.air_launch_y = None;
+        self.air_peak_y = None;
         self.hover_ticks = 0;
         self.gravity_violations = 0;
         self.air_speed_violations = 0;
         self.spider_ticks = 0;
         self.nofall_ticks = 0;
+        self.ground_spoof_ticks = 0;
+        self.phase_ticks = 0;
+        self.phase_last_at = None;
         self.speed_ticks = 0;
+        self.medium_grace_until = None;
+        self.bubble_grace_until = None;
+        self.bounce_grace_until = None;
+        self.ice_grace_until = None;
         self.timer_balance_ms = 0.0;
         self.timer_last_at = None;
         self.last_move_at = None;
@@ -772,6 +932,7 @@ impl AntiCheatState {
         self.attr_safe_fall_distance = DEFAULT_SAFE_FALL_DISTANCE;
         self.attr_movement_efficiency = 0.0;
         self.attr_water_movement_efficiency = 0.0;
+        self.attr_entity_interaction_range = DEFAULT_ENTITY_INTERACTION_RANGE;
         self.elytra_gliding = false;
         self.elytra_grace_until = None;
         self.riptide_active = false;
@@ -823,11 +984,15 @@ impl AntiCheatState {
         if flying_allowed {
             self.air_ticks = 0;
             self.air_launch_y = None;
+            self.air_peak_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
             self.spider_ticks = 0;
             self.nofall_ticks = 0;
+            self.ground_spoof_ticks = 0;
+            self.phase_ticks = 0;
+            self.phase_last_at = None;
             self.pending_velocity = None;
         }
     }
@@ -839,11 +1004,15 @@ impl AntiCheatState {
             self.flying_allowed = true;
             self.air_ticks = 0;
             self.air_launch_y = None;
+            self.air_peak_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
             self.spider_ticks = 0;
             self.nofall_ticks = 0;
+            self.ground_spoof_ticks = 0;
+            self.phase_ticks = 0;
+            self.phase_last_at = None;
             self.pending_velocity = None;
         } else {
             self.flying_allowed = false;
@@ -879,11 +1048,19 @@ impl AntiCheatState {
         self.prev_horiz = 0.0;
         self.air_ticks = 0;
         self.air_launch_y = None;
+        self.air_peak_y = None;
         self.hover_ticks = 0;
         self.gravity_violations = 0;
         self.air_speed_violations = 0;
         self.spider_ticks = 0;
         self.nofall_ticks = 0;
+        self.ground_spoof_ticks = 0;
+        self.phase_ticks = 0;
+        self.phase_last_at = None;
+        self.medium_grace_until = None;
+        self.bubble_grace_until = None;
+        self.bounce_grace_until = None;
+        self.ice_grace_until = None;
         self.dismount_desync_until = None;
         self.pending_velocity = None;
         self.expire_pending_teleports(now);
@@ -1020,11 +1197,15 @@ impl AntiCheatState {
         self.prev_horiz = 0.0;
         self.air_ticks = 0;
         self.air_launch_y = None;
+        self.air_peak_y = None;
         self.hover_ticks = 0;
         self.gravity_violations = 0;
         self.air_speed_violations = 0;
         self.spider_ticks = 0;
         self.nofall_ticks = 0;
+        self.ground_spoof_ticks = 0;
+        self.phase_ticks = 0;
+        self.phase_last_at = None;
         self.grant_grace(now, VELOCITY_GRACE);
     }
 
@@ -1124,6 +1305,9 @@ impl AntiCheatState {
                 continue;
             }
             match kind {
+                AttributeKind::EntityInteractionRange => {
+                    self.attr_entity_interaction_range = val.clamp(0.0, 64.0);
+                }
                 AttributeKind::MovementSpeed => self.attr_movement_speed = val.max(0.0),
                 AttributeKind::JumpStrength => self.attr_jump_strength = val.max(0.0),
                 AttributeKind::Gravity => self.attr_gravity = val.max(0.0),
@@ -1223,12 +1407,20 @@ impl AntiCheatState {
         self.prev_horiz = 0.0;
         self.air_ticks = 0;
         self.air_launch_y = None;
+        self.air_peak_y = None;
         self.hover_ticks = 0;
         self.gravity_violations = 0;
         self.air_speed_violations = 0;
         self.spider_ticks = 0;
         self.nofall_ticks = 0;
+        self.ground_spoof_ticks = 0;
+        self.phase_ticks = 0;
+        self.phase_last_at = None;
         self.speed_ticks = 0;
+        self.medium_grace_until = None;
+        self.bubble_grace_until = None;
+        self.bounce_grace_until = None;
+        self.ice_grace_until = None;
         self.pending_velocity = None;
         self.dismount_desync_until = Some(now + TELEPORT_GRACE);
         self.grant_grace(now, TELEPORT_GRACE);
@@ -1282,6 +1474,50 @@ impl AntiCheatState {
 
     pub(crate) fn is_in_vehicle_or_dismount(&self, now: Instant) -> bool {
         self.vehicle_id.is_some() || self.dismount_desync_until.is_some_and(|t| now < t)
+    }
+
+    pub(crate) fn in_medium_grace(&self, now: Instant) -> bool {
+        self.medium_grace_until.is_some_and(|t| now < t)
+    }
+
+    pub(crate) fn in_bubble_grace(&self, now: Instant) -> bool {
+        self.bubble_grace_until.is_some_and(|t| now < t)
+    }
+
+    pub(crate) fn in_bounce_grace(&self, now: Instant) -> bool {
+        self.bounce_grace_until.is_some_and(|t| now < t)
+    }
+
+    pub(crate) fn in_ice_grace(&self, now: Instant) -> bool {
+        self.ice_grace_until.is_some_and(|t| now < t)
+    }
+
+    pub(crate) fn extend_medium_grace(&mut self, until: Instant) {
+        self.medium_grace_until = Some(match self.medium_grace_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+    }
+
+    pub(crate) fn extend_bubble_grace(&mut self, until: Instant) {
+        self.bubble_grace_until = Some(match self.bubble_grace_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+    }
+
+    pub(crate) fn extend_bounce_grace(&mut self, until: Instant) {
+        self.bounce_grace_until = Some(match self.bounce_grace_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+    }
+
+    pub(crate) fn extend_ice_grace(&mut self, until: Instant) {
+        self.ice_grace_until = Some(match self.ice_grace_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
     }
 
     fn extend_vertical_effect_grace(&mut self, until: Instant) {
@@ -1460,7 +1696,15 @@ impl AntiCheatState {
             && v.vl >= cfg.check_vl_setback(check)
             && matches!(
                 check,
-                "fly" | "speed" | "clicktp" | "blink" | "timer" | "highjump" | "step" | "spider"
+                "fly"
+                    | "speed"
+                    | "clicktp"
+                    | "blink"
+                    | "timer"
+                    | "highjump"
+                    | "step"
+                    | "spider"
+                    | "phase"
             )
             && let Some((x, y, z)) = self.last_valid_pos
         {
@@ -1469,10 +1713,14 @@ impl AntiCheatState {
             self.prev_horiz = 0.0;
             self.air_ticks = 0;
             self.air_launch_y = None;
+            self.air_peak_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
             self.spider_ticks = 0;
+            self.ground_spoof_ticks = 0;
+            self.phase_ticks = 0;
+            self.phase_last_at = None;
             let teleport_id = self.next_setback_id;
             self.next_setback_id = if self.next_setback_id == i32::MAX {
                 SETBACK_TELEPORT_ID_BASE

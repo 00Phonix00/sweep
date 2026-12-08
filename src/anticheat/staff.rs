@@ -904,8 +904,10 @@ mod tests {
         let mut ac = AntiCheatState::new(base);
         let t0 = base + Duration::from_secs(5);
 
+        let unk = crate::anticheat::MoveEnv::unknown();
+
         // Trigger bad_packets (+5) at t0.
-        let v1 = ac.check_move(&cfg, bad_pitch(), t0).unwrap();
+        let v1 = ac.check_move(&cfg, bad_pitch(), &unk, t0).unwrap();
         assert_eq!(v1.check, "bad_packets");
         assert_eq!(v1.vl, 5);
         assert_eq!(ac.check_vl("bad_packets"), 5);
@@ -914,13 +916,14 @@ mod tests {
         // Trigger speed (+2) at t0 + 5s (before bad_packets decays).
         let t1 = t0 + Duration::from_secs(5);
         assert!(
-            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t1)
+            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &unk, t1)
                 .is_none()
         );
         let v2 = ac
             .check_move(
                 &cfg,
                 pos_move(2.5, 64.0, 0.0, true),
+                &unk,
                 t1 + Duration::from_millis(50),
             )
             .unwrap();
@@ -940,6 +943,7 @@ mod tests {
                     rot: Some((0.0, 0.0)),
                     on_ground: true,
                 },
+                &unk,
                 t2,
             )
             .is_none()
@@ -963,18 +967,19 @@ mod tests {
         );
         assert!(cfg.validate().is_ok());
 
+        let unk = crate::anticheat::MoveEnv::unknown();
         let base = Instant::now();
         let mut ac = AntiCheatState::new(base);
         let mut t = base + Duration::from_secs(5);
         assert!(
-            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &unk, t)
                 .is_none()
         );
 
         // 1st speed flag: base add_vl=2 * weight=2.0 -> 4 (< vl_alert=5, < vl_setback=5, < punish_vl=8).
         t += Duration::from_millis(50);
         let v1 = ac
-            .check_move(&cfg, pos_move(2.5, 64.0, 0.0, true), t)
+            .check_move(&cfg, pos_move(2.5, 64.0, 0.0, true), &unk, t)
             .unwrap();
         assert_eq!(v1.vl, 4);
         assert!(!v1.should_alert);
@@ -984,7 +989,7 @@ mod tests {
         // 2nd speed flag: 4 + 4 = 8 (>= vl_alert=5, >= punish_vl=8 -> Kick).
         t += Duration::from_millis(50);
         let v2 = ac
-            .check_move(&cfg, pos_move(5.0, 64.0, 0.0, true), t)
+            .check_move(&cfg, pos_move(5.0, 64.0, 0.0, true), &unk, t)
             .unwrap();
         assert_eq!(v2.vl, 8);
         assert!(v2.should_alert);
@@ -1028,28 +1033,29 @@ mod tests {
         cfg.punish_cooldown_secs = 30;
         cfg.punish_commands = vec!["kick <player> <check>".into()];
 
+        let unk = crate::anticheat::MoveEnv::unknown();
         let base = Instant::now();
         let mut ac = AntiCheatState::new(base);
         let mut t = base + Duration::from_secs(5);
 
         // Flag 1: VL=5 (<10) -> None
-        let v1 = ac.check_move(&cfg, bad_pitch(), t).unwrap();
+        let v1 = ac.check_move(&cfg, bad_pitch(), &unk, t).unwrap();
         assert_eq!(v1.action, ViolationAction::None);
 
         // Flag 2: VL=10 (>=10) -> Commands!
         t += Duration::from_millis(50);
-        let v2 = ac.check_move(&cfg, bad_pitch(), t).unwrap();
+        let v2 = ac.check_move(&cfg, bad_pitch(), &unk, t).unwrap();
         assert_eq!(v2.action, ViolationAction::Commands);
         assert!(!v2.should_kick); // punish_commands handles it
 
         // Flag 3: VL=15 (still above 10, already punished this crossing) -> None!
         t += Duration::from_millis(50);
-        let v3 = ac.check_move(&cfg, bad_pitch(), t).unwrap();
+        let v3 = ac.check_move(&cfg, bad_pitch(), &unk, t).unwrap();
         assert_eq!(v3.action, ViolationAction::None);
 
         // Wait 60s so VL decays 15 -> 9 (< 10, resets crossing!) AND > 30s cooldown elapsed.
         t += Duration::from_secs(60);
-        let v4 = ac.check_move(&cfg, bad_pitch(), t).unwrap();
+        let v4 = ac.check_move(&cfg, bad_pitch(), &unk, t).unwrap();
         assert_eq!(v4.vl, 14); // 9 + 5
         assert_eq!(v4.action, ViolationAction::Commands);
 
@@ -1064,12 +1070,12 @@ mod tests {
         );
         t += Duration::from_secs(5); // only 5s since last punish (< 30s cooldown)
         assert!(
-            ac.check_move(&cfg2, pos_move(0.0, 64.0, 0.0, true), t)
+            ac.check_move(&cfg2, pos_move(0.0, 64.0, 0.0, true), &unk, t)
                 .is_none()
         );
         t += Duration::from_millis(50);
         let v5 = ac
-            .check_move(&cfg2, pos_move(20.0, 64.0, 0.0, true), t)
+            .check_move(&cfg2, pos_move(20.0, 64.0, 0.0, true), &unk, t)
             .unwrap();
         assert_eq!(v5.check, "clicktp");
         assert_eq!(v5.vl, 5);
@@ -1078,7 +1084,7 @@ mod tests {
         // After cooldown expires (+30s from last_punish_at), next clicktp triggers punishment.
         t += Duration::from_secs(30);
         let v6 = ac
-            .check_move(&cfg2, pos_move(40.0, 64.0, 0.0, true), t)
+            .check_move(&cfg2, pos_move(40.0, 64.0, 0.0, true), &unk, t)
             .unwrap();
         assert_eq!(v6.action, ViolationAction::Commands);
     }
@@ -1090,9 +1096,10 @@ mod tests {
         let mut ac = AntiCheatState::new(base);
         let t0 = base + Duration::from_secs(5);
 
+        let unk = crate::anticheat::MoveEnv::unknown();
         // Exempt only `bad_packets` for 20s.
         ac.set_exempt(Some("bad_packets"), Some(t0 + Duration::from_secs(20)));
-        let v = ac.check_move(&cfg, bad_pitch(), t0).unwrap();
+        let v = ac.check_move(&cfg, bad_pitch(), &unk, t0).unwrap();
         assert!(v.exempt);
         assert!(!v.should_alert);
         assert_eq!(v.vl, 0);
@@ -1100,13 +1107,14 @@ mod tests {
 
         // Other check (`speed`) is NOT exempt.
         assert!(
-            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t0)
+            ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &unk, t0)
                 .is_none()
         );
         let v_spd = ac
             .check_move(
                 &cfg,
                 pos_move(2.5, 64.0, 0.0, true),
+                &unk,
                 t0 + Duration::from_millis(50),
             )
             .unwrap();
@@ -1115,19 +1123,19 @@ mod tests {
 
         // After 20s expiry, bad_packets flags again.
         let t1 = t0 + Duration::from_secs(21);
-        let v_after = ac.check_move(&cfg, bad_pitch(), t1).unwrap();
+        let v_after = ac.check_move(&cfg, bad_pitch(), &unk, t1).unwrap();
         assert!(!v_after.exempt);
         assert_eq!(v_after.vl, 5);
 
         // Global exemption blocks everything until cleared with None.
         ac.set_exempt(None, Some(t1 + Duration::from_secs(60)));
         let v_glob = ac
-            .check_move(&cfg, bad_pitch(), t1 + Duration::from_secs(1))
+            .check_move(&cfg, bad_pitch(), &unk, t1 + Duration::from_secs(1))
             .unwrap();
         assert!(v_glob.exempt);
         ac.set_exempt(None, None);
         let v_cleared = ac
-            .check_move(&cfg, bad_pitch(), t1 + Duration::from_secs(2))
+            .check_move(&cfg, bad_pitch(), &unk, t1 + Duration::from_secs(2))
             .unwrap();
         assert!(!v_cleared.exempt);
         assert_eq!(v_cleared.vl, 10);

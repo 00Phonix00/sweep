@@ -376,9 +376,10 @@ pub fn parse_cb_remove_entity_effect(data: &[u8], protocol: i32) -> Option<(i32,
     Some((entity_id, effect_id))
 }
 
-/// Movement-relevant player attributes tracked from `play_cb_update_attributes`.
+/// Movement- and reach-relevant player attributes tracked from `play_cb_update_attributes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttributeKind {
+    EntityInteractionRange,
     MovementSpeed,
     JumpStrength,
     Gravity,
@@ -398,6 +399,7 @@ fn map_attribute_name(name: &str) -> Option<AttributeKind> {
         .or_else(|| key.strip_prefix("player."))
         .unwrap_or(key);
     match key {
+        "entity_interaction_range" => Some(AttributeKind::EntityInteractionRange),
         "movement_speed" => Some(AttributeKind::MovementSpeed),
         "jump_strength" => Some(AttributeKind::JumpStrength),
         "gravity" => Some(AttributeKind::Gravity),
@@ -412,6 +414,7 @@ fn map_attribute_name(name: &str) -> Option<AttributeKind> {
 fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
     if protocol == p::V1_20_5 {
         match id {
+            7 => Some(AttributeKind::EntityInteractionRange),
             11 => Some(AttributeKind::Gravity),
             12 => Some(AttributeKind::JumpStrength),
             17 => Some(AttributeKind::MovementSpeed),
@@ -420,7 +423,9 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
             _ => None,
         }
     } else if protocol == p::V1_21 {
+        // 767 (1.21 - 1.21.1): burning_time (7), explosion_knockback_resistance (8) inserted before entity_interaction_range (9)
         match id {
+            9 => Some(AttributeKind::EntityInteractionRange),
             13 => Some(AttributeKind::Gravity),
             14 => Some(AttributeKind::JumpStrength),
             20 => Some(AttributeKind::MovementEfficiency),
@@ -433,6 +438,7 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
     } else if protocol < p::V1_21_6 {
         // 768..=770 (1.21.2 - 1.21.5): tempt_range inserted at 30
         match id {
+            9 => Some(AttributeKind::EntityInteractionRange),
             13 => Some(AttributeKind::Gravity),
             14 => Some(AttributeKind::JumpStrength),
             20 => Some(AttributeKind::MovementEfficiency),
@@ -445,6 +451,7 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
     } else {
         // 771+ (1.21.6 - 26.3): camera_distance inserted at 8
         match id {
+            10 => Some(AttributeKind::EntityInteractionRange),
             14 => Some(AttributeKind::Gravity),
             15 => Some(AttributeKind::JumpStrength),
             21 => Some(AttributeKind::MovementEfficiency),

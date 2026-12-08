@@ -7596,14 +7596,30 @@ impl Session<'_> {
         let Some(mv) = mv else {
             return Ok(AntiCheatAction::Allow);
         };
+        let track_world = self.ac_world_tracking_active();
         if let Some((x, _, z)) = mv.pos
-            && self.ac_world_tracking_active()
+            && track_world
         {
             self.ac_world.on_player_pos(x, z);
         }
         self.anticheat.on_move_rotation(mv.rot);
         let cfg = self.proxy.cfg();
-        if let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) {
+        let env = if track_world {
+            let old_pos = self.anticheat.last_pos();
+            if let Some(new_pos) = mv.pos.or(old_pos) {
+                anticheat::MoveEnv::sample(
+                    &self.ac_world,
+                    old_pos,
+                    new_pos,
+                    self.anticheat.player_height(),
+                )
+            } else {
+                anticheat::MoveEnv::unknown()
+            }
+        } else {
+            anticheat::MoveEnv::unknown()
+        };
+        if let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, &env, now) {
             return self.handle_anticheat_violation(v, false).await;
         }
         if let Some((yaw, pitch)) = mv.rot

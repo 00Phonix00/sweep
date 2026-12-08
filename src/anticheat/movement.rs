@@ -33,7 +33,7 @@ fn append_tags(base: String, tags: &[String]) -> String {
 }
 
 impl AntiCheatState {
-    fn speed_modifier_tags(&self, now: Instant) -> Vec<String> {
+    fn speed_modifier_tags(&self, now: Instant, ice: bool) -> Vec<String> {
         let mut tags = Vec::new();
         let speed_lvl = self.effect_level(effect_id::SPEED, now);
         if speed_lvl > 0 {
@@ -48,6 +48,9 @@ impl AntiCheatState {
         }
         if self.swimming {
             tags.push("swim".into());
+        }
+        if ice {
+            tags.push("ice".into());
         }
         if (self.attr_movement_speed - DEFAULT_MOVEMENT_SPEED).abs() > 1e-4 {
             tags.push(format!("attr_speed={:.3}", self.attr_movement_speed));
@@ -134,6 +137,7 @@ impl AntiCheatState {
         &mut self,
         cfg: &AntiCheatConfig,
         mv: MovePacket,
+        env: &MoveEnv,
         now: Instant,
     ) -> Option<Violation> {
         self.decay_vl(cfg, now);
@@ -214,6 +218,38 @@ impl AntiCheatState {
         let vertical_effect_exempt = self.has_vertical_effect_or_grace(now);
         let swimming = self.swimming;
 
+        // World-backed environment flags (only populated when env.known is true).
+        let in_water = env.known && (env.old.water || env.new.water);
+        let in_lava = env.known && (env.old.lava || env.new.lava);
+        let in_bubble = env.known && (env.old.bubble_column || env.new.bubble_column);
+        let in_climbable = env.known && (env.old.climbable || env.new.climbable);
+        let in_cobweb = env.known && (env.old.cobweb || env.new.cobweb);
+        let in_powder_snow = env.known && (env.old.powder_snow || env.new.powder_snow);
+        let in_honey_side = env.known && (env.old.honey || env.new.honey);
+        let in_sweet_berry = env.known && (env.old.sweet_berry || env.new.sweet_berry);
+        let touching_medium = in_water
+            || in_lava
+            || in_bubble
+            || in_climbable
+            || in_cobweb
+            || in_powder_snow
+            || in_honey_side
+            || in_sweet_berry;
+
+        if touching_medium {
+            self.extend_medium_grace(now + MEDIUM_LEAVE_GRACE);
+        }
+        if in_bubble {
+            self.extend_bubble_grace(now + BUBBLE_LEAVE_GRACE);
+        }
+        if env.known && env.below.ice {
+            self.extend_ice_grace(now + ICE_GRACE);
+        }
+
+        let medium_exempt = touching_medium || self.in_medium_grace(now);
+        let bubble_exempt = in_bubble || self.in_bubble_grace(now);
+        let ice_exempt = (env.known && env.below.ice) || self.in_ice_grace(now);
+
         // 1c. Velocity (anti-knockback) check runs before velocity-grace early return.
         let vel_dy = match (mv.pos, self.last_pos) {
             (Some((_, y, _)), Some((_, py, _))) => Some(y - py),
@@ -225,7 +261,8 @@ impl AntiCheatState {
             || elytra_exempt
             || riptide_exempt
             || swimming
-            || vertical_effect_exempt;
+            || vertical_effect_exempt
+            || medium_exempt;
         if let Some(v) = self.check_pending_velocity(cfg, vel_dy, vel_exempt, now) {
             if let Some(pos) = mv.pos {
                 self.last_pos = Some(pos);
@@ -249,11 +286,15 @@ impl AntiCheatState {
             self.prev_horiz = 0.0;
             self.air_ticks = 0;
             self.air_launch_y = None;
+            self.air_peak_y = None;
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
             self.spider_ticks = 0;
             self.nofall_ticks = 0;
+            self.ground_spoof_ticks = 0;
+            self.phase_ticks = 0;
+            self.phase_last_at = None;
             self.speed_ticks = 0;
             self.blink_burst_start = None;
             self.blink_burst_packets = 0;
@@ -306,26 +347,76 @@ impl AntiCheatState {
                 self.prev_horiz = 0.0;
                 self.air_ticks = 0;
                 self.air_launch_y = None;
+                self.air_peak_y = None;
                 self.hover_ticks = 0;
                 self.gravity_violations = 0;
                 self.air_speed_violations = 0;
                 self.spider_ticks = 0;
                 self.nofall_ticks = 0;
+                self.ground_spoof_ticks = 0;
+                self.phase_ticks = 0;
+                self.phase_last_at = None;
                 return None;
             }
 
+            let nearby_ground_special = env.old.slime
+                || env.new.slime
+                || env.below.slime
+                || env.old.honey
+                || env.new.honey
+                || env.below.honey
+                || env.old.bed
+                || env.new.bed
+                || env.below.bed
+                || env.old.climbable
+                || env.new.climbable
+                || env.below.climbable
+                || env.old.water
+                || env.new.water
+                || env.below.water;
+
             // Prevent spoofed MoveGround(on_ground=true) while rising or mid-air off-grid
-            // from resetting air_ticks / prev_dy / on_ground to bypass fly & highjump.
-            let spoofed_air_ground = mv.on_ground
-                && !prev_on_ground
-                && !vertical_effect_exempt
-                && !swimming
-                && !low_gravity_exempt
-                && (self.prev_dy > 0.08
-                    || (self.air_ticks > 0
-                        && self
-                            .last_pos
-                            .is_some_and(|(_, py, _)| is_off_ground_grid(py, 0.02))));
+            // (or confirmed no solid below when world tracking is active) from resetting air state.
+            let spoofed_air_ground = match (env.known, env.solid_below) {
+                (true, Some(false)) => {
+                    mv.on_ground
+                        && !vertical_effect_exempt
+                        && !swimming
+                        && !low_gravity_exempt
+                        && !medium_exempt
+                        && !self.in_bounce_grace(now)
+                        && !nearby_ground_special
+                }
+                (true, Some(true)) => false,
+                _ => {
+                    mv.on_ground
+                        && !prev_on_ground
+                        && !vertical_effect_exempt
+                        && !swimming
+                        && !low_gravity_exempt
+                        && (self.prev_dy > 0.08
+                            || (self.air_ticks > 0
+                                && self
+                                    .last_pos
+                                    .is_some_and(|(_, py, _)| is_off_ground_grid(py, 0.02))))
+                }
+            };
+
+            if env.known && env.solid_below == Some(false) && spoofed_air_ground && cfg.nofall {
+                self.ground_spoof_ticks = self.ground_spoof_ticks.saturating_add(1);
+                if self.ground_spoof_ticks >= 2 {
+                    let ticks = self.ground_spoof_ticks;
+                    self.ground_spoof_ticks = 0;
+                    return Some(self.flag(
+                        cfg,
+                        "nofall",
+                        format!("groundspoof (no solid below, ticks={ticks})"),
+                        2,
+                    ));
+                }
+            } else {
+                self.ground_spoof_ticks = 0;
+            }
 
             if mv.on_ground && !spoofed_air_ground {
                 self.on_ground = true;
@@ -343,12 +434,19 @@ impl AntiCheatState {
                 self.on_ground = mv.on_ground;
             }
 
-            if vertical_effect_exempt || swimming || low_gravity_exempt {
+            if vertical_effect_exempt
+                || swimming
+                || low_gravity_exempt
+                || medium_exempt
+                || bubble_exempt
+                || self.in_bounce_grace(now)
+            {
                 self.air_ticks = 0;
                 self.hover_ticks = 0;
                 self.gravity_violations = 0;
                 self.spider_ticks = 0;
                 self.nofall_ticks = 0;
+                self.ground_spoof_ticks = 0;
                 return None;
             }
 
@@ -381,6 +479,7 @@ impl AntiCheatState {
             self.last_valid_pos = Some((x, y, z));
             self.on_ground = mv.on_ground;
             self.air_launch_y = mv.on_ground.then_some(y);
+            self.air_peak_y = Some(y);
             self.last_move_at = Some(now);
             return None;
         };
@@ -394,11 +493,15 @@ impl AntiCheatState {
             self.prev_horiz = 0.0;
             self.air_ticks = 0;
             self.air_launch_y = None;
+            self.air_peak_y = Some(y);
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
             self.spider_ticks = 0;
             self.nofall_ticks = 0;
+            self.ground_spoof_ticks = 0;
+            self.phase_ticks = 0;
+            self.phase_last_at = None;
             self.speed_ticks = 0;
             self.last_move_at = Some(now);
             self.blink_burst_start = None;
@@ -417,7 +520,7 @@ impl AntiCheatState {
         self.prev_dy = dy;
         self.prev_horiz = horiz;
 
-        // Compute active effect and attribute scaling factors.
+        // Compute active effect, attribute, and surface scaling factors.
         let speed_lvl = self.effect_level(effect_id::SPEED, now);
         let jump_lvl = self.effect_level(effect_id::JUMP_BOOST, now);
         let dolphins_grace = self.effect_level(effect_id::DOLPHINS_GRACE, now) > 0;
@@ -428,10 +531,33 @@ impl AntiCheatState {
         if dolphins_grace {
             speed_scale = (speed_scale * 1.6).max(1.8);
         }
-        if swimming {
+        if swimming || in_water || in_bubble {
             let water_scale = 1.35 + 0.25 * self.attr_water_movement_efficiency.clamp(0.0, 1.0);
             speed_scale = speed_scale.max(water_scale);
         }
+        if ice_exempt {
+            speed_scale = (speed_scale * 2.0).max(2.0);
+        }
+
+        // Slime / bed bounce tracking: landing on slime or bed arms upward bounce arc grace
+        // scaled by fall height (~1.5s base, up to 4s for high falls).
+        let on_bounce_block =
+            env.known && (env.below.slime || env.below.bed || env.new.slime || env.new.bed);
+        if on_bounce_block {
+            let fall_h = self.air_peak_y.map_or(0.0, |peak| (peak - y).max(0.0));
+            let impact_speed = (-dy).max(-prev_dy).max(0.0);
+            if fall_h > 0.2 || impact_speed > 0.05 || !prev_on_ground || !mv.on_ground {
+                let is_slime = env.below.slime || env.new.slime;
+                let extra_ms = if is_slime {
+                    (fall_h * 50.0) as u64
+                } else {
+                    (fall_h * 30.0) as u64
+                };
+                let dur_ms = (BOUNCE_BASE_GRACE_MS + extra_ms).min(BOUNCE_MAX_GRACE_MS);
+                self.extend_bounce_grace(now + Duration::from_millis(dur_ms));
+            }
+        }
+        let bounce_exempt = self.in_bounce_grace(now);
 
         // 2b. ClickTP check: sudden large 3D teleport without a server teleport.
         let effective_max_tp = cfg
@@ -439,7 +565,7 @@ impl AntiCheatState {
             .max(cfg.max_horizontal_speed * speed_scale + 1.0);
         if cfg.click_tp && dist_3d > effective_max_tp {
             self.last_move_at = Some(now);
-            let tags = self.speed_modifier_tags(now);
+            let tags = self.speed_modifier_tags(now, ice_exempt);
             return Some(self.flag_movement(
                 cfg,
                 "clicktp",
@@ -453,16 +579,20 @@ impl AntiCheatState {
             ));
         }
 
-        // Elytra gliding (+2s post-glide grace): exempt fly, speed, highjump, nofall, blink, spider.
+        // Elytra gliding (+2s post-glide grace): exempt fly, speed, highjump, nofall, blink, spider, phase.
         if elytra_exempt {
             self.last_valid_pos = Some((x, y, z));
             self.air_ticks = 0;
             self.air_launch_y = None;
+            self.air_peak_y = Some(y);
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
             self.spider_ticks = 0;
             self.nofall_ticks = 0;
+            self.ground_spoof_ticks = 0;
+            self.phase_ticks = 0;
+            self.phase_last_at = None;
             self.speed_ticks = 0;
             self.last_move_at = Some(now);
             self.blink_burst_start = None;
@@ -492,7 +622,7 @@ impl AntiCheatState {
                         self.blink_burst_packets = 0;
                         self.blink_burst_dist = 0.0;
                         self.last_move_at = Some(now);
-                        let tags = self.speed_modifier_tags(now);
+                        let tags = self.speed_modifier_tags(now, ice_exempt);
                         return Some(self.flag_movement(
                             cfg,
                             "blink",
@@ -512,66 +642,162 @@ impl AntiCheatState {
         }
         self.last_move_at = Some(now);
 
-        // Conservative vanilla ladder/water vertical speed pattern exemptions (no block world data).
-        let is_ladder_up = !mv.on_ground && horiz <= 0.22 && (0.105..=0.125).contains(&dy);
-        let is_ladder_down = !mv.on_ground && horiz <= 0.22 && (-0.16..=-0.14).contains(&dy);
-        let is_water_rise = !mv.on_ground && horiz <= 0.22 && (0.02..=0.055).contains(&dy);
-        let is_water_sink = !mv.on_ground && horiz <= 0.22 && (-0.105..=-0.015).contains(&dy);
-        let is_liquid_or_ladder = is_ladder_up || is_ladder_down || is_water_rise || is_water_sink;
+        // 2d. Phase check: moving horizontally > 0.5 blocks in one tick into a full SOLID block
+        // where the player's shrunk AABB did not overlap a full SOLID block at the old position.
+        if cfg.phase && env.known {
+            if !env.old_in_solid && env.new_in_solid && horiz > 0.5 {
+                if self
+                    .phase_last_at
+                    .is_some_and(|t| now.saturating_duration_since(t) > PHASE_BUFFER_WINDOW)
+                {
+                    self.phase_ticks = 0;
+                }
+                self.phase_ticks = self.phase_ticks.saturating_add(1);
+                self.phase_last_at = Some(now);
+                if self.phase_ticks >= 2 {
+                    let ticks = self.phase_ticks;
+                    self.phase_ticks = 0;
+                    self.phase_last_at = None;
+                    return Some(self.flag_movement(
+                        cfg,
+                        "phase",
+                        format!("entered solid block horiz={horiz:.2} ticks={ticks}"),
+                        2,
+                    ));
+                }
+            } else if self
+                .phase_last_at
+                .is_some_and(|t| now.saturating_duration_since(t) > PHASE_BUFFER_WINDOW)
+            {
+                self.phase_ticks = 0;
+                self.phase_last_at = None;
+            }
+        } else {
+            self.phase_ticks = 0;
+            self.phase_last_at = None;
+        }
+
+        // Replace vertical-speed liquid/ladder heuristics with world facts when env is known.
+        let (is_ladder_up, is_water_rise, is_liquid_or_ladder) = if env.known {
+            (in_climbable, in_water || in_bubble, medium_exempt)
+        } else {
+            let ladder_up = !mv.on_ground && horiz <= 0.22 && (0.105..=0.125).contains(&dy);
+            let ladder_down = !mv.on_ground && horiz <= 0.22 && (-0.16..=-0.14).contains(&dy);
+            let water_rise = !mv.on_ground && horiz <= 0.22 && (0.02..=0.055).contains(&dy);
+            let water_sink = !mv.on_ground && horiz <= 0.22 && (-0.105..=-0.015).contains(&dy);
+            (
+                ladder_up,
+                water_rise,
+                ladder_up || ladder_down || water_rise || water_sink,
+            )
+        };
         let is_stationary_pos = !mv.on_ground && horiz < 1e-4 && dy.abs() < 1e-4;
 
-        // 3. NoFall / Grim-style 1/64 GroundSpoof check.
-        if cfg.nofall && !vertical_effect_exempt && !swimming && !low_gravity_exempt {
-            if mv.on_ground && dy < -0.05 && is_off_ground_grid(y, 1e-3) {
-                return Some(self.flag(
-                    cfg,
-                    "nofall",
-                    format!("groundspoof (y={y:.4} off 1/64 grid, dy={dy:.3})"),
-                    2,
-                ));
-            }
-            if mv.on_ground && dy < -0.5 {
-                if prev_on_ground {
-                    return Some(self.flag(
-                        cfg,
-                        "nofall",
-                        format!("steep fall claiming on_ground (dy={dy:.3})"),
-                        2,
-                    ));
+        // 3. NoFall / GroundSpoof check (exact with world tracking, 1/64-grid heuristic when unknown).
+        let nofall_exempt = vertical_effect_exempt
+            || swimming
+            || low_gravity_exempt
+            || medium_exempt
+            || on_bounce_block
+            || bounce_exempt;
+        if cfg.nofall && !nofall_exempt {
+            match (env.known, env.solid_below) {
+                (true, Some(false)) => {
+                    self.nofall_ticks = 0;
+                    let nearby_support = env.old.slime
+                        || env.new.slime
+                        || env.below.slime
+                        || env.old.honey
+                        || env.new.honey
+                        || env.below.honey
+                        || env.old.bed
+                        || env.new.bed
+                        || env.below.bed
+                        || env.old.climbable
+                        || env.new.climbable
+                        || env.below.climbable
+                        || env.old.water
+                        || env.new.water
+                        || env.below.water;
+                    if mv.on_ground && !nearby_support {
+                        self.ground_spoof_ticks = self.ground_spoof_ticks.saturating_add(1);
+                        if self.ground_spoof_ticks >= 2 {
+                            let ticks = self.ground_spoof_ticks;
+                            self.ground_spoof_ticks = 0;
+                            return Some(self.flag(
+                                cfg,
+                                "nofall",
+                                format!(
+                                    "groundspoof (no solid below at y={y:.4}, dy={dy:.3}, ticks={ticks})"
+                                ),
+                                2,
+                            ));
+                        }
+                    } else {
+                        self.ground_spoof_ticks = 0;
+                    }
                 }
-                // Single steep landing tick from air can be legitimate; require repeated claims.
-                self.nofall_ticks = self.nofall_ticks.saturating_add(2);
-                if self.nofall_ticks >= 3 {
-                    return Some(self.flag(
-                        cfg,
-                        "nofall",
-                        format!("repeated steep fall claiming on_ground (dy={dy:.3})"),
-                        2,
-                    ));
+                (true, Some(true)) => {
+                    // Solid support confirmed: never flag 1/64-grid groundspoof on stairs/slabs/carpets.
+                    self.ground_spoof_ticks = 0;
+                    self.nofall_ticks = 0;
                 }
-            } else if mv.on_ground && dy < -0.15 {
-                self.nofall_ticks = self.nofall_ticks.saturating_add(1);
-                if self.nofall_ticks >= 3 {
-                    return Some(self.flag(
-                        cfg,
-                        "nofall",
-                        format!(
-                            "sustained fall claiming on_ground (dy={dy:.3}, ticks={})",
-                            self.nofall_ticks
-                        ),
-                        1,
-                    ));
+                _ => {
+                    self.ground_spoof_ticks = 0;
+                    if mv.on_ground && dy < -0.05 && is_off_ground_grid(y, 1e-3) {
+                        return Some(self.flag(
+                            cfg,
+                            "nofall",
+                            format!("groundspoof (y={y:.4} off 1/64 grid, dy={dy:.3})"),
+                            2,
+                        ));
+                    }
+                    if mv.on_ground && dy < -0.5 {
+                        if prev_on_ground {
+                            return Some(self.flag(
+                                cfg,
+                                "nofall",
+                                format!("steep fall claiming on_ground (dy={dy:.3})"),
+                                2,
+                            ));
+                        }
+                        // Single steep landing tick from air can be legitimate; require repeated claims.
+                        self.nofall_ticks = self.nofall_ticks.saturating_add(2);
+                        if self.nofall_ticks >= 3 {
+                            return Some(self.flag(
+                                cfg,
+                                "nofall",
+                                format!("repeated steep fall claiming on_ground (dy={dy:.3})"),
+                                2,
+                            ));
+                        }
+                    } else if mv.on_ground && dy < -0.15 {
+                        self.nofall_ticks = self.nofall_ticks.saturating_add(1);
+                        if self.nofall_ticks >= 3 {
+                            return Some(self.flag(
+                                cfg,
+                                "nofall",
+                                format!(
+                                    "sustained fall claiming on_ground (dy={dy:.3}, ticks={})",
+                                    self.nofall_ticks
+                                ),
+                                1,
+                            ));
+                        }
+                    } else {
+                        self.nofall_ticks = 0;
+                    }
                 }
-            } else {
-                self.nofall_ticks = 0;
             }
         } else {
             self.nofall_ticks = 0;
+            self.ground_spoof_ticks = 0;
         }
 
         if mv.on_ground {
             self.air_ticks = 0;
             self.air_launch_y = Some(y);
+            self.air_peak_y = Some(y);
             self.hover_ticks = 0;
             self.gravity_violations = 0;
             self.air_speed_violations = 0;
@@ -579,8 +805,17 @@ impl AntiCheatState {
         } else {
             if prev_on_ground {
                 self.air_launch_y = Some(py);
+                self.air_peak_y = Some(py.max(y));
+            } else {
+                self.air_peak_y = Some(self.air_peak_y.map_or(py.max(y), |p| p.max(py).max(y)));
             }
-            if is_ladder_up || is_water_rise || swimming || vertical_effect_exempt {
+            if is_ladder_up
+                || is_water_rise
+                || swimming
+                || vertical_effect_exempt
+                || medium_exempt
+                || bounce_exempt
+            {
                 self.air_launch_y = Some(y);
             }
             self.air_ticks = self.air_ticks.saturating_add(1);
@@ -598,6 +833,8 @@ impl AntiCheatState {
             && !vertical_effect_exempt
             && !swimming
             && !low_gravity_exempt
+            && !bubble_exempt
+            && !bounce_exempt
         {
             if prev_on_ground && dy > max_takeoff_dy {
                 let tags = self.vertical_modifier_tags(now);
@@ -625,8 +862,17 @@ impl AntiCheatState {
             }
         }
 
-        // 3c. Step check: instant ground-to-ground vertical climb scaled by step_height attribute.
-        let max_step_dy = (self.attr_step_height.clamp(0.0, 10.0) + 0.02).max(0.62);
+        // 3c. Step check: instant ground-to-ground vertical climb scaled by step_height attribute
+        // and allowing short blocks (stairs/slabs/snow/chests) and tall blocks (1.5-tall fences/walls).
+        let mut max_step_dy = (self.attr_step_height.clamp(0.0, 10.0) + 0.02).max(0.62);
+        if env.known {
+            if env.new.short || env.below.short || env.old.short {
+                max_step_dy = max_step_dy.max(1.02);
+            }
+            if env.new.tall || env.below.tall {
+                max_step_dy = max_step_dy.max(1.55);
+            }
+        }
         if cfg.step && mv.on_ground && prev_on_ground && dy > max_step_dy {
             let tags = self.vertical_modifier_tags(now);
             return Some(self.flag_movement(
@@ -644,6 +890,8 @@ impl AntiCheatState {
             && !vertical_effect_exempt
             && !swimming
             && !is_liquid_or_ladder
+            && !bubble_exempt
+            && !bounce_exempt
             && !follows_gravity_arc
         {
             if !mv.on_ground && horiz < 0.15 && dy > 0.14 && dy < 0.45 {
@@ -670,7 +918,7 @@ impl AntiCheatState {
         if cfg.speed {
             let max_horiz = cfg.max_horizontal_speed * speed_scale;
             if horiz > max_horiz {
-                let tags = self.speed_modifier_tags(now);
+                let tags = self.speed_modifier_tags(now, ice_exempt);
                 return Some(self.flag_movement(
                     cfg,
                     "speed",
@@ -678,11 +926,15 @@ impl AntiCheatState {
                     2,
                 ));
             }
-            let sustained_limit = 0.62 * speed_scale;
+            let sustained_limit = if ice_exempt {
+                0.75 * speed_scale
+            } else {
+                0.62 * speed_scale
+            };
             if horiz > sustained_limit {
                 self.speed_ticks = self.speed_ticks.saturating_add(1);
                 if self.speed_ticks >= 8 {
-                    let tags = self.speed_modifier_tags(now);
+                    let tags = self.speed_modifier_tags(now, ice_exempt);
                     return Some(self.flag_movement(
                         cfg,
                         "speed",
@@ -698,6 +950,8 @@ impl AntiCheatState {
             }
             if !swimming
                 && !dolphins_grace
+                && !medium_exempt
+                && !ice_exempt
                 && !mv.on_ground
                 && !prev_on_ground
                 && self.air_ticks >= 2
@@ -707,7 +961,7 @@ impl AntiCheatState {
                 if horiz > air_gate && horiz > max_air_horiz {
                     self.air_speed_violations = self.air_speed_violations.saturating_add(1);
                     if self.air_speed_violations >= 4 {
-                        let tags = self.speed_modifier_tags(now);
+                        let tags = self.speed_modifier_tags(now, ice_exempt);
                         return Some(self.flag_movement(
                             cfg,
                             "speed",
@@ -730,11 +984,15 @@ impl AntiCheatState {
         // 5. Fly check: Grim-style vertical gravity prediction + ground-spoofed vertical climb.
         let max_ground_climb_dy = (max_step_dy + 0.03).max(0.65);
         let dolphins_water_glide = dolphins_grace && (-0.15..=0.15).contains(&dy);
+        let bounce_upward_exempt = bounce_exempt && dy > -0.15;
         if cfg.fly
             && !vertical_effect_exempt
             && !swimming
             && !low_gravity_exempt
             && !dolphins_water_glide
+            && !medium_exempt
+            && !bubble_exempt
+            && !bounce_upward_exempt
         {
             if mv.on_ground {
                 if prev_on_ground && dy > max_ground_climb_dy {
@@ -816,6 +1074,9 @@ impl AntiCheatState {
             && self.hover_ticks == 0
             && self.speed_ticks == 0
             && self.spider_ticks == 0
+            && self.ground_spoof_ticks == 0
+            && self.phase_ticks == 0
+            && !(env.known && env.new_in_solid)
         {
             self.last_valid_pos = Some((x, y, z));
         }

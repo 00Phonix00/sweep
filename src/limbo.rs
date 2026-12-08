@@ -42,6 +42,9 @@ const MAX_CAPTURED_PACKETS: usize = 4096;
 const MAX_PACKET_BYTES: usize = 16 * 1024 * 1024;
 const PROBE_PLAYER_NAME: &str = "SweepLimbo";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_PROBE_DRAIN_PACKETS: usize = 1024;
+const MAX_PROBE_DRAIN_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -826,7 +829,7 @@ async fn probe_backend_inner(
     .await?;
 
     let mut cfg_packets = Vec::new();
-    timeout(PROBE_TIMEOUT, async {
+    let cap = timeout(PROBE_TIMEOUT, async {
         loop {
             let p = conn.read().await?;
             if p.id == ids.cfg_cb_keepalive {
@@ -863,19 +866,48 @@ async fn probe_backend_inner(
                 conn.send(&Packet::new(ids.play_sb_keepalive, p.data))
                     .await?;
             } else if p.id == ids.play_cb_login {
-                let cap = Capture::new(protocol, cfg_packets, p.data);
-                store.insert(cap.clone());
-                if let Err(e) = store.save_to_dir(limbo_dir, &cap).await {
-                    tracing::debug!("failed to persist limbo capture for {protocol}: {e:#}");
-                }
-                return Ok(());
+                return Ok(Capture::new(protocol, cfg_packets, p.data));
             } else if p.id == ids.play_cb_disconnect {
                 bail!("backend disconnected probe before play login");
             }
         }
     })
     .await
-    .map_err(|_| anyhow::anyhow!("probe timed out"))?
+    .map_err(|_| anyhow::anyhow!("probe timed out"))??;
+
+    store.insert(cap.clone());
+    close_politely(conn).await;
+    if let Err(e) = store.save_to_dir(limbo_dir, &cap).await {
+        tracing::debug!("failed to persist limbo capture for {protocol}: {e:#}");
+    }
+    Ok(())
+}
+
+/// Half-closes the write side (`TCP FIN`) and drains in-flight packets briefly until the
+/// peer closes its side, preventing a `TCP RST` caused by closing a socket with unread bytes
+/// in its receive buffer.
+async fn close_politely(conn: Conn) {
+    close_politely_with(conn, PROBE_CLOSE_TIMEOUT).await;
+}
+
+async fn close_politely_with(conn: Conn, drain_timeout: Duration) {
+    let Conn { mut reader, writer } = conn;
+    // Dropping Tokio's OwnedWriteHalf calls shutdown(Shutdown::Write) and sends a clean FIN.
+    drop(writer);
+    let _ = timeout(drain_timeout, async {
+        let mut packets = 0usize;
+        let mut bytes = 0usize;
+        while packets < MAX_PROBE_DRAIN_PACKETS && bytes < MAX_PROBE_DRAIN_BYTES {
+            match reader.read_raw().await {
+                Ok(Some(raw)) => {
+                    packets += 1;
+                    bytes = bytes.saturating_add(raw.payload_len);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -1009,5 +1041,78 @@ mod tests {
         let heights = parse_dimension_heights(767, &[w.packet(ids.cfg_cb_registry)]);
         assert_eq!(heights.get(&vec![0]).copied(), Some(32));
         assert_eq!(heights.get(&vec![1]).copied(), Some(16));
+    }
+
+    #[tokio::test]
+    async fn close_politely_avoids_rst_with_unread_packets() {
+        let mut listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for _ in 0..10 {
+            let server_task = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let mut srv = Conn::new(s);
+                for i in 0..8u8 {
+                    srv.send(&Packet::new(i32::from(i), vec![i; 512]))
+                        .await
+                        .unwrap();
+                }
+                let eof = srv.reader.read().await.unwrap();
+                assert!(eof.is_none(), "expected clean EOF, not a packet");
+                listener
+            });
+
+            let mut cli = Conn::new(TcpStream::connect(addr).await.unwrap());
+            let first = cli.read().await.unwrap();
+            assert_eq!(first.id, 0);
+            close_politely(cli).await;
+            listener = server_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn close_politely_is_bounded_when_peer_keeps_writing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut srv = Conn::new(s);
+            for _ in 0..(MAX_PROBE_DRAIN_PACKETS + 16) {
+                if srv.send(&Packet::new(0x01, vec![0u8; 32])).await.is_err() {
+                    break;
+                }
+            }
+            // Hold the socket open without closing until dropped by the test.
+            srv
+        });
+
+        let cli = Conn::new(TcpStream::connect(addr).await.unwrap());
+        // Should hit MAX_PROBE_DRAIN_PACKETS and return immediately without waiting for timeout.
+        timeout(
+            Duration::from_secs(2),
+            close_politely_with(cli, Duration::from_secs(30)),
+        )
+        .await
+        .expect("close_politely must stop at packet cap");
+        let _srv = server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_politely_respects_drain_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            // Never close or send anything.
+            s
+        });
+
+        let cli = Conn::new(TcpStream::connect(addr).await.unwrap());
+        timeout(
+            Duration::from_secs(2),
+            close_politely_with(cli, Duration::ZERO),
+        )
+        .await
+        .expect("close_politely must honor drain_timeout");
+        let _srv = server_task.await.unwrap();
     }
 }

@@ -149,6 +149,8 @@ pub struct Ids {
     pub play_cb_rel_entity_move: i32,
     pub play_cb_entity_move_look: i32,
     pub play_cb_entity_position_sync: Option<i32>,
+    pub play_cb_block_change: i32,
+    pub play_cb_multi_block_change: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -859,6 +861,20 @@ pub fn ids(protocol: i32) -> Option<Ids> {
         ),
         play_cb_entity_position_sync: (pr >= V1_21_2)
             .then(|| pick(pr, &[(V1_21_2, 0x20), (V1_21_5, 0x1F), (V1_21_9, 0x23)])),
+        play_cb_block_change: pick(pr, &[(V1_20_2, 0x09), (V1_21_5, 0x08)]),
+        play_cb_multi_block_change: pick(
+            pr,
+            &[
+                (V1_20_2, 0x45),
+                (V1_20_3, 0x47),
+                (V1_20_5, 0x49),
+                (V1_21_2, 0x4E),
+                (V1_21_5, 0x4D),
+                (V1_21_9, 0x52),
+                (V26_1, 0x54),
+                (V26_3, 0x56),
+            ],
+        ),
     })
 }
 
@@ -935,6 +951,8 @@ mod tests {
         assert_eq!(v.play_cb_rel_entity_move, 0x2C);
         assert_eq!(v.play_cb_entity_move_look, 0x2D);
         assert_eq!(v.play_cb_entity_position_sync, None);
+        assert_eq!(v.play_cb_block_change, 0x09);
+        assert_eq!(v.play_cb_multi_block_change, 0x45);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -953,6 +971,8 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x17);
         assert_eq!(v.play_sb_move_pos_rot, 0x18);
+        assert_eq!(v.play_cb_block_change, 0x09);
+        assert_eq!(v.play_cb_multi_block_change, 0x47);
 
         let v = ids(769).unwrap(); // 1.21.4
         assert_eq!(v.play_cb_update_objectives, 0x64);
@@ -1005,8 +1025,12 @@ mod tests {
         assert_eq!(v.play_sb_attack, None);
         assert_eq!(v.play_sb_move_pos, 0x1D);
         assert_eq!(v.play_sb_move_pos_rot, 0x1E);
+        assert_eq!(v.play_cb_block_change, 0x08);
+        assert_eq!(v.play_cb_multi_block_change, 0x52);
 
         let v = ids(766).unwrap(); // 1.20.5-1.20.6
+        assert_eq!(v.play_cb_block_change, 0x09);
+        assert_eq!(v.play_cb_multi_block_change, 0x49);
         assert_eq!(v.play_cb_teams, 0x60);
         assert_eq!(v.play_cb_title_text, 0x65);
         assert_eq!(v.play_cb_title_subtitle, 0x63);
@@ -1030,6 +1054,8 @@ mod tests {
         assert_eq!(v.play_sb_move_pos_rot, 0x1B);
 
         let v = ids(768).unwrap(); // 1.21.2-1.21.3
+        assert_eq!(v.play_cb_block_change, 0x09);
+        assert_eq!(v.play_cb_multi_block_change, 0x4E);
         assert_eq!(v.play_cb_teams, 0x67);
         assert_eq!(v.play_cb_title_text, 0x6C);
         assert_eq!(v.play_cb_title_subtitle, 0x6A);
@@ -1053,6 +1079,8 @@ mod tests {
         assert_eq!(v.play_sb_move_pos_rot, 0x1D);
 
         let v = ids(770).unwrap(); // 1.21.5
+        assert_eq!(v.play_cb_block_change, 0x08);
+        assert_eq!(v.play_cb_multi_block_change, 0x4D);
         assert_eq!(v.play_cb_teams, 0x66);
         assert_eq!(v.play_cb_title_text, 0x6B);
         assert_eq!(v.play_cb_title_subtitle, 0x69);
@@ -1117,8 +1145,12 @@ mod tests {
         assert_eq!(v.play_cb_position, 0x48);
         assert_eq!(v.play_cb_update_view_position, 0x5E);
         assert_eq!(v.play_sb_teleport_confirm, 0x00);
+        assert_eq!(v.play_cb_block_change, 0x08);
+        assert_eq!(v.play_cb_multi_block_change, 0x54);
 
         let v = ids(776).unwrap(); // 26.2
+        assert_eq!(v.play_cb_block_change, 0x08);
+        assert_eq!(v.play_cb_multi_block_change, 0x54);
         assert_eq!(v.play_cb_plugin, 0x18);
         assert_eq!(v.play_sb_plugin, 0x16);
         assert_eq!(v.play_sb_chat, 0x09);
@@ -1256,5 +1288,7 @@ mod tests {
         assert_eq!(v.play_cb_rel_entity_move, 0x36);
         assert_eq!(v.play_cb_entity_move_look, 0x37);
         assert_eq!(v.play_cb_entity_position_sync, Some(0x23));
+        assert_eq!(v.play_cb_block_change, 0x08);
+        assert_eq!(v.play_cb_multi_block_change, 0x56);
     }
 }

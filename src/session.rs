@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::gui;
 
 use crate::admin;
-use crate::anticheat::{self, AntiCheatState};
+use crate::anticheat::{self, AntiCheatState, world::World as AntiCheatWorld};
 use crate::auth::{self, KeyPair, Profile, Property};
 use crate::backend::{self, Player};
 use crate::balance;
@@ -346,6 +346,8 @@ pub enum Control {
         port: u16,
     },
     Restart,
+    #[cfg(test)]
+    InspectAcWorld(Box<dyn FnOnce(&AntiCheatWorld) + Send>),
 }
 
 impl Proxy {
@@ -1345,6 +1347,21 @@ impl Proxy {
         if let Some(entry) = self.players.lock().unwrap().get_mut(&uuid) {
             entry.properties = Arc::new(properties);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn inspect_ac_world<R: Send + 'static>(
+        &self,
+        uuid: Uuid,
+        f: impl FnOnce(&AntiCheatWorld) -> R + Send + 'static,
+    ) -> Option<R> {
+        let tx = self.players.lock().unwrap().get(&uuid)?.control.clone();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(Control::InspectAcWorld(Box::new(move |w| {
+            let _ = reply_tx.send(f(w));
+        })))
+        .ok()?;
+        reply_rx.await.ok()
     }
 
     fn sample_players(&self) -> Vec<serde_json::Value> {
@@ -5570,6 +5587,7 @@ async fn login(
         dimension_heights: HashMap::new(),
         pending_transfer: None,
         anticheat: AntiCheatState::default(),
+        ac_world: AntiCheatWorld::new(protocol),
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -5808,6 +5826,8 @@ struct Session<'a> {
     pending_transfer: Option<(String, u16)>,
     /// Integrated proxy-level anti-cheat state.
     anticheat: AntiCheatState,
+    /// Lightweight per-player block world tracker for the anti-cheat.
+    ac_world: AntiCheatWorld,
 }
 
 #[derive(Default)]
@@ -6724,6 +6744,11 @@ impl Session<'_> {
                     Ok(Flow::Stop)
                 }
             }
+            #[cfg(test)]
+            Control::InspectAcWorld(f) => {
+                f(&self.ac_world);
+                Ok(Flow::Continue)
+            }
         }
     }
 
@@ -6897,6 +6922,12 @@ impl Session<'_> {
         true
     }
 
+    fn ac_world_tracking_active(&self) -> bool {
+        self.ac_world.is_supported()
+            && self.anticheat_active()
+            && self.proxy.cfg().anticheat.world_tracking
+    }
+
     async fn handle_anticheat_violation(
         &mut self,
         v: anticheat::Violation,
@@ -6985,6 +7016,11 @@ impl Session<'_> {
         let Some(mv) = mv else {
             return Ok(AntiCheatAction::Allow);
         };
+        if let Some((x, _, z)) = mv.pos
+            && self.ac_world_tracking_active()
+        {
+            self.ac_world.on_player_pos(x, z);
+        }
         let cfg = self.proxy.cfg();
         let Some(v) = self.anticheat.check_move(&cfg.anticheat, mv, now) else {
             return Ok(AntiCheatAction::Allow);
@@ -6995,18 +7031,33 @@ impl Session<'_> {
     fn observe_backend_anticheat(&mut self, p: &Packet) {
         let ids = self.ids;
         let now = Instant::now();
+        let track_world = self.ac_world_tracking_active();
         if p.id == ids.play_cb_login {
             if let Ok(info) = swap::parse_login(&p.data, self.player.protocol) {
                 self.anticheat.on_login(info.entity_id, info.game_mode, now);
+                if track_world {
+                    self.ac_world
+                        .on_login(Some(&info.dimension), Some(info.view_distance));
+                }
             } else if let Ok(eid) = p.reader().i32() {
                 self.anticheat.on_login(eid, 0, now);
+                if track_world {
+                    self.ac_world.on_login(None, None);
+                }
             }
         } else if p.id == ids.play_cb_respawn {
             let gm = anticheat::parse_cb_respawn_gamemode(&p.data, self.player.protocol);
             self.anticheat.on_respawn(gm, now);
+            if track_world {
+                let dim = swap::parse_respawn_dimension(&p.data, self.player.protocol).ok();
+                self.ac_world.on_respawn(dim.as_ref());
+            }
         } else if p.id == ids.play_cb_position {
             if let Some(sp) = anticheat::parse_cb_position(&p.data, self.player.protocol) {
                 self.anticheat.on_server_position(sp, now);
+                if track_world && !sp.rel_x && !sp.rel_z {
+                    self.ac_world.on_player_pos(sp.x, sp.z);
+                }
             }
         } else if p.id == ids.play_cb_abilities {
             if let Some(allow) = anticheat::parse_cb_abilities(&p.data) {
@@ -7043,6 +7094,18 @@ impl Session<'_> {
             && let Some(eids) = anticheat::parse_cb_remove_entities(&p.data)
         {
             self.anticheat.on_entities_remove(&eids);
+        } else if track_world {
+            if p.id == ids.play_cb_map_chunk {
+                self.ac_world.on_chunk_data(&p.data);
+            } else if p.id == ids.play_cb_unload_chunk {
+                self.ac_world.on_unload_chunk(&p.data);
+            } else if p.id == ids.play_cb_block_change {
+                self.ac_world.on_block_change(&p.data);
+            } else if p.id == ids.play_cb_multi_block_change {
+                self.ac_world.on_multi_block_change(&p.data);
+            } else if p.id == ids.play_cb_update_view_position {
+                self.ac_world.on_view_position(&p.data);
+            }
         }
     }
 
@@ -7183,6 +7246,7 @@ impl Session<'_> {
                     self.spawned_npcs.clear();
                     self.clear_pos();
                     self.anticheat.on_reset(Instant::now());
+                    self.ac_world.on_config_start();
                     self.last_right_click = None;
                     // The client left play: it closes its screens itself.
                     self.clear_gui_on_switch(false).await?;
@@ -7285,6 +7349,7 @@ impl Session<'_> {
                     self.spawned_npcs.clear();
                     self.clear_pos();
                     self.anticheat.on_reset(Instant::now());
+                    self.ac_world.on_config_start();
                     self.last_right_click = None;
                     if let Some((host, port)) = self.pending_transfer.take() {
                         if let Some(id) = self.ids.cfg_cb_transfer {
@@ -7298,6 +7363,9 @@ impl Session<'_> {
                         self.replay_client_settings().await?;
                     }
                     for p in std::mem::take(&mut self.pending_to_client) {
+                        if p.id == ids.cfg_cb_registry && self.ac_world_tracking_active() {
+                            self.ac_world.on_registry_data(&p.data);
+                        }
                         hash_registry_packet(&ids, &mut self.config_hash, &p);
                         self.send_client(&p).await?;
                     }
@@ -7456,6 +7524,15 @@ impl Session<'_> {
         {
             return true;
         }
+        if self.ac_world_tracking_active()
+            && (id == ids.play_cb_map_chunk
+                || id == ids.play_cb_unload_chunk
+                || id == ids.play_cb_block_change
+                || id == ids.play_cb_multi_block_change
+                || id == ids.play_cb_update_view_position)
+        {
+            return true;
+        }
         if let Some(t) = &self.play {
             let pp = t.pp;
             let opt = Some(id);
@@ -7484,10 +7561,11 @@ impl Session<'_> {
         if self.state == State::Play && !self.awaiting_login {
             // Chunk packets are the largest in Play and only need their leading (x, z)
             // coordinates tracked for seamless world unloading: peek 8 bytes and forward raw.
-            if self
-                .play
-                .as_ref()
-                .is_some_and(|t| t.pp.cb_map_chunk == Some(raw.id))
+            if !self.ac_world_tracking_active()
+                && self
+                    .play
+                    .as_ref()
+                    .is_some_and(|t| t.pp.cb_map_chunk == Some(raw.id))
                 && let Ok(coords) = raw.peek_payload::<8>()
             {
                 let x = i32::from_be_bytes(coords[0..4].try_into().unwrap());
@@ -7518,6 +7596,9 @@ impl Session<'_> {
                         std::slice::from_ref(&p),
                     );
                     self.dimension_heights.extend(parsed);
+                    if self.ac_world_tracking_active() {
+                        self.ac_world.on_registry_data(&p.data);
+                    }
                 }
                 if self.proxy.limbo_active() && limbo::is_captured_config_packet(&self.ids, p.id) {
                     self.pending_capture.push(p.clone());
@@ -8326,10 +8407,12 @@ impl Session<'_> {
             return Ok(Seamless::Fallback(vec![]));
         };
         let capture_active = self.proxy.limbo_active();
+        let ac_world_active = self.ac_world_tracking_active();
         self.replay_client_settings().await?;
         let known_packs = self.known_packs.clone();
         let mut captured = Vec::new();
         let mut new_heights = HashMap::new();
+        let mut new_ac_bounds = HashMap::new();
         let backend = self.backend.as_mut().expect("backend present");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut hash = Sha256::new();
@@ -8382,6 +8465,9 @@ impl Session<'_> {
                 if !new_heights.is_empty() {
                     self.dimension_heights = new_heights;
                 }
+                if !new_ac_bounds.is_empty() {
+                    self.ac_world.extend_dimension_bounds(new_ac_bounds);
+                }
                 let got: [u8; 32] = hash.finalize().into();
                 if got == expected {
                     let _ = w.write(&Packet::new(ids.cfg_sb_finish_ack, vec![])).await;
@@ -8417,6 +8503,12 @@ impl Session<'_> {
                         self.player.protocol,
                         std::slice::from_ref(&p),
                     ));
+                    if ac_world_active {
+                        new_ac_bounds.extend(anticheat::world::parse_dimension_bounds(
+                            self.player.protocol,
+                            &p.data,
+                        ));
+                    }
                 }
                 if capture_active && limbo::is_captured_config_packet(&ids, p.id) {
                     captured.push(p.clone());

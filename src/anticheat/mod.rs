@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+mod blocks;
 mod combat;
 mod movement;
 mod parse;
 #[cfg(test)]
 mod tests;
+pub mod world;
 
 pub use parse::*;
 
@@ -93,6 +95,8 @@ pub struct AntiCheatConfig {
     pub killaura: bool,
     /// Detect attacks whose look ray misses the target entity's generously expanded hitbox.
     pub hitboxes: bool,
+    /// Track nearby chunks and block states per player so movement checks know about water, ladders, ice, etc.
+    pub world_tracking: bool,
 }
 
 impl Default for AntiCheatConfig {
@@ -124,6 +128,7 @@ impl Default for AntiCheatConfig {
             max_reach: 3.4,
             killaura: true,
             hitboxes: true,
+            world_tracking: true,
         }
     }
 }

@@ -29,7 +29,7 @@ fn setup_player(cfg: &AntiCheatConfig, base: Instant, t: Instant, yaw: f32) -> A
         on_ground: true,
     };
     ac.on_move_rotation(mv.rot);
-    assert!(ac.check_move(cfg, mv, t).is_none());
+    assert!(ac.check_move(cfg, mv, &MoveEnv::unknown(), t).is_none());
     ac
 }
 
@@ -267,7 +267,7 @@ fn sneak_eye_height_reach_and_sneak_parsers() {
     };
     ac.on_move_rotation(mv.rot);
     assert!(
-        ac.check_move(&cfg, mv, t + Duration::from_millis(50))
+        ac.check_move(&cfg, mv, &MoveEnv::unknown(), t + Duration::from_millis(50))
             .is_none()
     );
     ac.on_entity_spawn(20, P767_PLAYER, 0.0, 60.0, 0.0, p::V1_21, t);

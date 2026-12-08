@@ -305,6 +305,7 @@ max_packets_per_sec = 26
 high_jump = true
 step = true
 spider = true
+phase = true
 velocity = true
 reach = true
 max_reach = 3.4

@@ -96,6 +96,13 @@ impl BlockClass {
     pub const fn is_solid_support(self) -> bool {
         (self.0 & Self::SUPPORT_MASK) != 0
     }
+
+    /// Returns `true` for full-cube `SOLID` blocks (excluding partial `SHORT`/`TALL` and `UNKNOWN`).
+    #[inline]
+    pub const fn is_solid_full(self) -> bool {
+        (self.0 & Self::SOLID.0) != 0
+            && (self.0 & (Self::SHORT.0 | Self::TALL.0 | Self::UNKNOWN.0)) == 0
+    }
 }
 
 impl BitOr for BlockClass {
@@ -827,6 +834,90 @@ impl World {
             }
         }
         if any_unknown { None } else { Some(false) }
+    }
+
+    /// Returns the union of block classes for cells immediately below the player's
+    /// feet (`[y - 0.55, y - 1e-4]`) across `±half_width` in X/Z, for ground-type
+    /// movement effects (ice, slime, bed, honey, soul sand, short/tall blocks).
+    pub fn touching_below(&self, x: f64, y: f64, z: f64, half_width: f64) -> EnvFlags {
+        let mut flags = EnvFlags::default();
+        if self.table.is_none()
+            || !x.is_finite()
+            || !y.is_finite()
+            || !z.is_finite()
+            || !half_width.is_finite()
+            || !(0.0..=4.0).contains(&half_width)
+            || x.abs() > MAX_QUERY_COORD
+            || y.abs() > MAX_QUERY_COORD
+            || z.abs() > MAX_QUERY_COORD
+        {
+            flags.unknown = true;
+            return flags;
+        }
+
+        let min_x = (x - half_width).floor() as i32;
+        let max_x = (x + half_width).floor() as i32;
+        let min_z = (z - half_width).floor() as i32;
+        let max_z = (z + half_width).floor() as i32;
+        let min_y = (y - 0.55).floor() as i32;
+        let max_y = (y - 1e-4).floor() as i32;
+
+        for bx in min_x..=max_x {
+            for bz in min_z..=max_z {
+                for by in min_y..=max_y {
+                    match self.class_at(bx, by, bz) {
+                        Some(cls) => flags.merge(cls),
+                        None => flags.unknown = true,
+                    }
+                }
+            }
+        }
+        flags
+    }
+
+    /// Returns whether the player's AABB shrunk by `0.05` on every face overlaps
+    /// a full `SOLID` block (skipping `SHORT`/`TALL` blocks).
+    ///
+    /// Returns `None` if world tracking is unavailable, coordinates are invalid,
+    /// or any intersected cell is unloaded/`UNKNOWN`.
+    pub fn overlaps_solid_full(&self, x: f64, y: f64, z: f64, height: f64) -> Option<bool> {
+        self.table?;
+        if !x.is_finite()
+            || !y.is_finite()
+            || !z.is_finite()
+            || !height.is_finite()
+            || !(0.1..=4.0).contains(&height)
+            || x.abs() > MAX_QUERY_COORD
+            || y.abs() > MAX_QUERY_COORD
+            || z.abs() > MAX_QUERY_COORD
+        {
+            return None;
+        }
+
+        const SHRINK: f64 = 0.05;
+        let hw = (PLAYER_HALF_WIDTH - SHRINK).max(0.0);
+        let min_x = (x - hw).floor() as i32;
+        let max_x = (x + hw).floor() as i32;
+        let min_y = (y + SHRINK).floor() as i32;
+        let max_y = (y + height - SHRINK).floor() as i32;
+        let min_z = (z - hw).floor() as i32;
+        let max_z = (z + hw).floor() as i32;
+
+        let mut any_solid = false;
+        for bx in min_x..=max_x {
+            for bz in min_z..=max_z {
+                for by in min_y..=max_y {
+                    let cls = self.class_at(bx, by, bz)?;
+                    if cls.is_unknown() {
+                        return None;
+                    }
+                    if cls.is_solid_full() {
+                        any_solid = true;
+                    }
+                }
+            }
+        }
+        Some(any_solid)
     }
 }
 

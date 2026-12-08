@@ -149,7 +149,9 @@ pub(crate) fn ray_intersects_aabb(
 impl AntiCheatState {
     /// Returns the maximum allowed melee reach in blocks.
     pub fn reach_limit(&self, cfg: &AntiCheatConfig) -> f64 {
-        cfg.max_reach
+        let bonus =
+            (self.attr_entity_interaction_range - DEFAULT_ENTITY_INTERACTION_RANGE).max(0.0);
+        cfg.max_reach + bonus
     }
 
     /// Returns `true` if any currently tracked entity is a slime or magma cube

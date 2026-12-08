@@ -2607,3 +2607,603 @@ fn aim_is_alert_only_unless_punish_vl_is_set() {
     );
     assert_eq!(cfg.check_punish_vl("aim"), 40);
 }
+
+#[test]
+fn all_known_checks_have_enabled_toggle_and_aim_formats_alert_only() {
+    let mut cfg = AntiCheatConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    for &check in KNOWN_CHECKS {
+        assert_eq!(
+            cfg.check_enabled(check),
+            Some(true),
+            "check {check} must report enabled status"
+        );
+    }
+    cfg.velocity = false;
+    cfg.aim = false;
+    cfg.invalid_interact = false;
+    assert_eq!(cfg.check_enabled("velocity"), Some(false));
+    assert_eq!(cfg.check_enabled("aim"), Some(false));
+    assert_eq!(cfg.check_enabled("invalid_interact"), Some(false));
+
+    let lines = staff::cmd_checks(&cfg, &[]);
+    assert!(
+        lines.iter().all(|l| !l.contains("[n/a]")),
+        "no known check should show [n/a]: {lines:?}"
+    );
+    let aim_line = lines.iter().find(|l| l.contains("aim")).unwrap();
+    assert!(
+        aim_line.contains("punish=alert-only") && !aim_line.contains("4294967295"),
+        "aim should display alert-only instead of u32::MAX: {aim_line}"
+    );
+}
+
+#[test]
+fn on_reset_clears_packets_and_aim_while_preserving_vls_and_exemptions() {
+    let cfg = enabled_cfg();
+    let base = Instant::now();
+    let mut t = after_join(base);
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+
+    // Accumulate VL and set a temporary exemption.
+    let v = ac
+        .check_move(
+            &cfg,
+            MovePacket {
+                pos: None,
+                rot: Some((0.0, 95.0)),
+                on_ground: true,
+            },
+            t,
+        )
+        .unwrap();
+    assert_eq!(v.vl, 5);
+    ac.set_exempt(Some("fly"), Some(t + Duration::from_secs(60)));
+
+    // Populate packet and aim transient state.
+    ac.on_update_health(0.0);
+    ac.on_open_screen(3, 2, p::V1_21_9);
+    ac.on_cb_held_item_slot(4);
+    assert!(ac.check_aim_rotation(&cfg, 0.0, 0.0, t).is_none());
+    t += Duration::from_millis(50);
+    assert!(ac.check_aim_rotation(&cfg, 150.0, 0.0, t).is_none());
+
+    // Reset (server switch / config start): per-world packet/aim state resets, VL & exemptions persist.
+    t += Duration::from_millis(50);
+    ac.on_reset(t);
+
+    assert_eq!(ac.check_vl("bad_packets"), 5);
+    assert!(ac.is_exempt("fly", t));
+
+    // Dead state was cleared -> 2 interacts do not flag invalid_interact.
+    assert!(ac.check_interact(&cfg, 100, false, t).is_none());
+    assert!(ac.check_interact(&cfg, 100, false, t).is_none());
+
+    // Open container was cleared -> attack does not flag multi_interact.
+    ac.on_entity_spawn(100, 128, 0.0, 64.0, 2.0, p::V1_21, t);
+    assert!(ac.check_attack(&cfg, 100, 0, t).is_none());
+
+    // Aim pending snap was cleared -> immediate attack does not count as snap-attack.
+    for _ in 0..3 {
+        assert!(ac.on_aim_attack(&cfg, t).is_none());
+    }
+}
+
+#[test]
+fn first_unknown_teleport_confirm_suppresses_punishment_action_and_crossing() {
+    let mut cfg = enabled_cfg();
+    cfg.vl_kick = 1;
+    cfg.punish_commands = vec!["kick <player> <check>".into()];
+    let base = Instant::now();
+    let t = after_join(base);
+    let mut ac = AntiCheatState::new(base);
+
+    // 1st unknown teleport confirm flags VL=1, but must NOT trigger ViolationAction::Commands
+    // and must NOT consume the punishment crossing or cooldown.
+    let res1 = ac.on_teleport_confirm_checked(&cfg, Some(999), t);
+    let TeleportConfirmResult::Unknown(Some(v1)) = res1 else {
+        panic!("expected Unknown(Some(v1)), got {res1:?}");
+    };
+    assert_eq!(v1.vl, 1);
+    assert_eq!(v1.action, ViolationAction::None);
+    assert!(!v1.should_kick);
+    assert!(ac.last_punish_at().is_none());
+
+    // 2nd unknown confirm DOES trigger punishment.
+    let res2 = ac.on_teleport_confirm_checked(&cfg, Some(1000), t + Duration::from_millis(50));
+    let TeleportConfirmResult::Unknown(Some(v2)) = res2 else {
+        panic!("expected Unknown(Some(v2)), got {res2:?}");
+    };
+    assert_eq!(v2.vl, 2);
+    assert_eq!(v2.action, ViolationAction::Commands);
+}
+
+#[test]
+fn rollback_violation_restores_vl_punishment_and_setback_state() {
+    let mut cfg = enabled_cfg();
+    cfg.vl_kick = 5;
+    cfg.setback = true;
+    let base = Instant::now();
+    let mut t = after_join(base);
+    let mut ac = AntiCheatState::new(base);
+
+    // 1. Roll back a first violation that crossed vl_kick -> VL back to 0, crossing reset.
+    let v1 = ac
+        .check_move(
+            &cfg,
+            MovePacket {
+                pos: None,
+                rot: Some((0.0, 95.0)),
+                on_ground: true,
+            },
+            t,
+        )
+        .unwrap();
+    assert_eq!(v1.vl, 5);
+    assert_eq!(v1.action, ViolationAction::Kick);
+    ac.rollback_violation(&v1);
+    assert_eq!(ac.check_vl("bad_packets"), 0);
+    assert_eq!(ac.vl(), 0);
+    assert!(ac.last_punish_at().is_none());
+
+    // Next real bad_packets flag still crosses vl_kick and kicks.
+    t += Duration::from_millis(50);
+    let v2 = ac
+        .check_move(
+            &cfg,
+            MovePacket {
+                pos: None,
+                rot: Some((0.0, 95.0)),
+                on_ground: true,
+            },
+            t,
+        )
+        .unwrap();
+    assert_eq!(v2.vl, 5);
+    assert_eq!(v2.action, ViolationAction::Kick);
+
+    // 2. Roll back a movement setback violation -> pending setback ID removed and last_pos restored.
+    cfg.vl_kick = 50;
+    let mut ac2 = AntiCheatState::new(base);
+    let mut t2 = after_join(base);
+    assert!(
+        ac2.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t2)
+            .is_none()
+    );
+    t2 += Duration::from_millis(50);
+    let v_spd = ac2
+        .check_move(&cfg, pos_move(2.5, 64.0, 0.0, true), t2)
+        .unwrap();
+    assert_eq!(v_spd.check, "speed");
+    let sb = v_spd.setback.expect("speed should produce setback");
+    ac2.rollback_violation(&v_spd);
+    assert_eq!(ac2.check_vl("speed"), 0);
+    // Setback teleport ID was removed so confirming it is NOT absorbed as a setback.
+    assert!(!ac2.on_teleport_confirm(Some(sb.teleport_id), t2));
+    // Next normal 0.2b step from (2.5, 64.0, 0.0) -> (2.7, 64.0, 0.0) passes without false flag!
+    t2 += Duration::from_millis(50);
+    assert!(
+        ac2.check_move(&cfg, pos_move(2.7, 64.0, 0.0, true), t2)
+            .is_none(),
+        "restored last_pos after rollback must not false-flag next valid step"
+    );
+}
+
+#[test]
+fn unified_container_state_cb_close_zero_and_stale_sb_close() {
+    let cfg = AntiCheatConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let base = Instant::now();
+    let mut t = after_join(base);
+    let mut ac = AntiCheatState::new(base);
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), t)
+            .is_none()
+    );
+    ac.on_entity_spawn(10, 128, 0.0, 64.0, 2.0, p::V1_21, t);
+
+    // Open chest window 3, then backend force-closes via window_id = 0 -> clears multi_interact too.
+    ac.on_open_screen(3, 2, p::V1_21);
+    ac.on_cb_container_close(0);
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_attack(&cfg, 10, 0, t).is_none(),
+        "cb_container_close(0) must clear open container for multi_interact"
+    );
+    ac.on_swing(&cfg, t);
+
+    // Open window 4, then immediately open window 5; stale sb_container_close(4) must NOT close 5.
+    ac.on_open_screen(4, 2, p::V1_21);
+    ac.on_open_screen(5, 2, p::V1_21);
+    ac.on_sb_container_close(4);
+    t += Duration::from_millis(50);
+    let v = ac
+        .check_attack(&cfg, 10, 0, t)
+        .expect("window 5 must remain open after stale close of window 4");
+    assert_eq!(v.check, "multi_interact");
+}
+
+#[test]
+fn entity_seen_unified_and_ender_dragon_subparts_allowed() {
+    let cfg = AntiCheatConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let base = Instant::now();
+    let mut t = after_join(base);
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+
+    // Spawn and immediately despawn entity 100 without calling on_packet_entity_seen manually.
+    ac.on_entity_spawn(100, 128, 0.0, 64.0, 2.0, p::V1_21, t);
+    ac.on_entities_remove(&[100]);
+    for _ in 0..6 {
+        t += Duration::from_millis(50);
+        assert!(
+            ac.check_interact(&cfg, 100, true, t).is_none(),
+            "recently despawned entity must not flag unknown-entity attack"
+        );
+    }
+
+    // Spawn Ender Dragon (type 31 on 1.21 -> Exempt) at id 500; client-side sub-parts 501..=508 pass.
+    ac.on_entity_spawn(500, 31, 0.0, 70.0, 5.0, p::V1_21, t);
+    for part in 501..=508 {
+        t += Duration::from_millis(50);
+        assert!(
+            ac.check_interact(&cfg, part, true, t).is_none(),
+            "Ender Dragon subpart {part} must not flag unknown-entity attack"
+        );
+    }
+}
+
+#[test]
+fn per_check_exemptions_skip_only_exempt_check() {
+    let cfg = AntiCheatConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let base = Instant::now();
+    let mut t = after_join(base);
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+    assert!(
+        ac.check_move(
+            &cfg,
+            MovePacket {
+                pos: Some((0.0, 64.0, 0.0)),
+                rot: Some((0.0, 0.0)),
+                on_ground: true,
+            },
+            t,
+        )
+        .is_none()
+    );
+    ac.on_entity_spawn(10, 128, 0.0, 64.0, 6.0, p::V1_21, t);
+
+    // Exempt only multi_interact -> attacking distant entity with chest open still flags reach!
+    ac.on_open_screen(3, 2, p::V1_21);
+    ac.set_exempt(Some("multi_interact"), Some(t + Duration::from_secs(30)));
+    let v = ac
+        .check_attack(&cfg, 10, 0, t)
+        .expect("reach must still fire when only multi_interact is exempt");
+    assert_eq!(v.check, "reach");
+
+    // Exempt invalid_interact -> self-interact returns None.
+    ac.set_exempt(Some("invalid_interact"), Some(t + Duration::from_secs(30)));
+    assert!(ac.check_interact(&cfg, 42, false, t).is_none());
+
+    // Exempt badpackets_slot -> out-of-range slot returns None, valid slot still updates passively.
+    ac.set_exempt(Some("badpackets_slot"), Some(t + Duration::from_secs(30)));
+    assert!(ac.check_held_item_slot(&cfg, 9, t).is_none());
+    assert!(ac.check_held_item_slot(&cfg, 2, t).is_none());
+
+    // Exempt badpackets_action -> invalid action returns None, valid sprint updates passively.
+    ac.set_exempt(Some("badpackets_action"), Some(t + Duration::from_secs(30)));
+    let start_sprint = packets::EntityAction {
+        entity_id: 42,
+        action_id: 3,
+        jump_boost: 0,
+    };
+    assert!(
+        ac.check_entity_action(&cfg, start_sprint, p::V1_21, t)
+            .is_none()
+    );
+    assert!(
+        ac.check_entity_action(&cfg, start_sprint, p::V1_21, t)
+            .is_none()
+    );
+
+    // Exempt inventory -> out-of-bounds click returns None.
+    ac.set_exempt(Some("inventory"), Some(t + Duration::from_secs(30)));
+    let bad_click = crate::gui::ParsedClick {
+        window_id: 0,
+        state_id: 0,
+        slot: 99,
+        button: 0,
+        mode: 0,
+    };
+    assert!(ac.check_container_click(&cfg, bad_click, t).is_none());
+
+    // Exempt aim -> snap-attack returns None.
+    ac.set_exempt(Some("aim"), Some(t + Duration::from_secs(30)));
+    assert!(ac.check_aim_rotation(&cfg, 0.0, 0.0, t).is_none());
+    for _ in 0..4 {
+        t += Duration::from_millis(50);
+        assert!(ac.check_aim_rotation(&cfg, 160.0, 0.0, t).is_none());
+        assert!(ac.on_aim_attack(&cfg, t).is_none());
+    }
+}
+
+#[test]
+fn vehicle_combat_swimming_eye_height_and_inventory_drag_do_not_false_flag() {
+    let cfg = AntiCheatConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let base = Instant::now();
+    let mut t = after_join(base);
+
+    // 1. Riding a vehicle freezes MovePos at mount location; attacking a far entity must not false-flag.
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+    assert!(
+        ac.check_move(
+            &cfg,
+            MovePacket {
+                pos: Some((0.0, 64.0, 0.0)),
+                rot: Some((0.0, 0.0)),
+                on_ground: true,
+            },
+            t,
+        )
+        .is_none()
+    );
+    ac.on_set_passengers(900, &[42], t);
+    ac.on_entity_spawn(10, 128, 0.0, 64.0, 25.0, p::V1_21, t);
+    assert!(
+        ac.check_attack(&cfg, 10, 0, t).is_none(),
+        "combat while riding a vehicle must not false-flag reach/hitboxes"
+    );
+
+    // 2. Swimming eye height (0.40) allows attacking a mob directly below/ahead without hitboxes/reach FP.
+    let mut ac_swim = AntiCheatState::new(base);
+    ac_swim.on_login(42, 0, base);
+    ac_swim.on_entity_metadata(
+        EntityMetadataFlags {
+            entity_id: 42,
+            shared_flags: Some(0x10), // swimming
+            living_flags: None,
+        },
+        t,
+    );
+    let mv = MovePacket {
+        pos: Some((0.0, 64.0, 0.0)),
+        rot: Some((0.0, 90.0)), // straight down
+        on_ground: false,
+    };
+    ac_swim.on_move_rotation(mv.rot);
+    assert!(ac_swim.check_move(&cfg, mv, t).is_none());
+    // Target top is at 60.9 + 0.1 = 61.0 -> dist from 1.27 eye = 4.27 (>3.5), from 0.40 eye = 3.40 (<=3.5)!
+    ac_swim.on_entity_spawn(20, 128, 0.0, 59.1, 0.0, p::V1_21, t);
+    assert!(
+        ac_swim.check_attack(&cfg, 20, 0, t).is_none(),
+        "swimming player with 0.40 eye height must not false-flag reach"
+    );
+
+    // 3. Vanilla double-chest drag-paint (mode=5, button=1/5/9) across 54 slots in one burst passes rate limit.
+    let mut ac_inv = AntiCheatState::new(base);
+    ac_inv.on_open_screen(2, 5, p::V1_21_9); // generic_9x6 (90 slots)
+    let start_drag = crate::gui::ParsedClick {
+        window_id: 2,
+        state_id: 1,
+        slot: -999,
+        button: 0,
+        mode: 5,
+    };
+    assert!(ac_inv.check_container_click(&cfg, start_drag, t).is_none());
+    for slot in 0..54i16 {
+        t += Duration::from_millis(1);
+        let add_slot = crate::gui::ParsedClick {
+            window_id: 2,
+            state_id: 1,
+            slot,
+            button: 1,
+            mode: 5,
+        };
+        assert!(
+            ac_inv.check_container_click(&cfg, add_slot, t).is_none(),
+            "vanilla drag add-slot #{slot} must not flag inventory click rate"
+        );
+    }
+    let end_drag = crate::gui::ParsedClick {
+        window_id: 2,
+        state_id: 1,
+        slot: -999,
+        button: 2,
+        mode: 5,
+    };
+    assert!(ac_inv.check_container_click(&cfg, end_drag, t).is_none());
+    // Out-of-bounds slot during drag STILL flags.
+    let bad_drag = crate::gui::ParsedClick {
+        window_id: 2,
+        state_id: 1,
+        slot: 95,
+        button: 1,
+        mode: 5,
+    };
+    assert_eq!(
+        ac_inv
+            .check_container_click(&cfg, bad_drag, t)
+            .unwrap()
+            .check,
+        "inventory"
+    );
+}
+
+#[test]
+fn punish_command_and_client_brand_sanitization() {
+    let uuid = uuid::Uuid::nil();
+    // 1. Placeholders cannot inject whitespace/newlines/nested placeholders, and <detail> is never substituted.
+    let cmd = staff::format_punish_command(
+        "/kick <player> <check> <server> <detail>",
+        "Evil\nstop <server>",
+        uuid,
+        "fly\r",
+        10,
+        "lob by",
+    );
+    assert_eq!(cmd, "kick Evilstop<server> fly lobby <detail>");
+    assert!(!cmd.contains('\n') && !cmd.contains('\r'));
+
+    // 2. Config validation rejects newlines / NUL in punish_commands.
+    let bad_cfg = AntiCheatConfig {
+        punish_commands: vec!["kick <player>\nstop".into()],
+        ..Default::default()
+    };
+    assert!(bad_cfg.validate().is_err());
+
+    // 3. Client brand strips legacy color codes, control chars, and caps length.
+    let mut w = Writer::new();
+    w.string("minecraft:brand").string(
+        "&c&lFake\nBrand§k123456789012345678901234567890123456789012345678901234567890EXTRA",
+    );
+    let brand = staff::parse_client_brand(&w.0).unwrap();
+    assert!(!brand.contains('\n'));
+    assert!(!brand.contains('&'));
+    assert!(!brand.contains('§'));
+    assert!(brand.len() <= 64);
+    assert!(brand.starts_with("FakeBrand"));
+}
+
+#[test]
+fn fuzz_all_parsers_fixed_seed_no_panics() {
+    // Simple deterministic xorshift64 PRNG (no external crate needed).
+    let mut seed: u64 = 0x5EED_CAFE_BABE_1337;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let protocols = [
+        p::V1_20_2,
+        p::V1_20_3,
+        p::V1_20_5,
+        p::V1_21,
+        p::V1_21_2,
+        p::V1_21_4,
+        p::V1_21_5,
+        p::V1_21_6,
+        p::V1_21_9,
+        774,
+        p::V26_1,
+        p::V26_2,
+        p::V26_3,
+    ];
+
+    // Targeted adversarial payloads (including i32::MIN varint, TAG_List of TAG_End, empty/1-byte).
+    let mut samples: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0],
+        vec![0xFF],
+        vec![0x80, 0x80, 0x80, 0x80, 0x08], // VarInt i32::MIN
+        vec![0x00, 0x80, 0x80, 0x80, 0x80, 0x08], // entity 0 + effect i32::MIN
+        vec![0x01, 0x00, 0x05, 0x09, 0x00, 0x00, 0x00, 0x10, 0x00], // metadata NBT TAG_List(TAG_End, 4096)
+        vec![0xFF; 64],
+    ];
+    for i in 0..400usize {
+        let len = match i % 5 {
+            0 => (next_u64() % 8) as usize,
+            1 => (next_u64() % 32) as usize,
+            2 => (next_u64() % 96) as usize,
+            _ => (next_u64() % 256) as usize,
+        };
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = (next_u64() & 0xFF) as u8;
+        }
+        samples.push(buf);
+    }
+
+    let mut worlds: Vec<world::World> = protocols.iter().map(|&pr| world::World::new(pr)).collect();
+
+    for (idx, data) in samples.iter().enumerate() {
+        let proto = protocols[idx % protocols.len()];
+
+        // parse.rs
+        let _ = parse_on_ground(data.first().copied().unwrap_or(0), proto);
+        let _ = parse_move_pos(data, proto);
+        let _ = parse_move_pos_rot(data, proto);
+        let _ = parse_move_rot(data, proto);
+        let _ = parse_move_ground(data, proto);
+        let _ = parse_cb_position(data, proto);
+        let _ = parse_sb_teleport_confirm(data);
+        let _ = parse_cb_position_teleport_id(data, proto);
+        let _ = parse_cb_abilities(data);
+        let _ = parse_cb_game_event_gamemode(data);
+        let _ = parse_cb_entity_velocity_id(data);
+        let _ = parse_cb_respawn_gamemode(data, proto);
+        let _ = parse_cb_spawn_entity(data);
+        let _ = parse_cb_entity_rel_move(data);
+        let _ = parse_cb_entity_teleport(data, proto);
+        let _ = parse_cb_entity_position_sync(data);
+        let _ = parse_cb_remove_entities(data);
+        let _ = parse_sb_interact_attack(data, proto);
+        let _ = parse_sb_attack(data);
+        let _ = parse_cb_entity_metadata_id(data);
+        let _ = parse_leading_varint(data);
+        let _ = parse_cb_entity_effect(data, proto);
+        let _ = parse_cb_remove_entity_effect(data, proto);
+        let _ = parse_cb_update_attributes(data, proto);
+        let _ = parse_cb_entity_metadata_flags(data, proto);
+        let _ = parse_cb_set_passengers(data);
+        let _ = parse_cb_explosion(data, proto);
+        let mut r = crate::protocol::Reader::new(data);
+        let _ = parse_lp_vec3(&mut r);
+        let _ = parse_cb_entity_velocity(data, proto);
+        let _ = parse_cb_entity_metadata_slime_size(data, proto);
+        let _ = parse_sb_entity_action_sneak(data, proto);
+        let _ = parse_sb_player_input_sneak(data);
+        let _ = parse_sb_player_action_status(data);
+        let _ = parse_cb_open_screen_window_id(data);
+        let _ = parse_container_close_window_id(data, proto);
+
+        // packets.rs
+        let _ = packets::parse_sb_held_item_slot(data);
+        let _ = packets::parse_cb_held_item_slot(data, proto);
+        let _ = packets::parse_sb_entity_action(data);
+        let _ = packets::parse_sb_interact(data, proto);
+        let _ = packets::parse_cb_update_health(data);
+        let _ = packets::parse_cb_open_screen(data);
+        let _ = packets::parse_cb_open_horse_window(data, proto);
+        let _ = packets::parse_window_close(data, proto);
+        let _ = packets::menu_slot_count(data.first().copied().unwrap_or(0) as i32 - 128, proto);
+
+        // staff.rs
+        let _ = staff::parse_client_brand(data);
+
+        // world.rs
+        let _ = world::parse_dimension_bounds(proto, data);
+        let w_idx = idx % worlds.len();
+        let w = &mut worlds[w_idx];
+        w.on_registry_data(data);
+        w.on_chunk_data(data);
+        w.on_unload_chunk(data);
+        w.on_block_change(data);
+        w.on_multi_block_change(data);
+    }
+
+    // Explicitly verify i32::MIN effect id on pre-1.20.5 returns None instead of panicking.
+    let mut w_min = Writer::new();
+    w_min.varint(42).varint(i32::MIN).bytes(&[0]).varint(100);
+    assert_eq!(parse_cb_entity_effect(&w_min.0, p::V1_20_2), None);
+    let mut w_rem = Writer::new();
+    w_rem.varint(42).varint(i32::MIN);
+    assert_eq!(parse_cb_remove_entity_effect(&w_rem.0, p::V1_20_2), None);
+}

@@ -16,7 +16,8 @@ const REACH_PING_MARGIN_MS: u64 = 150;
 const REACH_MAX_PING_MS: u32 = 1000;
 const VANILLA_TARGET_EXPAND: f64 = 0.1;
 const REACH_UNCERTAINTY_MARGIN: f64 = 0.1;
-const EYE_HEIGHTS: [f64; 2] = [1.62, 1.27];
+const EYE_HEIGHTS: [f64; 3] = [1.62, 1.27, 0.40];
+const MULTIPART_SUBENTITY_COUNT: i32 = 8;
 const KILLAURA_BUFFER_WINDOW: Duration = Duration::from_secs(5);
 const MAX_SWING_HISTORY: usize = 128;
 const AUTOCLICKER_INTERVAL_WINDOW: usize = 20;
@@ -211,23 +212,12 @@ impl AntiCheatState {
 
     /// Records a backend `play_cb_open_screen` (ignores window 0, the player inventory).
     pub fn on_container_open(&mut self, window_id: i32) {
-        if window_id == 0 {
-            return;
-        }
-        self.open_container_id = Some(window_id);
-        self.container_attack_flagged = false;
+        self.on_open_horse_window(window_id);
     }
 
-    /// Records a `play_cb_container_close` or `play_sb_container_close`
-    /// (ignores window 0, the player inventory).
+    /// Records a client-side container close (ignores window 0, the player inventory).
     pub fn on_container_close(&mut self, window_id: i32) {
-        if window_id == 0 {
-            return;
-        }
-        if self.open_container_id.is_some() {
-            self.open_container_id = None;
-            self.container_attack_flagged = false;
-        }
+        self.on_sb_container_close(window_id);
     }
 
     /// Tracks a newly spawned entity (`play_cb_spawn_entity`).
@@ -245,10 +235,20 @@ impl AntiCheatState {
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
             return;
         }
+        let size = entities::entity_size(protocol, entity_type);
+        // Multipart entities (e.g. Ender Dragon) create client-side sub-parts with sequential
+        // IDs (entity_id + 1..=8) that never receive their own spawn packets.
+        if matches!(size, Some(EntitySize::Exempt)) {
+            for offset in 1..=MULTIPART_SUBENTITY_COUNT {
+                if let Some(sub_id) = entity_id.checked_add(offset) {
+                    self.on_packet_entity_seen(sub_id);
+                }
+            }
+        }
         if !self.entities.contains_key(&entity_id) && self.entities.len() >= MAX_TRACKED_ENTITIES {
+            self.on_packet_entity_seen(entity_id);
             return;
         }
-        let size = entities::entity_size(protocol, entity_type);
         if let Some(prev) = self
             .entities
             .insert(entity_id, EntityTrack::new(size, x, y, z, now))
@@ -278,6 +278,8 @@ impl AntiCheatState {
         if let Some(track) = self.entities.get_mut(&entity_id) {
             let (cx, cy, cz) = track.current();
             track.push(cx + dx, cy + dy, cz + dz, now);
+        } else {
+            self.on_packet_entity_seen(entity_id);
         }
     }
 
@@ -301,6 +303,8 @@ impl AntiCheatState {
         {
             self.entities
                 .insert(entity_id, EntityTrack::new(None, pos.x, pos.y, pos.z, now));
+        } else {
+            self.on_packet_entity_seen(entity_id);
         }
     }
 
@@ -321,16 +325,20 @@ impl AntiCheatState {
         } else if self.entities.len() < MAX_TRACKED_ENTITIES {
             self.entities
                 .insert(entity_id, EntityTrack::new(None, x, y, z, now));
+        } else {
+            self.on_packet_entity_seen(entity_id);
         }
     }
 
-    /// Removes despawned entities (`play_cb_remove_entities`).
+    /// Removes despawned entities (`play_cb_remove_entities`), retaining IDs in the bounded
+    /// seen-entity cache so in-flight attacks arriving right after despawn do not false-flag.
     pub fn on_entities_remove(&mut self, entity_ids: &[i32]) {
         for &eid in entity_ids {
-            if let Some(removed) = self.entities.remove(&eid)
-                && removed.size.is_some_and(EntitySize::is_scalable)
-            {
-                self.scalable_entities = self.scalable_entities.saturating_sub(1);
+            if let Some(removed) = self.entities.remove(&eid) {
+                if removed.size.is_some_and(EntitySize::is_scalable) {
+                    self.scalable_entities = self.scalable_entities.saturating_sub(1);
+                }
+                self.on_packet_entity_seen(eid);
             }
         }
     }
@@ -373,7 +381,8 @@ impl AntiCheatState {
         self.decay_vl(cfg, now);
 
         // Pair swing with any pending attack within 50ms for `noswing` (even while digging).
-        if cfg.noswing {
+        let check_noswing = cfg.noswing && !self.is_exempt("noswing", now);
+        if check_noswing {
             self.expire_pending_swings(now);
             if self.pending_swing_attacks.pop_front().is_some() {
                 self.push_noswing_result(false);
@@ -382,8 +391,8 @@ impl AntiCheatState {
             }
         }
 
-        // Autoclicker ignores swings while actively breaking blocks.
-        if cfg.autoclicker && !self.digging {
+        // Autoclicker ignores swings while actively breaking blocks or exempt.
+        if cfg.autoclicker && !self.digging && !self.is_exempt("autoclicker", now) {
             while let Some(&t) = self.swing_times.front() {
                 if now.saturating_duration_since(t) > Duration::from_secs(1) {
                     self.swing_times.pop_front();
@@ -458,9 +467,7 @@ impl AntiCheatState {
             }
         }
 
-        if cfg.noswing
-            && let Some(v) = self.check_noswing_window(cfg)
-        {
+        if check_noswing && let Some(v) = self.check_noswing_window(cfg) {
             return Some(v);
         }
 
@@ -492,7 +499,7 @@ impl AntiCheatState {
         // Attacking an entity ends any active block-digging state.
         self.digging = false;
 
-        let check_noswing = cfg.noswing && observe_swing;
+        let check_noswing = cfg.noswing && observe_swing && !self.is_exempt("noswing", now);
         if check_noswing {
             self.expire_pending_swings(now);
             if self
@@ -512,10 +519,12 @@ impl AntiCheatState {
 
         // 0. Multi-interact: attacking while a non-inventory container is open (once per open container).
         if cfg.multi_interact
-            && let Some(wid) = self.open_container_id
-            && !self.container_attack_flagged
+            && !self.is_exempt("multi_interact", now)
+            && let Some((wid, _)) = self.packets.open_window
+            && wid != 0
+            && !self.packets.container_attack_flagged
         {
-            self.container_attack_flagged = true;
+            self.packets.container_attack_flagged = true;
             return Some(self.flag(
                 cfg,
                 "multi_interact",
@@ -524,14 +533,28 @@ impl AntiCheatState {
             ));
         }
 
-        if (cfg.reach || cfg.killaura || cfg.hitboxes)
+        let check_reach = cfg.reach && !self.is_exempt("reach", now);
+        let check_killaura = cfg.killaura && !self.is_exempt("killaura", now);
+        let check_hitboxes = cfg.hitboxes && !self.is_exempt("hitboxes", now);
+        let in_vehicle = self.is_in_vehicle_or_dismount(now);
+
+        if (check_reach || check_killaura || check_hitboxes)
             && let Some((px, py, pz)) = self.last_pos
             && let Some(track) = self.entities.get(&entity_id)
         {
             let window = Duration::from_millis(
                 u64::from(ping_ms.min(REACH_MAX_PING_MS)) + REACH_PING_MARGIN_MS,
             );
-            let eyes = [(px, py + EYE_HEIGHTS[0], pz), (px, py + EYE_HEIGHTS[1], pz)];
+            let eyes_all = [
+                (px, py + EYE_HEIGHTS[0], pz),
+                (px, py + EYE_HEIGHTS[1], pz),
+                (px, py + EYE_HEIGHTS[2], pz),
+            ];
+            let eyes = if self.swimming || self.elytra_gliding {
+                &eyes_all[..3]
+            } else {
+                &eyes_all[..2]
+            };
             let mut looks = [look_vector(self.last_rot.0, self.last_rot.1); 2];
             let look_count = if let Some(prev) = self.prev_rot {
                 looks[1] = look_vector(prev.0, prev.1);
@@ -541,7 +564,7 @@ impl AntiCheatState {
             };
 
             let dims = track.resolved_dimensions();
-            let min_dist = if let Some((width, height)) = dims {
+            let min_dist = if !in_vehicle && let Some((width, height)) = dims {
                 let half_w = width * 0.5;
                 let mut best = f64::INFINITY;
                 for (tx, ty, tz) in track.positions_in_window(now, window) {
@@ -555,7 +578,7 @@ impl AntiCheatState {
                         ty + height + VANILLA_TARGET_EXPAND,
                         tz + half_w + VANILLA_TARGET_EXPAND,
                     );
-                    for &eye in &eyes {
+                    for &eye in eyes {
                         let d = point_to_aabb_dist(eye, bmin, bmax);
                         if d < best {
                             best = d;
@@ -567,8 +590,9 @@ impl AntiCheatState {
                 0.0
             };
 
-            // 1. Reach check (creative mode, exempt entities, and unknown entity types skipped).
-            if cfg.reach
+            // 1. Reach check (creative mode, vehicles, exempt entities, and unknown entity types skipped).
+            if check_reach
+                && !in_vehicle
                 && self.gamemode != 1
                 && dims.is_some()
                 && min_dist > self.reach_limit(cfg) + REACH_UNCERTAINTY_MARGIN
@@ -583,7 +607,7 @@ impl AntiCheatState {
             }
 
             // 2. KillAura check: buffered multi-target aura (3 distinct in 100ms, twice within 5s) + back-attack.
-            if cfg.killaura {
+            if check_killaura {
                 while let Some(&(t, _)) = self.recent_attacks.front() {
                     if now.saturating_duration_since(t) > KILLAURA_WINDOW {
                         self.recent_attacks.pop_front();
@@ -625,7 +649,8 @@ impl AntiCheatState {
                     }
                 }
 
-                if let Some((_, height)) = dims
+                if !in_vehicle
+                    && let Some((_, height)) = dims
                     && min_dist > 1.5
                     && let Some(track) = self.entities.get(&entity_id)
                 {
@@ -655,9 +680,10 @@ impl AntiCheatState {
                 }
             }
 
-            // 3. Hitboxes check: look ray (from either last 2 rotations and either eye height)
+            // 3. Hitboxes check: look ray (from either last 2 rotations and valid eye heights)
             //    must intersect generously expanded real entity AABB at some position in the ping window.
-            if cfg.hitboxes
+            if check_hitboxes
+                && !in_vehicle
                 && let Some((width, height)) = dims
                 && min_dist > 1.2
                 && let Some(track) = self.entities.get(&entity_id)

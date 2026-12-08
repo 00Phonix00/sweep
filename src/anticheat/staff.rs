@@ -316,7 +316,17 @@ pub fn build_alert_text(template: &str, ctx: &AlertContext<'_>) -> Text {
         .unwrap_or_else(|_| messages::legacy(&line))
 }
 
-/// Expands placeholders in a `punish_commands` entry and strips any leading `/`.
+fn sanitize_cmd_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect()
+}
+
+/// Expands placeholders in a `punish_commands` entry in a single pass and strips any leading `/`.
+///
+/// Only `<player>`, `<uuid>`, `<check>`, `<vl>`, and `<server>` are substituted (never `<detail>`),
+/// and substituted values are stripped of whitespace/control characters so they cannot inject
+/// extra arguments, commands, or nested placeholders.
 pub fn format_punish_command(
     template: &str,
     player: &str,
@@ -325,22 +335,55 @@ pub fn format_punish_command(
     vl: u32,
     server: &str,
 ) -> String {
-    let expanded = template
-        .replace("<player>", player)
-        .replace("<uuid>", &uuid.to_string())
-        .replace("<check>", check)
-        .replace("<vl>", &vl.to_string())
-        .replace("<server>", server);
-    let trimmed = expanded.trim();
+    let player_clean = sanitize_cmd_token(player);
+    let uuid_str = uuid.to_string();
+    let check_clean = sanitize_cmd_token(check);
+    let vl_str = vl.to_string();
+    let server_clean = sanitize_cmd_token(server);
+
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("<player>") {
+            out.push_str(&player_clean);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("<uuid>") {
+            out.push_str(&uuid_str);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("<check>") {
+            out.push_str(&check_clean);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("<vl>") {
+            out.push_str(&vl_str);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("<server>") {
+            out.push_str(&server_clean);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            if !matches!(ch, '\n' | '\r' | '\0') {
+                out.push(ch);
+            }
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    let trimmed = out.trim();
     trimmed.strip_prefix('/').unwrap_or(trimmed).to_string()
 }
 
-/// Extracts the client brand string from a raw `minecraft:brand` plugin message packet payload.
+const MAX_CLIENT_BRAND_CHARS: usize = 64;
+
+/// Extracts and sanitizes the client brand string from a raw `minecraft:brand` plugin message payload.
 pub fn parse_client_brand(data: &[u8]) -> Option<String> {
     let mut r = Reader::new(data);
     let _channel = r.string(256).ok()?;
     let brand = r.string(256).ok()?;
-    let trimmed = brand.trim();
+    let stripped = messages::strip_legacy(&brand);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|&c| !c.is_control() && c != '§' && c != '&')
+        .take(MAX_CLIENT_BRAND_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
@@ -858,8 +901,13 @@ pub fn cmd_checks(cfg: &AntiCheatConfig, rest: &[&str]) -> Vec<String> {
         } else {
             ""
         };
+        let punish_str = if punish_vl == u32::MAX {
+            "punish=alert-only".to_string()
+        } else {
+            format!("punish>={punish_vl}")
+        };
         lines.push(format!(
-            "  {check:<18} [{state}] alert>={vl_alert} setback>={vl_setback} punish>={punish_vl} weight={weight:.2}{override_mark}"
+            "  {check:<18} [{state}] alert>={vl_alert} setback>={vl_setback} {punish_str} weight={weight:.2}{override_mark}"
         ));
     }
     lines

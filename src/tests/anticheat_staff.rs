@@ -358,3 +358,351 @@ async fn anticheat_plugin_flag_cancel_and_host_ops() {
     );
     assert_eq!(rst, json!({"ok": true}));
 }
+
+#[tokio::test]
+async fn anticheat_plugin_cancel_rolls_back_vl_and_slow_plugin_hits_fuel_limit() {
+    let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+    let lobby = fake_backend("lobby", ev_tx).await;
+    let ac_cfg = AntiCheatConfig {
+        enabled: true,
+        action: "kick".into(),
+        vl_kick: 10,
+        ..Default::default()
+    };
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            anticheat: ac_cfg,
+            ..Default::default()
+        },
+        &[("lobby", lobby)],
+    )
+    .await;
+
+    // 1. Load a plugin that cancels anticheat_flag.
+    let cancel_wasm = wat_event_recorder_with_response(
+        "ac_cancel_rb",
+        &["anticheat_flag"],
+        Some(r#"{"cancel":true}"#),
+    );
+    let mut plugins = Plugins::none();
+    plugins
+        .load_bytes("ac_cancel_rb.wasm", &cancel_wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins);
+
+    let (mut player, _) = join_as(addr, "RollbackPlayer", "localhost", None).await;
+    let ids = versions::ids(PROTO).unwrap();
+
+    // Send bad_packets (+5 VL) while cancelling plugin is active.
+    player.send(&bad_pitch_packet(&ids, 95.0)).await.unwrap();
+    let _ = wait_for_data(&proxy, "ac_cancel_rb", "last_event").await;
+
+    // Remove the cancelling plugin and trigger bad_packets again:
+    // if VL was properly rolled back, VL is now 5 (< vl_kick=10), NOT 10 (no kick)!
+    proxy.set_plugins(Plugins::none());
+    player.send(&bad_pitch_packet(&ids, 96.0)).await.unwrap();
+    for _ in 0..40 {
+        if proxy
+            .ac_player_summary("RollbackPlayer")
+            .is_some_and(|s| s.snapshot.total_vl > 0)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let summary = proxy.ac_player_summary("RollbackPlayer").unwrap();
+    assert_eq!(
+        summary.snapshot.total_vl, 5,
+        "cancelled flag must roll back VL inside AntiCheatState, not leave phantom VL"
+    );
+
+    // 2. Load a slow/infinite-loop plugin subscribed to `anticheat_flag` -> must trap at fuel
+    //    limit without stalling the session, and the flag (5 + 5 = 10 >= vl_kick) still kicks!
+    let manifest = r#"{"abi":1,"name":"ac_slow","version":"1.0","events":["anticheat_flag"]}"#;
+    let slow_wat = format!(
+        r#"
+        (module
+            (memory (export "memory") 1)
+            (global $heap (mut i32) (i32.const 1024))
+            (data (i32.const 16) "{m_esc}")
+            (func (export "sweep_alloc") (param $len i32) (result i32)
+                (local $ptr i32)
+                (local.set $ptr (global.get $heap))
+                (global.set $heap (i32.add (local.get $ptr) (local.get $len)))
+                (local.get $ptr)
+            )
+            (func (export "sweep_init") (result i64)
+                (i64.or
+                    (i64.shl (i64.const 16) (i64.const 32))
+                    (i64.const {m_len})
+                )
+            )
+            (func (export "sweep_event") (param i32 i32) (result i64)
+                (loop $spin (br $spin))
+                (i64.const 0)
+            )
+        )
+        "#,
+        m_esc = manifest.replace('\\', "\\\\").replace('"', "\\\""),
+        m_len = manifest.len(),
+    );
+    let slow_wasm = wat::parse_str(&slow_wat).unwrap();
+    let mut plugins2 = Plugins::none();
+    plugins2
+        .load_bytes("ac_slow.wasm", &slow_wasm, proxy.as_ref())
+        .unwrap();
+    proxy.set_plugins(plugins2);
+
+    player.send(&bad_pitch_packet(&ids, 97.0)).await.unwrap();
+    let kick = read_until(&mut player, ids.play_cb_disconnect).await;
+    assert!(
+        contains(&kick.data, "bad_packets"),
+        "slow/out-of-fuel plugin must not stall session or block kick"
+    );
+}
+
+#[tokio::test]
+async fn anticheat_console_command_queue_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::Config::load_or_create(&dir.path().join("sweep.toml")).unwrap();
+    let perms = crate::perms::Permissions::open(&cfg.permissions, dir.path())
+        .await
+        .unwrap();
+    let proxy = crate::session::Proxy::new(cfg, None, std::sync::Arc::new(perms)).unwrap();
+
+    // Without spawning the background console consumer, queue accepts exactly capacity items.
+    for i in 0..crate::session::CONSOLE_COMMAND_QUEUE_CAPACITY {
+        assert!(
+            proxy.enqueue_console_command(format!("alert msg-{i}")),
+            "command #{i} should fit in bounded console queue"
+        );
+    }
+    assert!(
+        !proxy.enqueue_console_command("alert overflow".into()),
+        "console command queue must reject overflow instead of growing unbounded"
+    );
+}
+
+#[tokio::test]
+async fn anticheat_seamless_switch_preserves_vl_and_maps_entity_ids() {
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn eid_backend(name: &'static str, entity_id: i32) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = run_eid_backend(s, name, entity_id).await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn run_eid_backend(
+        s: TcpStream,
+        name: &'static str,
+        entity_id: i32,
+    ) -> anyhow::Result<()> {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let mut c = crate::codec::Conn::new(s);
+        let _hs = c.read().await?;
+        let _start = c.read().await?;
+
+        let mut w = Writer::new();
+        w.varint(16);
+        c.send(&w.packet(0x03)).await?;
+        c.set_compression(16);
+
+        let mut w = Writer::new();
+        w.varint(7).string("velocity:player_info").bytes(&[4]);
+        c.send(&w.packet(0x04)).await?;
+        let resp = c.read().await?;
+        let mut r = resp.reader();
+        let _ = r.varint()?;
+        let _ = r.bytes(1)?;
+        let (sig, payload) = r.remaining().split_at(32);
+        let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(payload);
+        mac.verify_slice(sig).unwrap();
+
+        c.send(&Packet::new(0x02, vec![])).await?;
+        assert_eq!(c.read().await?.id, 0x03);
+
+        // Identical registries on both backends so seamless switch stays screen-free.
+        let mut w = Writer::new();
+        w.string("sweep:server").bytes(name.as_bytes());
+        c.send(&w.packet(0x01)).await?;
+        c.send(&Packet::new(0x07, b"shared-registry".to_vec()))
+            .await?;
+        loop {
+            if c.read().await?.id == 0x00 {
+                break;
+            }
+        }
+        c.send(&Packet::new(0x03, vec![])).await?;
+        loop {
+            if c.read().await?.id == 0x03 {
+                break;
+            }
+        }
+
+        let ids = versions::ids(PROTO).unwrap();
+        let mut login = Writer::new();
+        login
+            .bytes(&entity_id.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:overworld")
+            .varint(20)
+            .varint(10)
+            .varint(10)
+            .bool(false)
+            .bool(true)
+            .bool(false)
+            .varint(0)
+            .string("minecraft:overworld")
+            .bytes(&0i64.to_be_bytes())
+            .bytes(&[0u8]) // game_mode = survival
+            .bytes(&[0xFFu8]) // previous_game_mode = -1
+            .bool(false) // is_debug
+            .bool(false) // is_flat
+            .bool(false) // has_death_location
+            .varint(0) // portal_cooldown
+            .bool(false); // enforces_secure_chat
+
+        if name == "alpha" {
+            let mut w = Writer::new();
+            w.bytes(
+                &crate::component::Text::new()
+                    .push(format!("welcome to {name}"), "white")
+                    .encode(PROTO),
+            )
+            .bytes(&[0]);
+            c.send(&w.packet(ids.play_cb_system_chat)).await?;
+
+            let mut w = Writer::new();
+            w.varint(2)
+                .bytes(&[0x00])
+                .varint(1)
+                .varint(1)
+                .bytes(&[0x05])
+                .varint(0)
+                .string("spawn")
+                .varint(0);
+            c.send(&w.packet(ids.play_cb_commands)).await?;
+
+            c.send(&login.packet(ids.play_cb_login)).await?;
+        } else {
+            c.send(&login.packet(ids.play_cb_login)).await?;
+
+            let mut w = Writer::new();
+            w.bytes(
+                &crate::component::Text::new()
+                    .push(format!("welcome to {name}"), "white")
+                    .encode(PROTO),
+            )
+            .bytes(&[0]);
+            c.send(&w.packet(ids.play_cb_system_chat)).await?;
+
+            let mut w = Writer::new();
+            w.varint(2)
+                .bytes(&[0x00])
+                .varint(1)
+                .varint(1)
+                .bytes(&[0x05])
+                .varint(0)
+                .string("spawn")
+                .varint(0);
+            c.send(&w.packet(ids.play_cb_commands)).await?;
+        }
+
+        loop {
+            let p = c.read().await?;
+            if p.id == ids.play_sb_chat {
+                let msg = p.reader().string(256).unwrap_or_default();
+                let mut w = Writer::new();
+                w.string(&format!("echo:{name}:{msg}")).bool(false);
+                c.send(&w.packet(ids.play_cb_system_chat)).await?;
+            }
+        }
+    }
+
+    let srv_a = eid_backend("alpha", 10).await;
+    let srv_b = eid_backend("beta", 50).await;
+    let (addr, proxy, _dir) = start_proxy_with(
+        ProxyOpts {
+            seamless: true,
+            anticheat: AntiCheatConfig {
+                enabled: true,
+                action: "alert".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        &[("alpha", srv_a), ("beta", srv_b)],
+    )
+    .await;
+
+    let ids = versions::ids(PROTO).unwrap();
+    let (mut player, _) = join_as(addr, "Switcher", "localhost", None).await;
+    // Wait for alpha's play_cb_login so world.dimension and entity_map (10) are established.
+    let _ = read_until(&mut player, ids.play_cb_login).await;
+
+    // 1. Flag bad_packets on alpha -> VL becomes 5.
+    player.send(&bad_pitch_packet(&ids, 95.0)).await.unwrap();
+    for _ in 0..40 {
+        if proxy
+            .ac_player_summary("Switcher")
+            .is_some_and(|s| s.snapshot.total_vl == 5)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        proxy
+            .ac_player_summary("Switcher")
+            .unwrap()
+            .snapshot
+            .total_vl,
+        5
+    );
+
+    // 2. Seamlessly switch to beta (entity_id 50 on backend, still 10 on client!).
+    let _ = console::execute(&proxy, "send Switcher beta").await;
+    let welcome = read_until(&mut player, ids.play_cb_system_chat).await;
+    assert!(
+        contains(&welcome.data, "welcome to beta")
+            || contains(
+                &read_until(&mut player, ids.play_cb_system_chat).await.data,
+                "welcome to beta"
+            )
+    );
+
+    // 3. Client sends entity_action with its own client entity_id (10):
+    //    entity_map must map 10 -> 50 (beta's player id) so badpackets_action does NOT false-flag!
+    let mut act = Writer::new();
+    act.varint(10).varint(3).varint(0); // start_sprinting
+    player
+        .send(&act.packet(ids.play_sb_entity_action))
+        .await
+        .unwrap();
+
+    // Sync via chat echo on beta.
+    let mut chat = Writer::new();
+    chat.string("sync-beta");
+    player.send(&chat.packet(ids.play_sb_chat)).await.unwrap();
+    let echo = read_until(&mut player, ids.play_cb_system_chat).await;
+    assert!(contains(&echo.data, "echo:beta:sync-beta"));
+
+    // VL persisted across switch (still 5) and no badpackets_action false flag occurred!
+    let summary = proxy.ac_player_summary("Switcher").unwrap();
+    assert_eq!(summary.server, "beta");
+    assert_eq!(summary.snapshot.total_vl, 5);
+    assert_eq!(summary.snapshot.check_vls.get("badpackets_action"), None);
+}

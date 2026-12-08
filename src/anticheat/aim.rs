@@ -183,6 +183,10 @@ impl AntiCheatState {
             return None;
         }
         self.decay_vl(cfg, now);
+        if self.is_exempt("aim", now) {
+            self.aim.pending_snap = None;
+            return None;
+        }
 
         if let Some((snap_at, snap_dyaw)) = self.aim.pending_snap.take()
             && now.saturating_duration_since(snap_at) <= SNAP_FOLLOWUP_WINDOW
@@ -229,6 +233,9 @@ impl AntiCheatState {
         }
         let (prev_yaw, prev_pitch) = prev?;
         self.decay_vl(cfg, now);
+        if self.is_exempt("aim", now) {
+            return None;
+        }
 
         let dyaw = yaw_delta_deg(prev_yaw, yaw);
         let dpitch = (f64::from(pitch) - f64::from(prev_pitch)).abs();

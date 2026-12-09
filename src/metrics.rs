@@ -106,6 +106,7 @@ pub struct Metrics {
     bytes_to_client: AtomicU64,
     bytes_to_backend: AtomicU64,
     rejected: Mutex<BTreeMap<&'static str, u64>>,
+    disconnects: Mutex<BTreeMap<&'static str, u64>>,
     anticheat_flags: Mutex<BTreeMap<&'static str, u64>>,
     anticheat_punishments: Mutex<BTreeMap<&'static str, u64>>,
     anticheat_log_dropped: AtomicU64,
@@ -135,6 +136,7 @@ impl Metrics {
             bytes_to_client: AtomicU64::new(0),
             bytes_to_backend: AtomicU64::new(0),
             rejected: Mutex::new(BTreeMap::new()),
+            disconnects: Mutex::new(BTreeMap::new()),
             anticheat_flags: Mutex::new(BTreeMap::new()),
             anticheat_punishments: Mutex::new(BTreeMap::new()),
             anticheat_log_dropped: AtomicU64::new(0),
@@ -199,6 +201,18 @@ impl Metrics {
     pub fn rejected(&self, reason: &'static str) {
         let mut map = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
         *map.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Call when a connection or session is disconnected or times out for `reason`.
+    pub fn disconnect(&self, reason: &'static str) {
+        let mut map = self.disconnects.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Returns the recorded disconnect count for `reason`.
+    pub fn disconnect_count(&self, reason: &str) -> u64 {
+        let map = self.disconnects.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(reason).copied().unwrap_or(0)
     }
 
     /// Call when the integrated anti-cheat flags a player for `check`.
@@ -405,6 +419,23 @@ impl Metrics {
                 let _ = writeln!(
                     out,
                     "sweep_rejected_total{{reason=\"{}\"}} {count}",
+                    escape_label(reason)
+                );
+            }
+        }
+
+        write_header(
+            &mut out,
+            "sweep_disconnects_total",
+            "counter",
+            "Total number of connections disconnected or timed out by reason.",
+        );
+        {
+            let map = self.disconnects.lock().unwrap_or_else(|e| e.into_inner());
+            for (reason, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "sweep_disconnects_total{{reason=\"{}\"}} {count}",
                     escape_label(reason)
                 );
             }
@@ -778,6 +809,9 @@ mod tests {
         metrics.rejected("rate_limit");
         metrics.rejected("rate_limit");
         metrics.rejected("max_connections");
+        metrics.disconnect("login_timeout");
+        metrics.disconnect("login_timeout");
+        metrics.disconnect("backend_idle_timeout");
         metrics.plugin_failure("bad\"plugin\\1\n");
         metrics.plugin_failure("bad\"plugin\\1\n");
         metrics.bytes(1024, 512);
@@ -796,6 +830,8 @@ mod tests {
         assert!(out.contains("sweep_kicks_total 1\n"));
         assert!(out.contains("sweep_rejected_total{reason=\"max_connections\"} 1\n"));
         assert!(out.contains("sweep_rejected_total{reason=\"rate_limit\"} 2\n"));
+        assert!(out.contains("sweep_disconnects_total{reason=\"backend_idle_timeout\"} 1\n"));
+        assert!(out.contains("sweep_disconnects_total{reason=\"login_timeout\"} 2\n"));
         assert!(out.contains("sweep_plugin_failures_total{plugin=\"bad\\\"plugin\\\\1\\n\"} 2\n"));
         assert!(out.contains("sweep_bytes_total{direction=\"to_client\"} 1280\n"));
         assert!(out.contains("sweep_bytes_total{direction=\"to_backend\"} 1000\n"));

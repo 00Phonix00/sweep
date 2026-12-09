@@ -887,6 +887,7 @@ async fn limbo_capture_persisted_and_reloaded() {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
             ..Default::default()
         },
+        timeouts: Default::default(),
         groups: Default::default(),
         metrics: Default::default(),
         floodgate: Default::default(),

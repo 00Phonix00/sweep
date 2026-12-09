@@ -253,6 +253,7 @@ async fn start_proxy_in_dir(
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits,
+        timeouts: Default::default(),
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),

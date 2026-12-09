@@ -63,10 +63,16 @@ pub struct LimitsConfig {
     pub max_connections_per_ip: u32,
     /// Seconds a client may take to finish the handshake and login before it is dropped.
     pub login_timeout_secs: u64,
+    /// Maximum queued outbound bytes per client (and per backend) before disconnecting
+    /// a stalled peer. 0 disables the cap.
+    pub client_send_buffer_bytes: usize,
     /// IP addresses or CIDR ranges (e.g. `"127.0.0.1"`, `"10.0.0.0/8"`, `"::1"`,
     /// `"2001:db8::/32"`) that bypass all rate and connection limits.
     pub exempt: Vec<String>,
 }
+
+/// Default per-connection outbound send buffer limit (8 MiB).
+pub const DEFAULT_CLIENT_SEND_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 impl Default for LimitsConfig {
     fn default() -> Self {
@@ -76,6 +82,7 @@ impl Default for LimitsConfig {
             logins_per_sec: 50,
             max_connections_per_ip: 8,
             login_timeout_secs: 30,
+            client_send_buffer_bytes: DEFAULT_CLIENT_SEND_BUFFER_BYTES,
             exempt: Vec::new(),
         }
     }
@@ -624,6 +631,7 @@ mod tests {
             logins_per_sec: 0,
             max_connections_per_ip: 0,
             login_timeout_secs: 30,
+            client_send_buffer_bytes: DEFAULT_CLIENT_SEND_BUFFER_BYTES,
             exempt: Vec::new(),
         }
     }
@@ -815,6 +823,7 @@ mod tests {
             logins_per_sec: 1,
             max_connections_per_ip: 1,
             login_timeout_secs: 15,
+            client_send_buffer_bytes: DEFAULT_CLIENT_SEND_BUFFER_BYTES,
             exempt: vec![
                 "127.0.0.1".into(),
                 "10.0.0.0/8".into(),

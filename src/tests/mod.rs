@@ -12,6 +12,7 @@ mod anticheat_staff;
 mod anticheat_world;
 mod anticheat_world_moves;
 mod crash;
+mod faults;
 mod limbo_ping;
 mod login;
 mod plugins_core;

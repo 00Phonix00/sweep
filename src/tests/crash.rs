@@ -696,6 +696,7 @@ fn diagnostics_config_parses_defaults_and_rejects_empty_crash_dir() {
         plugins_auto_reload: false,
         control_socket: None,
         read_timeout_secs: 30,
+        timeouts: Default::default(),
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits: Default::default(),

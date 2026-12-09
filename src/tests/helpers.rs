@@ -235,6 +235,7 @@ pub(super) struct ProxyOpts {
     pub(super) try_servers: Option<Vec<String>>,
     pub(super) groups: crate::balance::GroupsConfig,
     pub(super) limits: Option<crate::limits::LimitsConfig>,
+    pub(super) timeouts: crate::config::TimeoutsConfig,
     pub(super) plugins_auto_reload: bool,
     pub(super) limbo: crate::limbo::LimboConfig,
     pub(super) accept_transfers: Option<bool>,
@@ -286,6 +287,7 @@ pub(super) async fn start_proxy_with(
         bungee_plugin_channel: true,
         accept_transfers: opts.accept_transfers.unwrap_or(true),
         limits,
+        timeouts: opts.timeouts,
         groups: opts.groups,
         metrics: Default::default(),
         limbo: opts.limbo,
@@ -1209,4 +1211,661 @@ pub(super) fn wat_static_plugin(
         "#
     );
     wat::parse_str(&src).expect("valid wat")
+}
+
+// =========================================================================
+// Fault-injection helpers (fake backends and fake clients)
+// =========================================================================
+
+/// Sets `SO_LINGER` with a 0-second timeout so dropping `stream` sends a TCP RST.
+pub(super) fn force_rst(stream: TcpStream) {
+    let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
+    drop(stream);
+}
+
+/// Fault modes for [`fault_backend`].
+#[derive(Clone)]
+pub(super) enum FaultBackendMode {
+    /// Accepts TCP connections and holds them open without sending any bytes.
+    AcceptNeverSend,
+    /// Reads Handshake + Login Start, sends compression + velocity query, then stalls forever.
+    StallMidLogin,
+    /// Completes Login, sends one config packet (`sweep:server`), then stalls forever before finish.
+    StallMidConfig { name: &'static str },
+    /// Completes Login and Config, enters Play, then stays completely silent (no keepalives).
+    HangInPlay { name: &'static str },
+    /// Accepts TCP, reads handshake, sends a partial frame (length VarInt + 1 byte), then stalls.
+    PartialFrameInLogin,
+    /// Completes Login, sends a partial frame in Config, then stalls.
+    PartialFrameInConfig,
+    /// Completes Login, sends one config packet, then abruptly closes with TCP RST.
+    RstMidConfig {
+        name: &'static str,
+        registry: &'static str,
+    },
+    /// Completes Login + Config + Play welcome, then floods the client with large Play packets.
+    FloodPlay {
+        name: &'static str,
+        payload_bytes: usize,
+        count: usize,
+    },
+    /// Completes Login + Config + Play welcome, then stops reading from the socket while keeping it open.
+    StopReadingInPlay { name: &'static str },
+    /// Completes Login + Config + Play welcome, then sends a 100 MiB zip bomb packet.
+    ZipBombInPlay {
+        name: &'static str,
+        claimed_uncompressed: i32,
+        packet_id: i32,
+    },
+    /// Answers server list status pings after sleeping `delay`.
+    SlowStatusPing { delay: Duration },
+}
+
+/// Returns a valid zlib stream decompressing to `[packet_id][100 MiB of zeros]`.
+///
+/// Constructed directly as an RFC 1951 fixed-Huffman zero-run block so debug test builds
+/// generate a genuine 100 MiB zip bomb in < 1 ms without starving Tokio worker threads.
+pub(super) fn zip_bomb_100mib_zlib(packet_id: u8) -> Vec<u8> {
+    assert!(
+        packet_id <= 143,
+        "fixed-Huffman helper supports packet_id <= 143"
+    );
+    const ZEROS: usize = 100 * 1024 * 1024;
+    const MOD_ADLER: u64 = 65521;
+
+    struct BitWriter {
+        out: Vec<u8>,
+        acc: u64,
+        bits: u32,
+    }
+    impl BitWriter {
+        fn push(&mut self, val: u64, n: u32) {
+            self.acc |= val << self.bits;
+            self.bits += n;
+            while self.bits >= 8 {
+                self.out.push((self.acc & 0xFF) as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.bits > 0 {
+                self.out.push((self.acc & 0xFF) as u8);
+            }
+            self.out
+        }
+    }
+
+    let mut bw = BitWriter {
+        out: Vec::with_capacity(700 * 1024),
+        acc: 0,
+        bits: 0,
+    };
+    // Zlib header (CMF=0x78, FLG=0x01; (0x7801 % 31) == 0).
+    bw.out.push(0x78);
+    bw.out.push(0x01);
+    // DEFLATE header: BFINAL=1, BTYPE=01 (fixed Huffman).
+    bw.push(0b011, 3);
+    // Literal `packet_id` followed by one literal 0x00 byte.
+    bw.push(u64::from((0x30u8 + packet_id).reverse_bits()), 8);
+    let zero_lit = u64::from(0x30u8.reverse_bits());
+    bw.push(zero_lit, 8);
+
+    // Emit remaining (ZEROS - 1) zeros via (length=258, dist=1) back-references (13 bits each).
+    let remaining = ZEROS - 1;
+    let runs = remaining / 258;
+    let tail = remaining % 258;
+    // Symbol 285 (length 258): 8-bit fixed Huffman code 0b1100_0101, reversed = 0xA3,
+    // followed by 5-bit distance code 0 (distance 1) = 0b00000 -> 13-bit value 0x00A3.
+    let run_code = u64::from(0xC5u8.reverse_bits());
+    for _ in 0..runs {
+        bw.push(run_code, 13);
+    }
+    for _ in 0..tail {
+        bw.push(zero_lit, 8);
+    }
+    // End-of-block symbol 256 (7 zero bits).
+    bw.push(0, 7);
+
+    let mut out = bw.finish();
+    // Adler-32 over [packet_id, 0 * ZEROS].
+    let s1 = (1 + u64::from(packet_id)) % MOD_ADLER;
+    let s2 = (((ZEROS as u64) + 1) % MOD_ADLER * s1) % MOD_ADLER;
+    let adler = ((s2 as u32) << 16) | (s1 as u32);
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+/// Builds a compressed Minecraft wire frame whose `data_len` header claims `claimed_uncompressed`
+/// bytes while its zlib body decompresses to 100 MiB + 1 byte (leading byte `packet_id`).
+pub(super) fn build_zip_bomb_frame(claimed_uncompressed: i32, packet_id: u8) -> Vec<u8> {
+    let zlib = zip_bomb_100mib_zlib(packet_id);
+    let mut inner = Vec::with_capacity(zlib.len() + 5);
+    crate::protocol::write_varint(&mut inner, claimed_uncompressed);
+    inner.extend_from_slice(&zlib);
+    let mut frame = Vec::with_capacity(inner.len() + 5);
+    crate::protocol::write_varint(&mut frame, inner.len() as i32);
+    frame.extend_from_slice(&inner);
+    frame
+}
+
+/// Spawns a fault-injecting fake backend server on an ephemeral loopback port.
+/// Returns its `"127.0.0.1:<port>"` address.
+pub(super) async fn fault_backend(mode: FaultBackendMode) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode = mode.clone();
+            tokio::spawn(async move {
+                let _ = run_fault_backend_conn(stream, mode).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn fault_backend_complete_login(c: &mut Conn) -> anyhow::Result<()> {
+    let _hs = c.read().await?;
+    let _start = c.read().await?;
+
+    let mut w = Writer::new();
+    w.varint(16);
+    c.send(&w.packet(0x03)).await?;
+    c.set_compression(16);
+
+    let mut w = Writer::new();
+    w.varint(7).string("velocity:player_info").bytes(&[4]);
+    c.send(&w.packet(0x04)).await?;
+    let _resp = c.read().await?;
+
+    c.send(&Packet::new(0x02, vec![])).await?; // Login Success
+    let _ack = c.read().await?; // Login Acknowledged
+    Ok(())
+}
+
+async fn fault_backend_complete_config_and_welcome(c: &mut Conn, name: &str) -> anyhow::Result<()> {
+    let mut w = Writer::new();
+    w.string("sweep:server").bytes(name.as_bytes());
+    c.send(&w.packet(0x01)).await?;
+    c.send(&Packet::new(0x07, b"vanilla-registry".to_vec()))
+        .await?;
+    loop {
+        let p = c.read().await?;
+        if p.id == 0x00 {
+            break;
+        }
+    }
+    c.send(&Packet::new(0x03, vec![])).await?;
+    loop {
+        let p = c.read().await?;
+        if p.id == 0x03 {
+            break;
+        }
+    }
+
+    // Play welcome + command tree
+    let mut w = Writer::new();
+    w.bytes(
+        &crate::component::Text::new()
+            .push(format!("welcome to {name}"), "white")
+            .encode(PROTO),
+    )
+    .bytes(&[0]);
+    c.send(&w.packet(0x6C)).await?;
+    let mut w = Writer::new();
+    w.varint(2)
+        .bytes(&[0x00])
+        .varint(1)
+        .varint(1)
+        .bytes(&[0x05])
+        .varint(0)
+        .string("spawn")
+        .varint(0);
+    c.send(&w.packet(0x11)).await?;
+    Ok(())
+}
+
+async fn run_fault_backend_conn(
+    mut stream: TcpStream,
+    mode: FaultBackendMode,
+) -> anyhow::Result<()> {
+    match mode {
+        FaultBackendMode::AcceptNeverSend => {
+            let _keep_open = stream;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::StallMidLogin => {
+            let mut c = Conn::new(stream);
+            let _hs = c.read().await?;
+            let _start = c.read().await?;
+            let mut w = Writer::new();
+            w.varint(16);
+            c.send(&w.packet(0x03)).await?;
+            c.set_compression(16);
+            let mut w = Writer::new();
+            w.varint(7).string("velocity:player_info").bytes(&[4]);
+            c.send(&w.packet(0x04)).await?;
+            let _resp = c.read().await?;
+            // Stall forever before Login Success.
+            let _keep_open = c;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::StallMidConfig { name } => {
+            let mut c = Conn::new(stream);
+            fault_backend_complete_login(&mut c).await?;
+            let mut w = Writer::new();
+            w.string("sweep:server").bytes(name.as_bytes());
+            c.send(&w.packet(0x01)).await?;
+            // Stall forever before Finish Configuration.
+            let _keep_open = c;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::HangInPlay { name } => {
+            let mut c = Conn::new(stream);
+            fault_backend_complete_login(&mut c).await?;
+            fault_backend_complete_config_and_welcome(&mut c, name).await?;
+            // Keep TCP open and never send another packet (no keepalives).
+            let _keep_open = c;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::PartialFrameInLogin => {
+            // Read a few bytes then send a partial frame header (len = 50, only 1 byte of body).
+            let mut buf = [0u8; 64];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            stream.write_all(&[50u8, 0x02]).await?;
+            let _keep_open = stream;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::PartialFrameInConfig => {
+            let mut c = Conn::new(stream);
+            fault_backend_complete_login(&mut c).await?;
+            // Write raw partial frame (claims 100 bytes, sends only 2) and stall.
+            c.writer.write_raw_test_bytes(&[100u8, 0x00, 0x01]).await;
+            let _keep_open = c;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::RstMidConfig { name, registry } => {
+            let mut c = Conn::new(stream);
+            fault_backend_complete_login(&mut c).await?;
+            let mut w = Writer::new();
+            w.string("sweep:server").bytes(name.as_bytes());
+            c.send(&w.packet(0x01)).await?;
+            c.send(&Packet::new(0x07, registry.as_bytes().to_vec()))
+                .await?;
+            // Wait briefly for client info, then send a genuine TCP RST via SO_LINGER=0.
+            let _ = tokio::time::timeout(Duration::from_millis(200), c.read()).await;
+            let Conn { reader, writer } = c;
+            if let Ok(reunited) = reader.into_inner().reunite(writer.into_inner()) {
+                force_rst(reunited);
+            }
+        }
+        FaultBackendMode::FloodPlay {
+            name,
+            payload_bytes,
+            count,
+        } => {
+            let mut c = Conn::new(stream);
+            fault_backend_complete_login(&mut c).await?;
+            fault_backend_complete_config_and_welcome(&mut c, name).await?;
+            // Wait for the client to trigger the flood (so join/config completes deterministically).
+            let _trigger = c.read().await?;
+            // Send incompressible pseudo-random bytes in Play packets (id 0x55: unused passthrough).
+            let mut payload = vec![0u8; payload_bytes];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8;
+            }
+            let pkt = Packet::new(0x55, payload);
+            for _ in 0..count {
+                if c.send(&pkt).await.is_err() {
+                    break;
+                }
+            }
+            let _keep_open = c;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::StopReadingInPlay { name } => {
+            let mut c = Conn::new(stream);
+            fault_backend_complete_login(&mut c).await?;
+            fault_backend_complete_config_and_welcome(&mut c, name).await?;
+            // Stop reading completely while holding the socket open.
+            let _keep_open = c;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::ZipBombInPlay {
+            name,
+            claimed_uncompressed,
+            packet_id,
+        } => {
+            let mut c = Conn::new(stream);
+            fault_backend_complete_login(&mut c).await?;
+            fault_backend_complete_config_and_welcome(&mut c, name).await?;
+            let bomb = build_zip_bomb_frame(claimed_uncompressed, packet_id as u8);
+            c.writer.write_raw_test_bytes(&bomb).await;
+            let _keep_open = c;
+            std::future::pending::<()>().await;
+        }
+        FaultBackendMode::SlowStatusPing { delay } => {
+            let mut c = Conn::new(stream);
+            let hs = c.read().await?;
+            let mut r = hs.reader();
+            let _proto = r.varint()?;
+            let _host = r.string(255)?;
+            let _port = r.u16()?;
+            let state = r.varint()?;
+            if state == 1 {
+                let _req = c.read().await?;
+                tokio::time::sleep(delay).await;
+                let json = serde_json::json!({
+                    "version": { "name": "1.21.1", "protocol": PROTO },
+                    "players": { "max": 20, "online": 0 },
+                    "description": { "text": "slow backend" }
+                })
+                .to_string();
+                let mut w = Writer::new();
+                w.string(&json);
+                c.send(&w.packet(0x00)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fake client helper: opens TCP and sends a partial frame (VarInt length = 40 + 2 bytes), then stalls.
+pub(super) async fn client_partial_frame_and_stall(addr: std::net::SocketAddr) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(&[40u8, 0x00, 0x7F]).await.unwrap();
+    s
+}
+
+/// Fake client helper: trickles `bytes` one byte every `interval`, returning `Ok(true)` if the
+/// server closed the connection before all bytes were sent.
+pub(super) async fn client_slowloris_trickle(
+    addr: std::net::SocketAddr,
+    bytes: &[u8],
+    interval: Duration,
+) -> bool {
+    let Ok(mut s) = TcpStream::connect(addr).await else {
+        return true;
+    };
+    for &b in bytes {
+        if s.write_all(&[b]).await.is_err() {
+            return true;
+        }
+        tokio::time::sleep(interval).await;
+    }
+    let mut buf = [0u8; 16];
+    matches!(
+        tokio::time::timeout(
+            interval * 2,
+            tokio::io::AsyncReadExt::read(&mut s, &mut buf)
+        )
+        .await,
+        Ok(Ok(0)) | Ok(Err(_))
+    )
+}
+
+/// Fake client helper: sends a 3-byte VarInt announcing a 2 MiB (`2_097_151`) frame, then stalls.
+pub(super) async fn client_2mib_header_and_stall(addr: std::net::SocketAddr) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut header = Vec::new();
+    crate::protocol::write_varint(&mut header, 2_097_151);
+    header.push(0x00); // 1 byte of body, then stall
+    let _ = s.write_all(&header).await;
+    s
+}
+
+/// Fake client helper: completes login + config + enters Play, then returns the raw split
+/// connection without reading any further packets.
+pub(super) async fn client_join_then_stop_reading(
+    proxy: std::net::SocketAddr,
+    name: &str,
+) -> (Conn, String) {
+    join_as(proxy, name, "localhost", None).await
+}
+
+/// Joins through `proxy` tolerating multiple `sweep:server` / registry packets during Config
+/// (as happens when a first backend stalls or RSTs mid-configuration and Sweep falls back).
+/// Returns `(conn, final_server_name, chat_messages_seen_before_commands)`.
+pub(super) async fn join_as_resilient(
+    proxy: std::net::SocketAddr,
+    name: &str,
+    host: &str,
+) -> (Conn, String, Vec<String>) {
+    let mut c = Conn::new(TcpStream::connect(proxy).await.unwrap());
+    let mut w = Writer::new();
+    w.varint(PROTO).string(host).u16(25565).varint(2);
+    c.send(&w.packet(0x00)).await.unwrap();
+    let mut w = Writer::new();
+    w.string(name).uuid(&uuid::Uuid::nil());
+    c.send(&w.packet(0x00)).await.unwrap();
+    expect(&mut c, 0x03).await;
+    c.set_compression(64);
+    expect(&mut c, 0x02).await;
+    c.send(&Packet::new(0x03, vec![])).await.unwrap();
+    c.send(&Packet::new(0x00, vec![1, 2, 3])).await.unwrap();
+
+    let mut server = String::new();
+    loop {
+        let p = read(&mut c).await;
+        match p.id {
+            0x01 => {
+                let mut r = p.reader();
+                if r.string(64).ok().as_deref() == Some("sweep:server") {
+                    server = String::from_utf8(r.remaining().to_vec()).unwrap();
+                }
+            }
+            0x03 => {
+                c.send(&Packet::new(0x03, vec![])).await.unwrap();
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let mut chats = Vec::new();
+    loop {
+        let p = read(&mut c).await;
+        if p.id == 0x6C {
+            chats.push(String::from_utf8_lossy(&p.data).into_owned());
+        } else if p.id == 0x11 {
+            break;
+        }
+    }
+    (c, server, chats)
+}
+
+/// A fake backend that supports real Play Login packets (for limbo capture & restart testing),
+/// status pings, and abrupt crash/restart on the exact same TCP port.
+pub(super) struct RestartableBackend {
+    pub(super) addr: String,
+    crash_tx: tokio::sync::broadcast::Sender<()>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RestartableBackend {
+    pub(super) async fn start(name: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (crash_tx, _) = tokio::sync::broadcast::channel(4);
+        let task = Self::spawn_accept(listener, name, crash_tx.clone());
+        Self {
+            addr,
+            crash_tx,
+            accept_task: Some(task),
+        }
+    }
+
+    /// Abruptly kills the listener and drops every active connection with TCP RST.
+    pub(super) fn crash(&mut self) {
+        if let Some(t) = self.accept_task.take() {
+            t.abort();
+        }
+        let _ = self.crash_tx.send(());
+    }
+
+    /// Re-binds the exact same port and resumes accepting connections and status pings.
+    pub(super) async fn restart(&mut self, name: &'static str) {
+        let mut last_err = None;
+        for _ in 0..20 {
+            match TcpListener::bind(&self.addr).await {
+                Ok(listener) => {
+                    self.accept_task =
+                        Some(Self::spawn_accept(listener, name, self.crash_tx.clone()));
+                    return;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        panic!("failed to rebind {} after crash: {:?}", self.addr, last_err);
+    }
+
+    fn spawn_accept(
+        listener: TcpListener,
+        name: &'static str,
+        crash_tx: tokio::sync::broadcast::Sender<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut rx = crash_tx.subscribe();
+                tokio::spawn(async move {
+                    let _ = Self::handle_conn(stream, name, &mut rx).await;
+                });
+            }
+        })
+    }
+
+    async fn handle_conn(
+        stream: TcpStream,
+        name: &str,
+        crash_rx: &mut tokio::sync::broadcast::Receiver<()>,
+    ) -> anyhow::Result<()> {
+        let mut c = Conn::new(stream);
+        let hs = c.read().await?;
+        let mut r = hs.reader();
+        let _proto = r.varint()?;
+        let _host = r.string(255)?;
+        let _port = r.u16()?;
+        let next_state = r.varint()?;
+        if next_state == 1 {
+            let _req = c.read().await?;
+            let json = serde_json::json!({
+                "version": { "name": "1.21.1", "protocol": PROTO },
+                "players": { "max": 20, "online": 0 },
+                "description": { "text": format!("server {name}") }
+            })
+            .to_string();
+            let mut w = Writer::new();
+            w.string(&json);
+            c.send(&w.packet(0x00)).await?;
+            return Ok(());
+        }
+
+        let _start = c.read().await?;
+        let mut w = Writer::new();
+        w.varint(16);
+        c.send(&w.packet(0x03)).await?;
+        c.set_compression(16);
+        let mut w = Writer::new();
+        w.varint(7).string("velocity:player_info").bytes(&[4]);
+        c.send(&w.packet(0x04)).await?;
+        let _resp = c.read().await?;
+        c.send(&Packet::new(0x02, vec![])).await?;
+        let _ack = c.read().await?;
+
+        // Config phase with minimal valid dimension_type registry (so limbo captures it cleanly).
+        let mut w = Writer::new();
+        w.string("sweep:server").bytes(name.as_bytes());
+        c.send(&w.packet(0x01)).await?;
+        let mut reg = Writer::new();
+        reg.string("minecraft:dimension_type")
+            .varint(1)
+            .string("minecraft:overworld")
+            .bool(false);
+        c.send(&reg.packet(0x07)).await?;
+        loop {
+            let p = c.read().await?;
+            if p.id == 0x00 {
+                break;
+            }
+        }
+        c.send(&Packet::new(0x03, vec![])).await?;
+        loop {
+            let p = c.read().await?;
+            if p.id == 0x03 {
+                break;
+            }
+        }
+
+        // Valid 1.21.1 Play Login packet (id 0x2B) so limbo captures it cleanly.
+        let mut login = Writer::new();
+        login
+            .bytes(&42i32.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:overworld")
+            .varint(20)
+            .varint(8)
+            .varint(8)
+            .bool(false)
+            .bool(true)
+            .bool(false)
+            .varint(0)
+            .string("minecraft:overworld")
+            .bytes(&0i64.to_be_bytes())
+            .bytes(&[0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8]);
+        c.send(&login.packet(0x2B)).await?;
+
+        let mut w = Writer::new();
+        w.bytes(
+            &crate::component::Text::new()
+                .push(format!("welcome to {name}"), "white")
+                .encode(PROTO),
+        )
+        .bytes(&[0]);
+        c.send(&w.packet(0x6C)).await?;
+        let mut w = Writer::new();
+        w.varint(2)
+            .bytes(&[0x00])
+            .varint(1)
+            .varint(1)
+            .bytes(&[0x05])
+            .varint(0)
+            .string("spawn")
+            .varint(0);
+        c.send(&w.packet(0x11)).await?;
+
+        loop {
+            tokio::select! {
+                _ = crash_rx.recv() => {
+                    let Conn { reader, writer } = c;
+                    if let Ok(reunited) = reader.into_inner().reunite(writer.into_inner()) {
+                        force_rst(reunited);
+                    }
+                    return Ok(());
+                }
+                res = c.reader.read() => {
+                    match res? {
+                        Some(_) => {}
+                        None => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RestartableBackend {
+    fn drop(&mut self) {
+        self.crash();
+    }
 }

@@ -28,7 +28,7 @@ use crate::auth::{self, KeyPair, Profile, Property};
 use crate::backend::{self, Player};
 use crate::balance;
 use crate::bungeecord;
-use crate::codec::{Conn, PacketReader, PacketWriter, RawPacket};
+use crate::codec::{self, Conn, PacketReader, PacketWriter, RawPacket};
 use crate::commands;
 use crate::component::Text;
 use crate::config::Config;
@@ -53,6 +53,56 @@ use crate::vanish;
 use crate::versions::{self, Ids, p};
 use crate::world::Leftovers;
 
+/// Runtime-toggleable proxy subsystems controlled via `feature disable|enable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature {
+    AntiCheat,
+    Vanish,
+    Plugins,
+    Limbo,
+}
+
+impl Feature {
+    pub const ALL: [Self; 4] = [Self::AntiCheat, Self::Vanish, Self::Plugins, Self::Limbo];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "anticheat" | "ac" => Some(Self::AntiCheat),
+            "vanish" => Some(Self::Vanish),
+            "plugins" => Some(Self::Plugins),
+            "limbo" => Some(Self::Limbo),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AntiCheat => "anticheat",
+            Self::Vanish => "vanish",
+            Self::Plugins => "plugins",
+            Self::Limbo => "limbo",
+        }
+    }
+}
+
+struct FeatureSwitches {
+    anticheat: AtomicBool,
+    vanish: AtomicBool,
+    plugins: AtomicBool,
+    limbo: AtomicBool,
+}
+
+impl Default for FeatureSwitches {
+    fn default() -> Self {
+        Self {
+            anticheat: AtomicBool::new(true),
+            vanish: AtomicBool::new(true),
+            plugins: AtomicBool::new(true),
+            limbo: AtomicBool::new(true),
+        }
+    }
+}
+
 pub struct Proxy {
     cfg: std::sync::RwLock<Arc<Config>>,
     /// Where `reload` reads the config from (None in tests).
@@ -67,6 +117,8 @@ pub struct Proxy {
     pub limiter: Limiter,
     pub metrics: Arc<Metrics>,
     plugins: std::sync::RwLock<Arc<Plugins>>,
+    empty_plugins: Arc<Plugins>,
+    features: FeatureSwitches,
     startup_enabled: AtomicBool,
     shutdown_disabled: AtomicBool,
     plugin_op_lock: tokio::sync::Mutex<()>,
@@ -109,6 +161,8 @@ pub struct Proxy {
     limbo_ka_timeout_ms: AtomicU64,
     resume_key: [u8; 32],
     active_connections: AtomicUsize,
+    pre_login_connections: AtomicUsize,
+    pre_login_buffer_bytes: AtomicUsize,
     connections_notify: tokio::sync::Notify,
     restarting: AtomicBool,
     restarting_watch: tokio::sync::watch::Sender<bool>,
@@ -417,6 +471,8 @@ impl Proxy {
             limiter,
             metrics: Arc::new(Metrics::new()),
             plugins: std::sync::RwLock::new(Arc::new(Plugins::none())),
+            empty_plugins: Arc::new(Plugins::none()),
+            features: FeatureSwitches::default(),
             startup_enabled: AtomicBool::new(false),
             shutdown_disabled: AtomicBool::new(false),
             plugin_op_lock: tokio::sync::Mutex::new(()),
@@ -456,6 +512,8 @@ impl Proxy {
             limbo_ka_timeout_ms: AtomicU64::new(limbo::KEEPALIVE_TIMEOUT.as_millis() as u64),
             resume_key,
             active_connections: AtomicUsize::new(0),
+            pre_login_connections: AtomicUsize::new(0),
+            pre_login_buffer_bytes: AtomicUsize::new(0),
             connections_notify: tokio::sync::Notify::new(),
             restarting: AtomicBool::new(false),
             restarting_watch,
@@ -577,8 +635,61 @@ impl Proxy {
         self.probe_all_backends();
     }
 
-    pub fn plugins(&self) -> Arc<Plugins> {
+    pub fn loaded_plugins(&self) -> Arc<Plugins> {
         self.plugins.read().unwrap().clone()
+    }
+
+    pub fn plugins(&self) -> Arc<Plugins> {
+        if !self.features.plugins.load(Ordering::Relaxed) {
+            return Arc::clone(&self.empty_plugins);
+        }
+        self.plugins.read().unwrap().clone()
+    }
+
+    /// Returns whether `feature` is enabled by the runtime kill switch.
+    pub fn feature_enabled(&self, feature: Feature) -> bool {
+        match feature {
+            Feature::AntiCheat => self.features.anticheat.load(Ordering::Relaxed),
+            Feature::Vanish => self.features.vanish.load(Ordering::Relaxed),
+            Feature::Plugins => self.features.plugins.load(Ordering::Relaxed),
+            Feature::Limbo => self.features.limbo.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Enables or disables `feature` at runtime without restarting. Returns the previous state.
+    pub fn set_feature_enabled(&self, feature: Feature, enabled: bool) -> bool {
+        let prev = match feature {
+            Feature::AntiCheat => self.features.anticheat.swap(enabled, Ordering::AcqRel),
+            Feature::Vanish => self.features.vanish.swap(enabled, Ordering::AcqRel),
+            Feature::Plugins => self.features.plugins.swap(enabled, Ordering::AcqRel),
+            Feature::Limbo => self.features.limbo.swap(enabled, Ordering::AcqRel),
+        };
+        if prev != enabled {
+            if matches!(feature, Feature::Vanish | Feature::Plugins) {
+                self.mark_global_dirty();
+                self.mark_hud_dirty();
+                self.broadcast(|| Control::RefreshCommands);
+            }
+            if matches!(feature, Feature::Limbo) && enabled {
+                self.probe_all_backends();
+            }
+        }
+        prev
+    }
+
+    /// Returns whether vanish is active (both configured and not kill-switched off).
+    pub fn vanish_enabled(&self) -> bool {
+        self.feature_enabled(Feature::Vanish) && self.cfg().vanish.enabled
+    }
+
+    /// Number of currently open pre-login connections (handshake/status/login).
+    pub fn pre_login_connections(&self) -> usize {
+        self.pre_login_connections.load(Ordering::Acquire)
+    }
+
+    /// Estimated read-buffer bytes accounted to currently open pre-login connections.
+    pub fn pre_login_buffer_bytes(&self) -> usize {
+        self.pre_login_buffer_bytes.load(Ordering::Acquire)
     }
 
     /// Delivers `{"event":"enable","reason":"startup"}` once to all subscribed plugins
@@ -711,7 +822,7 @@ impl Proxy {
         validate_plugin_file_name(file_name)?;
         let _op_guard = self.plugin_op_lock.lock().await;
 
-        let snap = self.plugins();
+        let snap = self.loaded_plugins();
         if snap.find_by_file(file_name).is_some() {
             bail!("plugin file `{file_name}` is already loaded");
         }
@@ -766,7 +877,7 @@ impl Proxy {
     pub async fn reload_plugin_by_name(&self, name: &str) -> Result<PluginInfo> {
         let _op_guard = self.plugin_op_lock.lock().await;
 
-        let snap = self.plugins();
+        let snap = self.loaded_plugins();
         let existing = snap
             .find_by_name_or_file(name)
             .with_context(|| format!("unknown plugin `{name}`"))?;
@@ -840,7 +951,7 @@ impl Proxy {
     pub async fn unload_plugin(&self, name: &str) -> Result<()> {
         let _op_guard = self.plugin_op_lock.lock().await;
 
-        let snap = self.plugins();
+        let snap = self.loaded_plugins();
         let existing = snap
             .find_by_name_or_file(name)
             .with_context(|| format!("unknown plugin `{name}`"))?;
@@ -921,7 +1032,10 @@ impl Proxy {
 
         let mut reloaded_plugins: HashSet<String> = HashSet::new();
         for file_name in changed_or_new.iter().filter(|f| f.ends_with(".wasm")) {
-            let existing_name = self.plugins().find_by_file(file_name).map(|p| p.name);
+            let existing_name = self
+                .loaded_plugins()
+                .find_by_file(file_name)
+                .map(|p| p.name);
             if let Some(name) = existing_name {
                 reloaded_plugins.insert(name.clone());
                 if let Err(err) = self.reload_plugin_by_name(&name).await {
@@ -929,7 +1043,7 @@ impl Proxy {
                 }
             } else if let Err(err) = self.load_plugin_file(file_name).await {
                 tracing::error!("auto-load of `{file_name}` failed: {err:#}");
-            } else if let Some(loaded) = self.plugins().find_by_file(file_name) {
+            } else if let Some(loaded) = self.loaded_plugins().find_by_file(file_name) {
                 reloaded_plugins.insert(loaded.name);
             }
         }
@@ -938,7 +1052,7 @@ impl Proxy {
             let Some(stem) = file_name.strip_suffix(".toml") else {
                 continue;
             };
-            let existing_name = self.plugins().find_by_name(stem).map(|p| p.name);
+            let existing_name = self.loaded_plugins().find_by_name(stem).map(|p| p.name);
             if let Some(name) = existing_name
                 && !reloaded_plugins.contains(&name)
                 && let Err(err) = self.reload_plugin_by_name(&name).await
@@ -991,7 +1105,8 @@ impl Proxy {
     }
 
     pub fn limbo_active(&self) -> bool {
-        self.cfg().limbo.enabled || self.plugins().wants_limbo()
+        self.feature_enabled(Feature::Limbo)
+            && (self.cfg().limbo.enabled || self.plugins().wants_limbo())
     }
 
     pub fn is_limbo_name(&self, name: &str) -> bool {
@@ -1376,7 +1491,7 @@ impl Proxy {
     }
 
     pub fn visible_online(&self) -> usize {
-        if !self.vanish.has_online_vanished() {
+        if !self.vanish_enabled() || !self.vanish.has_online_vanished() {
             return self.online();
         }
         self.players
@@ -1400,7 +1515,7 @@ impl Proxy {
     }
 
     pub fn visible_player_list(&self) -> Vec<(String, String)> {
-        if !self.vanish.has_online_vanished() {
+        if !self.vanish_enabled() || !self.vanish.has_online_vanished() {
             return self.player_list();
         }
         let mut list: Vec<(String, String)> = self
@@ -1425,7 +1540,7 @@ impl Proxy {
     }
 
     pub fn visible_server_players(&self, server: &str) -> usize {
-        if !self.vanish.has_online_vanished() {
+        if !self.vanish_enabled() || !self.vanish.has_online_vanished() {
             return self.server_players(server);
         }
         self.players
@@ -1442,7 +1557,7 @@ impl Proxy {
 
     pub fn on_vanish_player_join(&self, uuid: Uuid, name: &str) -> bool {
         let cfg = self.cfg();
-        if !cfg.vanish.enabled {
+        if !self.feature_enabled(Feature::Vanish) || !cfg.vanish.enabled {
             return false;
         }
         let auto = !cfg.vanish.auto_vanish_permission.is_empty()
@@ -1653,7 +1768,10 @@ impl Proxy {
         }
         *self.last_vanish_actionbar.lock().unwrap() = Some(now);
         let cfg = self.cfg();
-        if !cfg.vanish.enabled || cfg.vanish.actionbar.is_empty() {
+        if !self.feature_enabled(Feature::Vanish)
+            || !cfg.vanish.enabled
+            || cfg.vanish.actionbar.is_empty()
+        {
             return;
         }
         let text = messages::legacy(&cfg.vanish.actionbar);
@@ -4971,7 +5089,7 @@ impl Snapshot for Proxy {
     }
 
     fn plugins(&self) -> usize {
-        self.plugins().list().len()
+        self.loaded_plugins().list().len()
     }
 }
 
@@ -5446,14 +5564,58 @@ fn parse_bind_host_port(bind: &str) -> (String, u16) {
     (String::new(), 0)
 }
 
-async fn run_with_deadline<T>(
+/// Initial read buffer allocation tracked per pre-login connection (matches `PacketReader`'s
+/// 1 KiB initial reserve before a full frame arrives).
+const PRE_LOGIN_INITIAL_BUF_BYTES: usize = 1024;
+
+struct PreLoginGuard<'a> {
+    proxy: &'a Proxy,
+    bytes: usize,
+}
+
+impl<'a> PreLoginGuard<'a> {
+    fn new(proxy: &'a Proxy, bytes: usize) -> Self {
+        proxy.pre_login_connections.fetch_add(1, Ordering::AcqRel);
+        proxy
+            .pre_login_buffer_bytes
+            .fetch_add(bytes, Ordering::AcqRel);
+        Self { proxy, bytes }
+    }
+}
+
+impl Drop for PreLoginGuard<'_> {
+    fn drop(&mut self) {
+        self.proxy
+            .pre_login_connections
+            .fetch_sub(1, Ordering::AcqRel);
+        self.proxy
+            .pre_login_buffer_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+enum DeadlineError {
+    TimedOut,
+    Other(anyhow::Error),
+}
+
+async fn run_with_deadline_typed<T>(
     deadline: Option<tokio::time::Instant>,
     fut: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
+) -> std::result::Result<T, DeadlineError> {
     match deadline {
-        Some(d) => tokio::time::timeout_at(d, fut).await.context("timed out")?,
-        None => fut.await,
+        Some(d) => match tokio::time::timeout_at(d, fut).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(DeadlineError::Other(e)),
+            Err(_) => Err(DeadlineError::TimedOut),
+        },
+        None => fut.await.map_err(DeadlineError::Other),
     }
+}
+
+fn is_eof_or_io_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>().is_some()
+        || err.chain().any(|c| c.to_string() == "connection closed")
 }
 
 pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAddr) -> Result<()> {
@@ -5470,7 +5632,10 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
         )
         .await
         {
-            Err(_) => bail!("PROXY header timeout"),
+            Err(_) => {
+                proxy.metrics.disconnect("proxy_header_timeout");
+                bail!("PROXY header timeout");
+            }
             Ok(res) => {
                 if let Some(real) = res? {
                     addr = real;
@@ -5486,16 +5651,31 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
             return Ok(());
         }
     };
+    let pre_login_guard = PreLoginGuard::new(&proxy, PRE_LOGIN_INITIAL_BUF_BYTES);
     let login_timeout = proxy.limiter.login_timeout();
     let login_deadline =
         (!login_timeout.is_zero()).then(|| tokio::time::Instant::now() + login_timeout);
     let mut conn = Conn::new(stream);
+    conn.set_max_frame(codec::PRE_LOGIN_MAX_FRAME);
     let hs = tokio::select! {
         biased;
-        res = run_with_deadline(login_deadline, conn.read()) => res.context("handshake")?,
+        res = run_with_deadline_typed(login_deadline, conn.read()) => match res {
+            Ok(p) => p,
+            Err(DeadlineError::TimedOut) => {
+                proxy.metrics.disconnect("login_timeout");
+                bail!("handshake timed out");
+            }
+            Err(DeadlineError::Other(e)) => {
+                if !is_eof_or_io_error(&e) {
+                    proxy.metrics.disconnect("protocol_error");
+                }
+                return Err(e.context("handshake"));
+            }
+        },
         _ = restart_rx.wait_for(|&v| v) => return Ok(()),
     };
     if hs.id != 0x00 {
+        proxy.metrics.disconnect("protocol_error");
         bail!("expected handshake");
     }
     let cfg = proxy.cfg();
@@ -5508,6 +5688,7 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
     let protocol = r.varint()?;
     let raw_host = r.string(max_host)?;
     if cfg.floodgate.enabled && raw_host.len() > floodgate::MAX_HANDSHAKE_HOST_LEN {
+        proxy.metrics.disconnect("protocol_error");
         bail!("string too long");
     }
     let port = r.u16()?;
@@ -5532,6 +5713,7 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
                 port,
                 false,
                 login_deadline,
+                pre_login_guard,
             )
             .await
         }
@@ -5552,10 +5734,14 @@ pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAd
                 port,
                 true,
                 login_deadline,
+                pre_login_guard,
             )
             .await
         }
-        n => bail!("unknown next state {n}"),
+        n => {
+            proxy.metrics.disconnect("protocol_error");
+            bail!("unknown next state {n}");
+        }
     }
 }
 
@@ -5592,7 +5778,14 @@ async fn status(
     for _ in 0..2 {
         let p = tokio::select! {
             biased;
-            res = timeout(Duration::from_secs(10), conn.read()) => res??,
+            res = timeout(Duration::from_secs(10), conn.read()) => match res {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    proxy.metrics.disconnect("status_timeout");
+                    bail!("status timed out");
+                }
+            },
             _ = restart_rx.wait_for(|&v| v) => return Ok(()),
         };
         match p.id {
@@ -5674,7 +5867,11 @@ async fn status(
                         if pass_all {
                             match &passthrough {
                                 Some(ping::Status::Online { players, .. }) => {
-                                    let vanished_n = proxy.vanish.online_count() as i64;
+                                    let vanished_n = if proxy.vanish_enabled() {
+                                        proxy.vanish.online_count() as i64
+                                    } else {
+                                        0
+                                    };
                                     Some((i64::from(*players) - vanished_n).max(0))
                                 }
                                 _ => None,
@@ -5697,7 +5894,7 @@ async fn status(
                         .collect(),
                     None if pass_all => match &passthrough {
                         Some(ping::Status::Online { sample, .. }) => {
-                            if proxy.vanish.has_online_vanished() {
+                            if proxy.vanish_enabled() && proxy.vanish.has_online_vanished() {
                                 sample
                                     .iter()
                                     .filter(|entry| {
@@ -5771,10 +5968,22 @@ async fn status(
                 }
                 let mut w = Writer::new();
                 w.string(&json.to_string());
-                conn.send(&w.packet(0x00)).await?;
+                if timeout(Duration::from_secs(10), conn.send(&w.packet(0x00)))
+                    .await
+                    .is_err()
+                {
+                    proxy.metrics.disconnect("status_timeout");
+                    bail!("status write timed out");
+                }
             }
             0x01 => {
-                conn.send(&p).await?; // pong: echo the payload
+                if timeout(Duration::from_secs(10), conn.send(&p))
+                    .await
+                    .is_err()
+                {
+                    proxy.metrics.disconnect("status_timeout");
+                    bail!("status pong write timed out");
+                }
                 return Ok(());
             }
             _ => bail!("unexpected status packet"),
@@ -6208,10 +6417,12 @@ async fn login(
     port: u16,
     is_transfer: bool,
     login_deadline: Option<tokio::time::Instant>,
+    pre_login_guard: PreLoginGuard<'_>,
 ) -> Result<()> {
     let mut login_metric = LoginMetricGuard(&proxy.metrics, false);
     let mut restart_rx = proxy.subscribe_restart();
     if *restart_rx.borrow() {
+        proxy.metrics.disconnect("restart");
         let _ = login_disconnect(&mut conn, &messages::restarting(), protocol).await;
         return Ok(());
     }
@@ -6221,14 +6432,26 @@ async fn login(
     }
     let outcome = tokio::select! {
         biased;
-        res = run_with_deadline(login_deadline, login_inner(
+        res = run_with_deadline_typed(login_deadline, login_inner(
             proxy,
             &mut conn,
             protocol,
             addr,
             floodgate_part,
             is_transfer,
-        )) => LoginOutcome::Done(res?.map(Box::new)),
+        )) => match res {
+            Ok(ready) => LoginOutcome::Done(ready.map(Box::new)),
+            Err(DeadlineError::TimedOut) => {
+                proxy.metrics.disconnect("login_timeout");
+                bail!("login timed out");
+            }
+            Err(DeadlineError::Other(e)) => {
+                if !is_eof_or_io_error(&e) {
+                    proxy.metrics.disconnect("protocol_error");
+                }
+                return Err(e);
+            }
+        },
         _ = restart_rx.wait_for(|&v| v) => LoginOutcome::Restarted,
     };
     let ReadyLogin {
@@ -6248,10 +6471,13 @@ async fn login(
         LoginOutcome::Done(Some(ready)) => *ready,
         LoginOutcome::Done(None) => return Ok(()),
         LoginOutcome::Restarted => {
+            proxy.metrics.disconnect("restart");
             let _ = login_disconnect(&mut conn, &messages::restarting(), protocol).await;
             return Ok(());
         }
     };
+    drop(pre_login_guard);
+    conn.set_max_frame(codec::MAX_FRAME);
     login_metric.1 = true;
     proxy.metrics.login(true);
     proxy.metrics.player_joined();
@@ -6270,9 +6496,11 @@ async fn login(
         protocol,
         floodgate: floodgate_data,
     };
+    let cfg_now = proxy.cfg();
     let Conn { reader, writer } = conn;
-    let read_timeout = play_read_timeout(&proxy.cfg());
-    let (client_task, client_rx) = spawn_reader(reader, read_timeout);
+    let read_timeout = play_read_timeout(&cfg_now);
+    let (client_task, client_rx, client_stop_reason) = spawn_reader(reader, read_timeout);
+    let client = OutboundWriter::new(writer, cfg_now.limits.client_send_buffer_bytes);
 
     let mut session = Session {
         proxy,
@@ -6281,12 +6509,15 @@ async fn login(
         host,
         port,
         resume_server,
-        client: writer,
+        client,
         client_rx,
+        client_stop_reason,
         _client_task: client_task,
         control_rx,
         backend: None,
         state: State::Config,
+        config_deadline: None,
+        failed_config_backends: HashSet::new(),
         client_info: None,
         brand: None,
         errors: Vec::new(),
@@ -6402,21 +6633,52 @@ fn play_read_timeout(cfg: &Config) -> Option<Duration> {
     (cfg.read_timeout_secs > 0).then(|| Duration::from_secs(cfg.read_timeout_secs))
 }
 
+fn backend_login_timeout(cfg: &Config) -> Option<Duration> {
+    (cfg.timeouts.backend_login_ms > 0)
+        .then(|| Duration::from_millis(cfg.timeouts.backend_login_ms))
+}
+
+fn backend_idle_timeout(cfg: &Config) -> Option<Duration> {
+    (cfg.timeouts.backend_idle_ms > 0).then(|| Duration::from_millis(cfg.timeouts.backend_idle_ms))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadStopReason {
+    Eof,
+    Timeout,
+    ProtocolError,
+    IoError,
+}
+
+fn classify_read_error(err: &anyhow::Error) -> ReadStopReason {
+    if err.downcast_ref::<std::io::Error>().is_some() {
+        ReadStopReason::IoError
+    } else {
+        ReadStopReason::ProtocolError
+    }
+}
+
 /// Moves a reader into its own task so reads are cancel-safe inside `select!`.
 /// The channel closes when the peer disconnects, times out, or sends garbage.
 fn spawn_reader(
     mut reader: PacketReader,
     read_timeout: Option<Duration>,
-) -> (TaskGuard, mpsc::Receiver<RawPacket>) {
+) -> (
+    TaskGuard,
+    mpsc::Receiver<RawPacket>,
+    Arc<Mutex<Option<ReadStopReason>>>,
+) {
     let (tx, rx) = mpsc::channel(256);
+    let stop_reason = Arc::new(Mutex::new(None));
+    let stop_slot = Arc::clone(&stop_reason);
     let task = tokio::spawn(async move {
-        loop {
+        let reason = loop {
             let res = match read_timeout {
                 Some(dur) => match timeout(dur, reader.read_raw()).await {
                     Ok(res) => res,
                     Err(_) => {
                         tracing::debug!("read timed out after {dur:?}");
-                        return;
+                        break ReadStopReason::Timeout;
                     }
                 },
                 None => reader.read_raw().await,
@@ -6427,15 +6689,174 @@ fn spawn_reader(
                         return;
                     }
                 }
-                Ok(None) => return,
+                Ok(None) => break ReadStopReason::Eof,
                 Err(e) => {
                     tracing::debug!("read error: {e:#}");
-                    return;
+                    break classify_read_error(&e);
                 }
             }
-        }
+        };
+        *stop_slot.lock().unwrap() = Some(reason);
     });
-    (TaskGuard(task), rx)
+    (TaskGuard(task), rx, stop_reason)
+}
+
+enum OutboundCmd {
+    Packet { pkt: Packet, bytes: usize },
+    Raw { raw: RawPacket, bytes: usize },
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+#[derive(Debug)]
+enum WriteErr {
+    BufferExceeded { queued: usize, limit: usize },
+    Closed(String),
+}
+
+/// Asynchronous bounded-memory writer task wrapping a [`PacketWriter`].
+///
+/// Decouples socket writes from the session event loop so a peer that stops reading
+/// (TCP window full) never stalls `select!`, never grows memory past `max_bytes`,
+/// and never impacts other players.
+struct OutboundWriter {
+    tx: Option<mpsc::UnboundedSender<OutboundCmd>>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+    closed_err: Arc<Mutex<Option<String>>>,
+    task: Option<TaskGuard>,
+}
+
+impl OutboundWriter {
+    fn new(mut writer: PacketWriter, max_bytes: usize) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::clone(&queued_bytes);
+        let closed_err = Arc::new(Mutex::new(None));
+        let err_slot = Arc::clone(&closed_err);
+        let task = tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    OutboundCmd::Packet { pkt, bytes } => {
+                        let res = writer.write(&pkt).await;
+                        queued.fetch_sub(bytes, Ordering::AcqRel);
+                        if let Err(e) = res {
+                            *err_slot.lock().unwrap() = Some(format!("{e:#}"));
+                            return;
+                        }
+                    }
+                    OutboundCmd::Raw { raw, bytes } => {
+                        let res = writer.write_raw(raw).await;
+                        queued.fetch_sub(bytes, Ordering::AcqRel);
+                        if let Err(e) = res {
+                            *err_slot.lock().unwrap() = Some(format!("{e:#}"));
+                            return;
+                        }
+                    }
+                    OutboundCmd::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            queued_bytes,
+            max_bytes,
+            closed_err,
+            task: Some(TaskGuard(task)),
+        }
+    }
+
+    fn reserve_bytes(&self, bytes: usize) -> std::result::Result<(), WriteErr> {
+        let Some(tx) = &self.tx else {
+            return Err(WriteErr::Closed("writer closed".into()));
+        };
+        if tx.is_closed() {
+            let reason = self
+                .closed_err
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "connection closed".into());
+            return Err(WriteErr::Closed(reason));
+        }
+        if self.max_bytes > 0 {
+            let mut cur = self.queued_bytes.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(bytes);
+                if next > self.max_bytes {
+                    return Err(WriteErr::BufferExceeded {
+                        queued: next,
+                        limit: self.max_bytes,
+                    });
+                }
+                match self.queued_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        } else {
+            self.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn send_packet(&mut self, pkt: Packet) -> std::result::Result<(), WriteErr> {
+        let bytes = pkt.data.len().saturating_add(16);
+        self.reserve_bytes(bytes)?;
+        if let Some(tx) = &self.tx
+            && tx.send(OutboundCmd::Packet { pkt, bytes }).is_ok()
+        {
+            return Ok(());
+        }
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let reason = self
+            .closed_err
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "connection closed".into());
+        Err(WriteErr::Closed(reason))
+    }
+
+    fn send_raw(&mut self, raw: RawPacket) -> std::result::Result<(), WriteErr> {
+        let bytes = raw.payload_len.saturating_add(16);
+        self.reserve_bytes(bytes)?;
+        if let Some(tx) = &self.tx
+            && tx.send(OutboundCmd::Raw { raw, bytes }).is_ok()
+        {
+            return Ok(());
+        }
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let reason = self
+            .closed_err
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "connection closed".into());
+        Err(WriteErr::Closed(reason))
+    }
+
+    /// Waits up to `max_wait` for previously enqueued packets to finish writing to the socket.
+    async fn flush(&mut self, max_wait: Duration) {
+        if let Some(tx) = &self.tx {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if tx.send(OutboundCmd::Flush(ack_tx)).is_ok() {
+                let _ = tokio::time::timeout(max_wait, ack_rx).await;
+            }
+        }
+    }
+
+    /// Immediately aborts the writer task and drops the underlying write half.
+    fn abort_now(&mut self) {
+        self.tx = None;
+        self.task = None;
+    }
 }
 
 async fn recv_backend(backend: &mut Option<Backend>) -> Option<RawPacket> {
@@ -6447,11 +6868,14 @@ async fn recv_backend(backend: &mut Option<Backend>) -> Option<RawPacket> {
 
 struct Backend {
     name: String,
-    writer: PacketWriter,
+    writer: OutboundWriter,
     rx: mpsc::Receiver<RawPacket>,
+    stop_reason: Arc<Mutex<Option<ReadStopReason>>>,
     _task: TaskGuard,
     /// Set once the backend sent a kick, so its disconnect isn't treated as a crash.
     kicked: bool,
+    /// Set once a specific backend timeout/fault metric was recorded for this connection.
+    metrics_recorded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6465,6 +6889,12 @@ enum State {
 }
 
 enum Flow {
+    Continue,
+    Stop,
+}
+
+enum CommandOutcome {
+    NotHandled,
     Continue,
     Stop,
 }
@@ -6488,12 +6918,17 @@ struct Session<'a> {
     host: String,
     port: u16,
     resume_server: Option<String>,
-    client: PacketWriter,
+    client: OutboundWriter,
     client_rx: mpsc::Receiver<RawPacket>,
+    client_stop_reason: Arc<Mutex<Option<ReadStopReason>>>,
     _client_task: TaskGuard,
     control_rx: mpsc::UnboundedReceiver<Control>,
     backend: Option<Backend>,
     state: State,
+    /// Deadline for the current backend configuration / switching phase.
+    config_deadline: Option<tokio::time::Instant>,
+    /// Backends that already failed during the current config/fallback cycle (prevents loops).
+    failed_config_backends: HashSet<String>,
     /// Last Client Information payload, replayed to new backends.
     client_info: Option<Vec<u8>>,
     /// The client's `minecraft:brand` plugin message payload, replayed to new backends.
@@ -6636,6 +7071,10 @@ enum Seamless {
     Done,
     /// Can't switch seamlessly: reconfigure the client and replay these packets.
     Fallback(Vec<Packet>),
+    /// Backend disconnected during seamless configuration.
+    BackendClosed,
+    /// Backend stalled and timed out during seamless configuration.
+    TimedOut,
 }
 
 /// Registry data, tags and feature flags: what must match for a seamless switch.
@@ -6717,7 +7156,7 @@ struct SessionCookieFetcher<'a> {
     proxy: &'a Proxy,
     ids: Ids,
     can_forward: bool,
-    client: &'a mut PacketWriter,
+    client: &'a mut OutboundWriter,
     client_rx: &'a mut mpsc::Receiver<RawPacket>,
     pending_from_client: &'a mut VecDeque<RawPacket>,
 }
@@ -6733,7 +7172,9 @@ impl backend::CookieFetcher for SessionCookieFetcher<'_> {
         w.string(&key);
         let pkt = w.packet(req_id);
         self.proxy.metrics.bytes(pkt.data.len() as u64, 0);
-        self.client.write(&pkt).await?;
+        self.client
+            .send_packet(pkt)
+            .map_err(|e| anyhow::anyhow!("client write failed during cookie fetch: {e:?}"))?;
         loop {
             let raw = self
                 .client_rx
@@ -6797,12 +7238,17 @@ impl Session<'_> {
             }
         };
         let Some(connected) = connected else {
-            self.disconnect(&messages::restarting()).await?;
+            self.disconnect_with_reason(&messages::restarting(), "restart")
+                .await?;
             return Ok(());
         };
         if want_limbo {
             if !self.enter_limbo_from_config(None, None).await? {
-                self.disconnect(&messages::no_server_available()).await?;
+                self.disconnect_with_reason(
+                    &messages::no_server_available(),
+                    "no_server_available",
+                )
+                .await?;
                 return Ok(());
             }
             tracing::info!("{} -> {}", self.player.profile.name, self.current());
@@ -6813,17 +7259,23 @@ impl Session<'_> {
                     host: self.host.clone(),
                 };
                 if !self.enter_limbo_from_config(None, Some(fb)).await? {
-                    self.disconnect(&messages::no_server_available()).await?;
+                    self.disconnect_with_reason(
+                        &messages::no_server_available(),
+                        "no_server_available",
+                    )
+                    .await?;
                     return Ok(());
                 }
                 tracing::info!("{} -> {}", self.player.profile.name, self.current());
             } else {
                 let msg = messages::no_server(&self.errors);
-                self.disconnect(&msg).await?;
+                self.disconnect_with_reason(&msg, "no_server_available")
+                    .await?;
                 return Ok(());
             }
         } else {
             let first = self.current();
+            self.arm_config_deadline();
             self.proxy.plugins().dispatch(
                 &Event::Connected {
                     player: self.player_json(),
@@ -6859,10 +7311,18 @@ impl Session<'_> {
             let switching = self.state == State::Switching;
             let in_limbo_play =
                 self.backend.is_none() && self.in_limbo.is_some() && self.state == State::Play;
+            let config_deadline = if self.backend.is_some() && self.state != State::Play {
+                self.config_deadline
+            } else {
+                None
+            };
             let flow = tokio::select! {
                 p = self.client_rx.recv() => match p {
                     Some(p) => self.on_client(p).await?,
-                    None => Flow::Stop,
+                    None => {
+                        self.record_client_read_stop();
+                        Flow::Stop
+                    }
                 },
                 p = recv_backend(&mut self.backend), if !switching && self.backend.is_some() => match p {
                     Some(p) => self.on_backend(p).await?,
@@ -6872,11 +7332,57 @@ impl Session<'_> {
                 _ = tokio::time::sleep_until(self.limbo_next_ka), if in_limbo_play => {
                     self.on_limbo_keepalive_tick().await?
                 }
+                _ = async {
+                    match config_deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending().await,
+                    }
+                }, if config_deadline.is_some() => {
+                    self.on_config_timeout().await?
+                }
             };
             if let Flow::Stop = flow {
                 return Ok(());
             }
         }
+    }
+
+    fn arm_config_deadline(&mut self) {
+        self.config_deadline =
+            backend_login_timeout(&self.proxy.cfg()).map(|d| tokio::time::Instant::now() + d);
+    }
+
+    fn record_client_read_stop(&self) {
+        let reason = match self.client_stop_reason.lock().unwrap().take() {
+            Some(ReadStopReason::Timeout) => "client_read_timeout",
+            Some(ReadStopReason::ProtocolError) => "client_protocol_error",
+            Some(ReadStopReason::IoError) => "client_io_error",
+            Some(ReadStopReason::Eof) | None => "client_eof",
+        };
+        self.proxy.metrics.disconnect(reason);
+    }
+
+    async fn on_config_timeout(&mut self) -> Result<Flow> {
+        self.config_deadline = None;
+        if self.state == State::Switching {
+            tracing::warn!(
+                "{} timed out waiting for client configuration ack",
+                self.player.profile.name
+            );
+            self.disconnect_with_reason(&messages::timed_out(), "client_config_timeout")
+                .await?;
+            return Ok(Flow::Stop);
+        }
+        if let Some(b) = self.backend.as_mut() {
+            tracing::warn!(
+                "{} backend {} timed out during configuration",
+                self.player.profile.name,
+                b.name
+            );
+            self.proxy.metrics.disconnect("backend_config_timeout");
+            b.metrics_recorded = true;
+        }
+        self.on_backend_closed().await
     }
 
     fn reset_limbo_timers(&mut self) {
@@ -6913,7 +7419,8 @@ impl Session<'_> {
         );
         if now.duration_since(self.limbo_last_ack) >= timeout {
             tracing::info!("{} timed out in limbo", self.player.profile.name);
-            self.disconnect(&messages::timed_out()).await?;
+            self.disconnect_with_reason(&messages::timed_out(), "limbo_timeout")
+                .await?;
             return Ok(Flow::Stop);
         }
         let id: i64 = rand::random();
@@ -6953,6 +7460,8 @@ impl Session<'_> {
         let cfg = self.proxy.cfg();
         let limbo_name = cfg.limbo.name.clone();
         self.backend = None;
+        self.config_deadline = None;
+        self.failed_config_backends.clear();
         self.in_limbo = Some(limbo_name.clone());
         self.limbo_fallback = fallback;
         self.track_server();
@@ -6965,6 +7474,7 @@ impl Session<'_> {
         self.clear_pos();
         self.anticheat.on_reset(Instant::now());
         self.ac_world.clear();
+        self.vanish_view.on_world_reset(true);
         self.last_right_click = None;
         self.clear_gui_on_switch(true).await?;
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
@@ -7038,6 +7548,8 @@ impl Session<'_> {
         let cfg = self.proxy.cfg();
         let limbo_name = cfg.limbo.name.clone();
         self.backend = None;
+        self.config_deadline = None;
+        self.failed_config_backends.clear();
         self.in_limbo = Some(limbo_name.clone());
         self.limbo_fallback = fallback;
         self.track_server();
@@ -7050,6 +7562,7 @@ impl Session<'_> {
         self.clear_pos();
         self.anticheat.on_reset(Instant::now());
         self.ac_world.on_config_start();
+        self.vanish_view.on_world_reset(true);
         self.spawned_npcs.clear();
         self.last_right_click = None;
         self.config_hash = Sha256::new();
@@ -7188,13 +7701,13 @@ impl Session<'_> {
                         "{} is changing servers, ignoring send",
                         self.player.profile.name
                     );
+                    Ok(Flow::Continue)
                 } else {
-                    self.switch_to(&server).await?;
+                    self.switch_to(&server).await
                 }
-                Ok(Flow::Continue)
             }
             Control::Kick(text) => {
-                self.disconnect(&text).await?;
+                self.disconnect_with_reason(&text, "operator_kick").await?;
                 Ok(Flow::Stop)
             }
             Control::Message(text) => {
@@ -7493,7 +8006,9 @@ impl Session<'_> {
                         let mut w = Writer::new();
                         w.string(&host).varint(port as i32);
                         let _ = self.send_client(&w.packet(id)).await;
+                        self.client.flush(Duration::from_millis(500)).await;
                     }
+                    self.proxy.metrics.disconnect("transfer");
                     Ok(Flow::Stop)
                 }
                 State::Config => {
@@ -7501,7 +8016,9 @@ impl Session<'_> {
                         let mut w = Writer::new();
                         w.string(&host).varint(port as i32);
                         let _ = self.send_client(&w.packet(id)).await;
+                        self.client.flush(Duration::from_millis(500)).await;
                     }
+                    self.proxy.metrics.disconnect("transfer");
                     Ok(Flow::Stop)
                 }
                 State::Switching => {
@@ -7533,9 +8050,12 @@ impl Session<'_> {
                     let mut tw = Writer::new();
                     tw.string(&host).varint(port as i32);
                     let _ = self.send_client(&tw.packet(transfer_id)).await;
+                    self.client.flush(Duration::from_millis(500)).await;
+                    self.proxy.metrics.disconnect("restart");
                     Ok(Flow::Stop)
                 } else {
-                    self.disconnect(&messages::restarting()).await?;
+                    self.disconnect_with_reason(&messages::restarting(), "restart")
+                        .await?;
                     Ok(Flow::Stop)
                 }
             }
@@ -7567,6 +8087,7 @@ impl Session<'_> {
                 profile,
             } => {
                 if self.state == State::Play
+                    && self.proxy.vanish_enabled()
                     && uuid != self.player.profile.uuid
                     && !self.can_see_vanished()
                 {
@@ -7784,7 +8305,10 @@ impl Session<'_> {
     // ---------------------------------------------------------------- client -> backend
 
     fn anticheat_active_with_cfg(&self, cfg: &Config) -> bool {
-        if !cfg.anticheat.enabled || self.in_limbo.is_some() {
+        if !self.proxy.feature_enabled(Feature::AntiCheat)
+            || !cfg.anticheat.enabled
+            || self.in_limbo.is_some()
+        {
             return false;
         }
         if cfg.anticheat.ignore_bedrock && self.player.floodgate.is_some() {
@@ -7960,7 +8484,8 @@ impl Session<'_> {
             anticheat::ViolationAction::Kick => {
                 self.proxy.metrics.anticheat_punishment(v.check);
                 let reason = messages::legacy(&cfg.anticheat.kick_reason(v.check));
-                self.disconnect(&reason).await?;
+                self.disconnect_with_reason(&reason, "anticheat_kick")
+                    .await?;
                 return Ok(AntiCheatAction::Disconnect);
             }
             anticheat::ViolationAction::Commands => {
@@ -8604,7 +9129,17 @@ impl Session<'_> {
             self.send_backend_raw(raw).await?;
             return Ok(Flow::Continue);
         }
-        let p = raw.decode()?;
+        let p = match raw.decode() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::debug!(
+                    "{} client packet decode error: {e:#}",
+                    self.player.profile.name
+                );
+                self.proxy.metrics.disconnect("client_protocol_error");
+                return Ok(Flow::Stop);
+            }
+        };
         let ids = self.ids;
         match self.state {
             State::Config => {
@@ -8631,6 +9166,8 @@ impl Session<'_> {
                     }
                 } else if p.id == ids.cfg_sb_finish_ack {
                     self.state = State::Play;
+                    self.config_deadline = None;
+                    self.failed_config_backends.clear();
                     self.has_been_in_play = true;
                     self.client_registries =
                         Some(std::mem::take(&mut self.config_hash).finalize().into());
@@ -8695,6 +9232,7 @@ impl Session<'_> {
                 }
                 if p.id == ids.play_sb_config_ack {
                     self.state = State::Config;
+                    self.arm_config_deadline();
                     self.awaiting_login = true;
                     self.in_play.store(false, Ordering::Release);
                     self.proxy.mark_global_dirty();
@@ -8728,8 +9266,10 @@ impl Session<'_> {
                 } else if p.id == ids.play_sb_signed_command
                     || Some(p.id) == ids.play_sb_unsigned_command
                 {
-                    if self.try_proxy_command(&p).await? {
-                        return Ok(Flow::Continue);
+                    match self.try_proxy_command(&p).await? {
+                        CommandOutcome::Continue => return Ok(Flow::Continue),
+                        CommandOutcome::Stop => return Ok(Flow::Stop),
+                        CommandOutcome::NotHandled => {}
                     }
                     if self.backend.is_none() {
                         self.message(&messages::unknown_command()).await?;
@@ -8803,6 +9343,7 @@ impl Session<'_> {
             State::Switching => {
                 if p.id == ids.play_sb_config_ack {
                     self.state = State::Config;
+                    self.arm_config_deadline();
                     self.awaiting_login = true;
                     self.config_hash = Sha256::new();
                     self.world.reset();
@@ -8816,7 +9357,9 @@ impl Session<'_> {
                             let mut w = Writer::new();
                             w.string(&host).varint(port as i32);
                             let _ = self.send_client(&w.packet(id)).await;
+                            self.client.flush(Duration::from_millis(500)).await;
                         }
+                        self.proxy.metrics.disconnect("transfer");
                         return Ok(Flow::Stop);
                     }
                     if !std::mem::take(&mut self.settings_sent) {
@@ -8840,19 +9383,63 @@ impl Session<'_> {
 
     async fn send_client(&mut self, p: &Packet) -> Result<()> {
         self.proxy.metrics.bytes(p.data.len() as u64, 0);
-        self.client.write(p).await
+        match self.client.send_packet(p.clone()) {
+            Ok(()) => Ok(()),
+            Err(WriteErr::BufferExceeded { queued, limit }) => {
+                tracing::warn!(
+                    "{} client outbound buffer exceeded ({queued} > {limit} bytes), disconnecting",
+                    self.player.profile.name
+                );
+                self.proxy.metrics.disconnect("client_send_buffer_exceeded");
+                self.proxy.metrics.kick();
+                self.client.abort_now();
+                bail!("client outbound buffer exceeded ({queued} > {limit} bytes)")
+            }
+            Err(WriteErr::Closed(e)) => {
+                self.proxy.metrics.disconnect("client_write_error");
+                bail!("client write failed: {e}")
+            }
+        }
     }
 
     async fn send_client_raw(&mut self, raw: RawPacket) -> Result<()> {
         self.proxy.metrics.bytes(raw.payload_len as u64, 0);
-        self.client.write_raw(raw).await
+        match self.client.send_raw(raw) {
+            Ok(()) => Ok(()),
+            Err(WriteErr::BufferExceeded { queued, limit }) => {
+                tracing::warn!(
+                    "{} client outbound buffer exceeded ({queued} > {limit} bytes), disconnecting",
+                    self.player.profile.name
+                );
+                self.proxy.metrics.disconnect("client_send_buffer_exceeded");
+                self.proxy.metrics.kick();
+                self.client.abort_now();
+                bail!("client outbound buffer exceeded ({queued} > {limit} bytes)")
+            }
+            Err(WriteErr::Closed(e)) => {
+                self.proxy.metrics.disconnect("client_write_error");
+                bail!("client write failed: {e}")
+            }
+        }
     }
 
     async fn send_backend(&mut self, p: &Packet) -> Result<()> {
         if let Some(b) = &mut self.backend {
             self.proxy.metrics.bytes(0, p.data.len() as u64);
-            // A write failure means the backend is gone; its reader will report it.
-            let _ = b.writer.write(p).await;
+            if let Err(WriteErr::BufferExceeded { queued, limit }) = b.writer.send_packet(p.clone())
+            {
+                tracing::warn!(
+                    "{} backend {} outbound buffer exceeded ({queued} > {limit} bytes), dropping backend",
+                    self.player.profile.name,
+                    b.name
+                );
+                self.proxy
+                    .metrics
+                    .disconnect("backend_send_buffer_exceeded");
+                b.metrics_recorded = true;
+                b.writer.abort_now();
+                b._task.0.abort();
+            }
         }
         Ok(())
     }
@@ -8860,8 +9447,19 @@ impl Session<'_> {
     async fn send_backend_raw(&mut self, raw: RawPacket) -> Result<()> {
         if let Some(b) = &mut self.backend {
             self.proxy.metrics.bytes(0, raw.payload_len as u64);
-            // A write failure means the backend is gone; its reader will report it.
-            let _ = b.writer.write_raw(raw).await;
+            if let Err(WriteErr::BufferExceeded { queued, limit }) = b.writer.send_raw(raw) {
+                tracing::warn!(
+                    "{} backend {} outbound buffer exceeded ({queued} > {limit} bytes), dropping backend",
+                    self.player.profile.name,
+                    b.name
+                );
+                self.proxy
+                    .metrics
+                    .disconnect("backend_send_buffer_exceeded");
+                b.metrics_recorded = true;
+                b.writer.abort_now();
+                b._task.0.abort();
+            }
         }
         Ok(())
     }
@@ -9056,7 +9654,20 @@ impl Session<'_> {
                 return Ok(Flow::Continue);
             }
         }
-        let mut p = raw.decode()?;
+        let mut p = match raw.decode() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(
+                    "{} backend packet decode error: {e:#}",
+                    self.player.profile.name
+                );
+                if let Some(b) = self.backend.as_mut() {
+                    self.proxy.metrics.disconnect("backend_protocol_error");
+                    b.metrics_recorded = true;
+                }
+                return self.on_backend_closed().await;
+            }
+        };
         let mut pending_ac_ping = None;
         match self.state {
             State::Config => {
@@ -9078,7 +9689,10 @@ impl Session<'_> {
                         self.ac_world.on_registry_data(&p.data);
                     }
                 }
-                if self.proxy.limbo_active() && limbo::is_captured_config_packet(&self.ids, p.id) {
+                if self.proxy.limbo_active()
+                    && limbo::is_captured_config_packet(&self.ids, p.id)
+                    && self.pending_capture.len() < 4096
+                {
                     self.pending_capture.push(p.clone());
                 }
                 hash_registry_packet(&self.ids, &mut self.config_hash, &p);
@@ -9225,7 +9839,8 @@ impl Session<'_> {
                 if let Some(b) = &mut self.backend {
                     b.kicked = true;
                 }
-                self.disconnect(&messages::legacy(&msg)).await?;
+                self.disconnect_with_reason(&messages::legacy(&msg), "plugin_kick")
+                    .await?;
                 return Ok(Flow::Stop);
             }
             let preferred = kicked_resp
@@ -9259,8 +9874,7 @@ impl Session<'_> {
                     },
                     self.proxy,
                 );
-                self.switch_client(true).await?;
-                return Ok(Flow::Continue);
+                return self.switch_client(true).await;
             }
             if self.proxy.limbo_active() && self.proxy.cfg().limbo.fallback {
                 let to = self.proxy.cfg().limbo.name.clone();
@@ -9296,7 +9910,7 @@ impl Session<'_> {
             for text in std::mem::take(&mut self.pending_messages) {
                 self.write_chat(&text).await?;
             }
-            if self.proxy.is_vanished(self.player.profile.uuid) {
+            if self.proxy.vanish_enabled() && self.proxy.is_vanished(self.player.profile.uuid) {
                 let ab = self.proxy.cfg().vanish.actionbar.clone();
                 if !ab.is_empty() {
                     let pkt = Packet::new(
@@ -9601,7 +10215,8 @@ impl Session<'_> {
     /// Returns true if the packet was consumed (a Login turned into a world swap).
     #[inline]
     fn vanish_filter_active(&self) -> bool {
-        self.proxy.vanish.has_online_vanished() || self.vanish_view.has_hidden()
+        self.proxy.vanish_enabled()
+            && (self.proxy.vanish.has_online_vanished() || self.vanish_view.has_hidden())
     }
 
     fn can_see_vanished(&mut self) -> bool {
@@ -9618,7 +10233,10 @@ impl Session<'_> {
 
     fn visible_looks(&mut self) -> Vec<(Uuid, tab::Look)> {
         let all = self.proxy.looks.all();
-        if !self.proxy.vanish.has_online_vanished() || self.can_see_vanished() {
+        if !self.proxy.vanish_enabled()
+            || !self.proxy.vanish.has_online_vanished()
+            || self.can_see_vanished()
+        {
             return all;
         }
         let me = self.player.profile.uuid;
@@ -9761,16 +10379,46 @@ impl Session<'_> {
 
     async fn on_backend_closed(&mut self) -> Result<Flow> {
         let backend = self.backend.take().expect("backend present");
+        self.config_deadline = None;
         if backend.kicked {
+            self.proxy.metrics.disconnect("backend_kick");
+            self.client.flush(Duration::from_millis(500)).await;
             return Ok(Flow::Stop); // the kick was forwarded to the client
         }
+        let stop_reason = backend.stop_reason.lock().unwrap().take();
+        let mut recorded = backend.metrics_recorded;
+        if !recorded {
+            match stop_reason {
+                Some(ReadStopReason::Timeout) => {
+                    let label = if self.state == State::Play {
+                        "backend_idle_timeout"
+                    } else {
+                        "backend_config_timeout"
+                    };
+                    self.proxy.metrics.disconnect(label);
+                    recorded = true;
+                }
+                Some(ReadStopReason::ProtocolError) => {
+                    self.proxy.metrics.disconnect("backend_protocol_error");
+                    recorded = true;
+                }
+                _ => {}
+            }
+        }
         tracing::info!(
-            "{} lost connection to {}",
+            "{} lost connection to {} ({:?})",
             self.player.profile.name,
-            backend.name
+            backend.name,
+            stop_reason.unwrap_or(ReadStopReason::Eof)
         );
+        self.failed_config_backends.insert(backend.name.clone());
         if self.state == State::Play {
-            let tries = self.proxy.expand_targets(&self.proxy.cfg().try_servers);
+            let tries: Vec<String> = self
+                .proxy
+                .expand_targets(&self.proxy.cfg().try_servers)
+                .into_iter()
+                .filter(|s| !self.failed_config_backends.contains(s))
+                .collect();
             if self
                 .connect_first(&tries, Some(&backend.name), None)
                 .await?
@@ -9786,8 +10434,7 @@ impl Session<'_> {
                     },
                     self.proxy,
                 );
-                self.switch_client(true).await?;
-                return Ok(Flow::Continue);
+                return self.switch_client(true).await;
             }
             if self.proxy.limbo_active() && self.proxy.cfg().limbo.fallback {
                 let to = self.proxy.cfg().limbo.name.clone();
@@ -9802,28 +10449,72 @@ impl Session<'_> {
                 self.proxy.metrics.switch(SwitchKind::Fallback);
                 return Ok(Flow::Continue);
             }
-        } else if self.state == State::Config
-            && self.has_been_in_play
-            && self.proxy.limbo_active()
-            && self.proxy.cfg().limbo.fallback
-            && self.proxy.limbo.has(self.player.protocol)
-        {
-            let to = self.proxy.cfg().limbo.name.clone();
-            self.message(&messages::went_down(&backend.name, &to))
-                .await?;
-            let fb = LimboFallback {
-                target: Some(backend.name.clone()),
-                host: self.host.clone(),
+        } else if self.state == State::Config {
+            let cfg = self.proxy.cfg();
+            let raw_tries = if self.has_been_in_play {
+                self.proxy.expand_targets(&cfg.try_servers)
+            } else {
+                self.proxy.expand_targets(&cfg.servers_for(&self.host))
             };
+            let tries: Vec<String> = raw_tries
+                .into_iter()
+                .filter(|s| !self.failed_config_backends.contains(s))
+                .collect();
             if self
-                .enter_limbo_from_config(Some(backend.name.clone()), Some(fb))
+                .connect_first(&tries, Some(&backend.name), None)
                 .await?
             {
+                let to = self.current();
+                self.config_hash = Sha256::new();
+                self.pending_capture.clear();
+                self.dimension_heights.clear();
+                self.ac_world.on_config_start();
+                self.anticheat.on_reset(Instant::now());
+                self.vanish_view.on_world_reset(true);
+                self.arm_config_deadline();
+                self.message(&messages::went_down(&backend.name, &to))
+                    .await?;
+                self.proxy.plugins().dispatch(
+                    &Event::Connected {
+                        player: self.player_json(),
+                        server: to,
+                        previous: Some(backend.name),
+                    },
+                    self.proxy,
+                );
+                self.replay_client_settings().await?;
                 self.proxy.metrics.switch(SwitchKind::Fallback);
                 return Ok(Flow::Continue);
             }
+            let allow_limbo = if self.has_been_in_play {
+                cfg.limbo.fallback
+            } else {
+                cfg.limbo.join_when_down
+            };
+            if self.proxy.limbo_active()
+                && allow_limbo
+                && self.proxy.limbo.has(self.player.protocol)
+            {
+                let to = cfg.limbo.name.clone();
+                self.message(&messages::went_down(&backend.name, &to))
+                    .await?;
+                let fb = LimboFallback {
+                    target: Some(backend.name.clone()),
+                    host: self.host.clone(),
+                };
+                if self
+                    .enter_limbo_from_config(Some(backend.name.clone()), Some(fb))
+                    .await?
+                {
+                    self.proxy.metrics.switch(SwitchKind::Fallback);
+                    return Ok(Flow::Continue);
+                }
+            }
         }
-        self.disconnect(&messages::lost_connection(&backend.name))
+        if !recorded {
+            self.proxy.metrics.disconnect("backend_lost");
+        }
+        self.disconnect_no_metric(&messages::lost_connection(&backend.name))
             .await?;
         Ok(Flow::Stop)
     }
@@ -9909,20 +10600,31 @@ impl Session<'_> {
             client_rx: &mut self.client_rx,
             pending_from_client: &mut self.pending_from_client,
         };
-        let conn = backend::connect_with_cookies(&cfg, addr, &self.player, fetcher).await?;
+        let conn = match backend::connect_with_cookies(&cfg, addr, &self.player, fetcher).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                if backend::is_login_timeout(&e) {
+                    self.proxy.metrics.disconnect("backend_login_timeout");
+                }
+                return Err(e);
+            }
+        };
         let Conn { reader, writer } = conn;
-        let (task, rx) = spawn_reader(reader, play_read_timeout(&cfg));
+        let (task, rx, stop_reason) = spawn_reader(reader, backend_idle_timeout(&cfg));
+        let writer = OutboundWriter::new(writer, cfg.limits.client_send_buffer_bytes);
         Ok(Backend {
             name: name.to_owned(),
             writer,
             rx,
+            stop_reason,
             _task: task,
             kicked: false,
+            metrics_recorded: false,
         })
     }
 
     /// The new backend is in place (logged in, in configuration): move the client to it.
-    async fn switch_client(&mut self, is_fallback: bool) -> Result<()> {
+    async fn switch_client(&mut self, is_fallback: bool) -> Result<Flow> {
         self.can_receive_chat = false;
         self.last_backend_commands = None;
         self.pending_swap_metric = false;
@@ -9939,6 +10641,7 @@ impl Session<'_> {
         if self.proxy.cfg().seamless_switch && self.play.is_some() {
             match self.seamless().await? {
                 Seamless::Done => {
+                    self.failed_config_backends.clear();
                     self.anticheat.on_reset(Instant::now());
                     self.ac_world.clear();
                     for pkt in self.view.after_switch(false) {
@@ -9954,7 +10657,22 @@ impl Session<'_> {
                     } else {
                         self.proxy.metrics.switch(SwitchKind::Seamless);
                     }
-                    return Ok(());
+                    return Ok(Flow::Continue);
+                }
+                Seamless::BackendClosed => {
+                    return Box::pin(self.on_backend_closed()).await;
+                }
+                Seamless::TimedOut => {
+                    if let Some(b) = self.backend.as_mut() {
+                        tracing::warn!(
+                            "{} backend {} timed out during seamless configuration",
+                            self.player.profile.name,
+                            b.name
+                        );
+                        self.proxy.metrics.disconnect("backend_config_timeout");
+                        b.metrics_recorded = true;
+                    }
+                    return Box::pin(self.on_backend_closed()).await;
                 }
                 Seamless::Fallback(packets) => {
                     tracing::info!(
@@ -9979,10 +10697,11 @@ impl Session<'_> {
         self.send_client(&Packet::new(self.ids.play_cb_start_config, vec![]))
             .await?;
         self.state = State::Switching;
+        self.arm_config_deadline();
         self.awaiting_login = true;
         self.spawned_npcs.clear();
         self.swap_pending = false;
-        Ok(())
+        Ok(Flow::Continue)
     }
 
     /// Runs the new backend's configuration phase without the client. If it sends the
@@ -10000,34 +10719,40 @@ impl Session<'_> {
         let mut captured = Vec::new();
         let mut new_heights = HashMap::new();
         let mut new_ac_bounds = HashMap::new();
+        let seamless_timeout =
+            backend_login_timeout(&self.proxy.cfg()).unwrap_or(Duration::from_secs(5));
         let backend = self.backend.as_mut().expect("backend present");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + seamless_timeout;
         let mut hash = Sha256::new();
         let mut buffered = Vec::new();
         loop {
             let p = match tokio::time::timeout_at(deadline, backend.rx.recv()).await {
                 Err(_) => {
                     tracing::debug!("seamless: timed out waiting for the backend's configuration");
-                    self.pending_capture = captured;
-                    self.dimension_heights.extend(new_heights);
-                    return Ok(Seamless::Fallback(buffered));
+                    return Ok(Seamless::TimedOut);
                 }
-                Ok(None) => return Ok(Seamless::Done), // gone: the main loop reports it
-                Ok(Some(raw)) => raw.decode()?,
+                Ok(None) => return Ok(Seamless::BackendClosed),
+                Ok(Some(raw)) => match raw.decode() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!("seamless: backend packet decode error: {e:#}");
+                        self.proxy.metrics.disconnect("backend_protocol_error");
+                        backend.metrics_recorded = true;
+                        return Ok(Seamless::BackendClosed);
+                    }
+                },
             };
             let w = &mut backend.writer;
             if p.id == ids.cfg_cb_keepalive {
-                let _ = w.write(&Packet::new(ids.cfg_sb_keepalive, p.data)).await;
+                let _ = w.send_packet(Packet::new(ids.cfg_sb_keepalive, p.data));
             } else if p.id == ids.cfg_cb_ping {
-                let _ = w.write(&Packet::new(ids.cfg_sb_pong, p.data)).await;
+                let _ = w.send_packet(Packet::new(ids.cfg_sb_pong, p.data));
             } else if Some(p.id) == ids.cfg_cb_known_packs {
-                if capture_active {
+                if capture_active && captured.len() < 4096 {
                     captured.push(p.clone());
                 }
                 let answer = known_packs.clone().unwrap_or_else(|| p.data.clone());
-                let _ = w
-                    .write(&Packet::new(ids.cfg_sb_known_packs.unwrap(), answer))
-                    .await;
+                let _ = w.send_packet(Packet::new(ids.cfg_sb_known_packs.unwrap(), answer));
                 // Kept in case we fall back: the client must see the request too, since the
                 // registry data that follows depends on it. Its answer is then swallowed.
                 buffered.push(p);
@@ -10036,9 +10761,7 @@ impl Session<'_> {
                 if key == RESUME_COOKIE_KEY {
                     let mut resp = Writer::new();
                     resp.string(&key).bool(false);
-                    let _ = w
-                        .write(&resp.packet(ids.cfg_sb_cookie_response.unwrap()))
-                        .await;
+                    let _ = w.send_packet(resp.packet(ids.cfg_sb_cookie_response.unwrap()));
                 } else {
                     // Needs the player to answer: let the real client handle the configuration.
                     tracing::debug!("seamless: backend requested cookie {key:?}, falling back");
@@ -10057,7 +10780,7 @@ impl Session<'_> {
                 }
                 let got: [u8; 32] = hash.finalize().into();
                 if got == expected {
-                    let _ = w.write(&Packet::new(ids.cfg_sb_finish_ack, vec![])).await;
+                    let _ = w.send_packet(Packet::new(ids.cfg_sb_finish_ack, vec![]));
                     return Ok(Seamless::Done);
                 }
                 let ids_seen: Vec<String> = buffered
@@ -10097,7 +10820,10 @@ impl Session<'_> {
                         ));
                     }
                 }
-                if capture_active && limbo::is_captured_config_packet(&ids, p.id) {
+                if capture_active
+                    && limbo::is_captured_config_packet(&ids, p.id)
+                    && captured.len() < 4096
+                {
                     captured.push(p.clone());
                 }
                 hash_registry_packet(&ids, &mut hash, &p);
@@ -10106,13 +10832,16 @@ impl Session<'_> {
         }
     }
 
-    async fn switch_to(&mut self, target: &str) -> Result<()> {
+    async fn switch_to(&mut self, target: &str) -> Result<Flow> {
+        self.failed_config_backends.clear();
         let current = self.current();
         if !self.proxy.is_concrete_target(target) {
-            return self.message(&messages::unknown_server(target)).await;
+            self.message(&messages::unknown_server(target)).await?;
+            return Ok(Flow::Continue);
         }
         if current == target {
-            return self.message(&messages::already_on(target)).await;
+            self.message(&messages::already_on(target)).await?;
+            return Ok(Flow::Continue);
         }
         let resp = self.proxy.plugins().dispatch(
             &Event::Switch {
@@ -10128,7 +10857,7 @@ impl Session<'_> {
             if let Some(reason) = cancel.message() {
                 self.message(&messages::legacy(reason)).await?;
             }
-            return Ok(());
+            return Ok(Flow::Continue);
         }
         self.message(&messages::connecting(target)).await?;
         if self.proxy.is_limbo_name(target) {
@@ -10138,7 +10867,7 @@ impl Session<'_> {
             );
             self.enter_limbo_from_play(Some(current), None).await?;
             self.proxy.metrics.switch(SwitchKind::Seamless);
-            return Ok(());
+            return Ok(Flow::Continue);
         }
         match self.open_backend(target).await {
             Ok(b) => {
@@ -10162,7 +10891,8 @@ impl Session<'_> {
             }
             Err(e) => {
                 self.message(&messages::connect_failed(target, &format!("{e:#}")))
-                    .await
+                    .await?;
+                Ok(Flow::Continue)
             }
         }
     }
@@ -10221,7 +10951,7 @@ impl Session<'_> {
             cmds.push("ac".into());
             cmds.push("anticheat".into());
         }
-        if self.proxy.cfg().vanish.enabled && self.has_perm(vanish::PERM_COMMAND, false) {
+        if self.proxy.vanish_enabled() && self.has_perm(vanish::PERM_COMMAND, false) {
             cmds.push("vanish".into());
             cmds.push("v".into());
         }
@@ -10244,8 +10974,8 @@ impl Session<'_> {
         cmds
     }
 
-    /// Handles proxy commands. Returns true if the command was consumed.
-    async fn try_proxy_command(&mut self, p: &Packet) -> Result<bool> {
+    /// Handles proxy commands.
+    async fn try_proxy_command(&mut self, p: &Packet) -> Result<CommandOutcome> {
         let mut r = p.reader();
         let command = r.string(32767)?;
         let trimmed = command.trim();
@@ -10292,7 +11022,7 @@ impl Session<'_> {
                 .find(|c| c.matches(cmd_raw))
             {
                 Some(c) => Kind::Plugin(c),
-                None => return Ok(false),
+                None => return Ok(CommandOutcome::NotHandled),
             },
         };
 
@@ -10304,32 +11034,35 @@ impl Session<'_> {
             Kind::Server => {
                 if !self.has_perm("sweep.command.server", true) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let mut args = rest.split_whitespace();
                 match args.next() {
                     Some(target) => {
                         if !self.proxy.has_target(target) {
                             self.message(&messages::unknown_server(target)).await?;
-                            return Ok(true);
+                            return Ok(CommandOutcome::Continue);
                         }
                         if !self.has_perm(&format!("sweep.server.{target}"), true) {
                             self.message(&messages::no_server_permission(target))
                                 .await?;
-                            return Ok(true);
+                            return Ok(CommandOutcome::Continue);
                         }
                         let Some(picked) = self.proxy.pick_target(target) else {
                             self.message(&messages::unknown_server(target)).await?;
-                            return Ok(true);
+                            return Ok(CommandOutcome::Continue);
                         };
                         if picked != target
                             && !self.has_perm(&format!("sweep.server.{picked}"), true)
                         {
                             self.message(&messages::no_server_permission(&picked))
                                 .await?;
-                            return Ok(true);
+                            return Ok(CommandOutcome::Continue);
                         }
-                        self.switch_to(&picked).await?;
+                        return Ok(match self.switch_to(&picked).await? {
+                            Flow::Continue => CommandOutcome::Continue,
+                            Flow::Stop => CommandOutcome::Stop,
+                        });
                     }
                     None => {
                         let can_see = self.can_see_vanished();
@@ -10370,7 +11103,7 @@ impl Session<'_> {
             Kind::Send => {
                 if !self.has_perm("sweep.command.send", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let lines = console::cmd_send(self.proxy, rest);
                 if !lines.is_empty() {
@@ -10380,7 +11113,7 @@ impl Session<'_> {
             Kind::Glist => {
                 if !self.has_perm("sweep.command.glist", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let can_see = self.can_see_vanished();
                 let lines = console::cmd_list_for(self.proxy, can_see);
@@ -10391,7 +11124,7 @@ impl Session<'_> {
             Kind::Alert => {
                 if !self.has_perm("sweep.command.alert", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let lines = console::cmd_alert(self.proxy, rest);
                 if !lines.is_empty() {
@@ -10401,7 +11134,7 @@ impl Session<'_> {
             Kind::Kick => {
                 if !self.has_perm("sweep.command.kick", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let lines = console::cmd_kick(self.proxy, rest);
                 if !lines.is_empty() {
@@ -10411,7 +11144,7 @@ impl Session<'_> {
             Kind::Reload => {
                 if !self.has_perm("sweep.command.reload", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let lines = console::cmd_reload(self.proxy);
                 if !lines.is_empty() {
@@ -10421,7 +11154,7 @@ impl Session<'_> {
             Kind::Perm => {
                 if !self.has_perm("sweep.command.perm", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 let lines = admin::perm_command(&self.proxy.perms, &args).await;
@@ -10434,7 +11167,7 @@ impl Session<'_> {
             Kind::PluginAdmin => {
                 if !self.has_perm("sweep.command.plugin", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 let lines = admin::plugin_command(self.proxy, &args).await;
@@ -10445,7 +11178,7 @@ impl Session<'_> {
             Kind::AntiCheat => {
                 if !self.has_perm("sweep.command.anticheat", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 let lines =
@@ -10455,14 +11188,14 @@ impl Session<'_> {
                 }
             }
             Kind::Vanish => {
-                if !self.proxy.cfg().vanish.enabled {
+                if !self.proxy.vanish_enabled() {
                     self.message(&messages::legacy("&cVanish is disabled."))
                         .await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 if !self.has_perm(vanish::PERM_COMMAND, false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let args: Vec<&str> = rest.split_whitespace().collect();
                 match args.as_slice() {
@@ -10481,7 +11214,7 @@ impl Session<'_> {
                         } else {
                             if !self.has_perm(vanish::PERM_COMMAND_OTHERS, false) {
                                 self.message(&messages::no_permission()).await?;
-                                return Ok(true);
+                                return Ok(CommandOutcome::Continue);
                             }
                             match self.proxy.toggle_vanish_target(target, None, true) {
                                 Ok((name, vanished, _)) => {
@@ -10507,7 +11240,7 @@ impl Session<'_> {
             Kind::Restart => {
                 if !self.has_perm("sweep.command.restart", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 #[cfg(not(unix))]
                 {
@@ -10529,7 +11262,7 @@ impl Session<'_> {
             Kind::Sweep => {
                 if !self.has_perm("sweep.command.report", false) {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let lines = crate::crash::in_game_sweep_command(self.proxy, rest);
                 if !lines.is_empty() {
@@ -10541,7 +11274,7 @@ impl Session<'_> {
                     && !self.has_perm(perm, false)
                 {
                     self.message(&messages::no_permission()).await?;
-                    return Ok(true);
+                    return Ok(CommandOutcome::Continue);
                 }
                 let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
                 let resp = self.proxy.plugins().dispatch(
@@ -10557,7 +11290,7 @@ impl Session<'_> {
                 }
             }
         }
-        Ok(true)
+        Ok(CommandOutcome::Continue)
     }
 
     /// Answers tab-completion for permitted proxy commands. Returns true if handled.
@@ -10731,7 +11464,7 @@ impl Session<'_> {
                 Some(list)
             }
             "vanish" | "v" => {
-                if !self.proxy.cfg().vanish.enabled || !self.has_perm(vanish::PERM_COMMAND, false) {
+                if !self.proxy.vanish_enabled() || !self.has_perm(vanish::PERM_COMMAND, false) {
                     return Ok(false);
                 }
                 let list = if args.len() == 1 && self.has_perm(vanish::PERM_COMMAND_OTHERS, false) {
@@ -10875,7 +11608,12 @@ impl Session<'_> {
             .await
     }
 
-    async fn disconnect(&mut self, text: &Text) -> Result<()> {
+    async fn disconnect_with_reason(&mut self, text: &Text, reason: &'static str) -> Result<()> {
+        self.proxy.metrics.disconnect(reason);
+        self.disconnect_no_metric(text).await
+    }
+
+    async fn disconnect_no_metric(&mut self, text: &Text) -> Result<()> {
         self.proxy.metrics.kick();
         let id = match self.state {
             State::Config => self.ids.cfg_cb_disconnect,
@@ -10884,6 +11622,7 @@ impl Session<'_> {
         let _ = self
             .send_client(&Packet::new(id, text.encode(self.player.protocol)))
             .await;
+        self.client.flush(Duration::from_millis(500)).await;
         Ok(())
     }
 }
@@ -10980,6 +11719,7 @@ mod limbo_reconnect_tests {
             bungee_plugin_channel: true,
             accept_transfers: true,
             limits: Default::default(),
+            timeouts: Default::default(),
             groups: crate::balance::GroupsConfig {
                 strategy: crate::balance::Strategy::First,
                 groups: BTreeMap::from([(

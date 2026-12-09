@@ -127,6 +127,7 @@ async fn console_commands() {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
             ..Default::default()
         },
+        timeouts: Default::default(),
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),
@@ -501,6 +502,7 @@ async fn control_socket_round_trip_and_permissions() {
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits: Default::default(),
+        timeouts: Default::default(),
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),

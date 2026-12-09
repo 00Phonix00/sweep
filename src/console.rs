@@ -10,7 +10,7 @@ use crate::admin;
 use crate::messages;
 use crate::ping;
 use crate::plugins::Event;
-use crate::session::{Control, Proxy};
+use crate::session::{Control, Feature, Proxy};
 
 pub enum Outcome {
     Lines(Vec<String>),
@@ -40,6 +40,8 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             "ac <...>                    manage anti-cheat (info, top, reset, exempt, checks)"
                 .into(),
             "vanish <player|list>        toggle player vanish or list vanished players".into(),
+            "feature <enable|disable|status> [anticheat|vanish|plugins|limbo]  toggle subsystems at runtime"
+                .into(),
             "plugin <...>                list, load, reload, or unload plugins".into(),
             "plugins                     list loaded plugins".into(),
             "report                      write a sanitized diagnostic report bundle".into(),
@@ -64,6 +66,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             Outcome::Lines(crate::anticheat::staff::ac_command(proxy, &args, None))
         }
         "vanish" | "v" => Outcome::Lines(cmd_vanish(proxy, rest)),
+        "feature" => Outcome::Lines(cmd_feature(proxy, rest)),
         "plugin" => {
             let args: Vec<&str> = rest.split_whitespace().collect();
             Outcome::Lines(admin::plugin_command(proxy, &args).await)
@@ -250,11 +253,16 @@ pub fn cmd_alert(proxy: &Proxy, rest: &str) -> Vec<String> {
 }
 
 fn cmd_plugins(proxy: &Proxy) -> Vec<String> {
-    let list = proxy.plugins().list();
+    let list = proxy.loaded_plugins().list();
+    let suffix = if proxy.feature_enabled(Feature::Plugins) {
+        ""
+    } else {
+        " (disabled at runtime)"
+    };
     if list.is_empty() {
-        return vec!["no plugins loaded".into()];
+        return vec![format!("no plugins loaded{suffix}")];
     }
-    let mut lines = vec![format!("{} plugin(s) loaded", list.len())];
+    let mut lines = vec![format!("{} plugin(s) loaded{suffix}", list.len())];
     for (name, version) in list {
         if version.is_empty() {
             lines.push(format!("  {name}"));
@@ -273,6 +281,47 @@ pub fn cmd_report(proxy: &Proxy, rest: &str) -> Vec<String> {
         Ok(path) => vec![format!("diagnostic report written to {}", path.display())],
         Err(e) => vec![format!("failed to write diagnostic report: {e:#}")],
     }
+}
+
+pub fn cmd_feature(proxy: &Proxy, rest: &str) -> Vec<String> {
+    let usage = "usage: feature <enable|disable> <anticheat|vanish|plugins|limbo> | feature status";
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    if args.is_empty() || (args.len() == 1 && args[0].eq_ignore_ascii_case("status")) {
+        let mut lines = Vec::with_capacity(Feature::ALL.len());
+        for f in Feature::ALL {
+            let state = if proxy.feature_enabled(f) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            lines.push(format!("  {}: {state}", f.as_str()));
+        }
+        return lines;
+    }
+    if args.len() != 2 {
+        return vec![usage.into()];
+    }
+    let enable = match args[0].to_ascii_lowercase().as_str() {
+        "enable" | "on" => true,
+        "disable" | "off" => false,
+        _ => return vec![usage.into()],
+    };
+    let Some(feature) = Feature::parse(args[1]) else {
+        return vec![format!(
+            "unknown feature '{}' (expected: anticheat, vanish, plugins, limbo)",
+            args[1]
+        )];
+    };
+    let prev = proxy.set_feature_enabled(feature, enable);
+    let state = if enable { "enabled" } else { "disabled" };
+    if prev != enable {
+        if enable {
+            tracing::info!("feature '{}' enabled at runtime", feature.as_str());
+        } else {
+            tracing::warn!("feature '{}' disabled at runtime", feature.as_str());
+        }
+    }
+    vec![format!("feature {} {state}", feature.as_str())]
 }
 
 pub fn cmd_reload(proxy: &Proxy) -> Vec<String> {

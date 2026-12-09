@@ -822,14 +822,14 @@ async fn probe_backend_inner(
         floodgate: None,
     };
     let mut conn = backend::connect(cfg, addr, &player).await?;
-    conn.send(&Packet::new(
-        ids.cfg_sb_client_info,
-        default_client_info(protocol),
-    ))
-    .await?;
 
     let mut cfg_packets = Vec::new();
     let cap = timeout(PROBE_TIMEOUT, async {
+        conn.send(&Packet::new(
+            ids.cfg_sb_client_info,
+            default_client_info(protocol),
+        ))
+        .await?;
         loop {
             let p = conn.read().await?;
             if p.id == ids.cfg_cb_keepalive {
@@ -844,12 +844,20 @@ async fn probe_backend_inner(
                 conn.send(&resp.packet(ids.cfg_sb_cookie_response.unwrap()))
                     .await?;
             } else if Some(p.id) == ids.cfg_cb_known_packs {
+                ensure!(
+                    cfg_packets.len() < MAX_CAPTURED_PACKETS,
+                    "too many config packets during probe"
+                );
                 cfg_packets.push(p);
                 let mut resp = Writer::new();
                 resp.varint(0);
                 conn.send(&resp.packet(ids.cfg_sb_known_packs.unwrap()))
                     .await?;
             } else if is_captured_config_packet(&ids, p.id) {
+                ensure!(
+                    cfg_packets.len() < MAX_CAPTURED_PACKETS,
+                    "too many config packets during probe"
+                );
                 cfg_packets.push(p);
             } else if p.id == ids.cfg_cb_finish {
                 conn.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))

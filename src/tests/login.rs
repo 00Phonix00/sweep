@@ -59,6 +59,7 @@ async fn full_session() {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
             ..Default::default()
         },
+        timeouts: Default::default(),
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),
@@ -364,6 +365,7 @@ async fn limits_drop_rapid_connections_reject_login_and_allow_exempt() {
                 max_connections_per_ip: 10,
                 login_timeout_secs: 5,
                 exempt: vec![],
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -393,6 +395,7 @@ async fn limits_drop_rapid_connections_reject_login_and_allow_exempt() {
                 max_connections_per_ip: 0,
                 login_timeout_secs: 5,
                 exempt: vec![],
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -420,6 +423,7 @@ async fn limits_drop_rapid_connections_reject_login_and_allow_exempt() {
         max_connections_per_ip: 1,
         login_timeout_secs: 5,
         exempt: vec!["127.0.0.0/8".into()],
+        ..Default::default()
     });
     let (_c2_ok, srv2) = join_as(addr2, "Bob", "localhost", None).await;
     let (_c3_ok, srv3) = join_as(addr2, "Charlie", "localhost", None).await;

@@ -44,6 +44,23 @@ impl CookieFetcher for NoCookies {
     }
 }
 
+/// Error returned when connecting to or logging into a backend exceeds `timeouts.backend_login_ms`.
+#[derive(Debug, Clone, Copy)]
+pub struct BackendLoginTimeout;
+
+impl std::fmt::Display for BackendLoginTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("timed out")
+    }
+}
+
+impl std::error::Error for BackendLoginTimeout {}
+
+/// Returns `true` if `err` represents a backend login/connect timeout.
+pub fn is_login_timeout(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<BackendLoginTimeout>().is_some()
+}
+
 /// Connects to `addr` and completes the login phase without forwarding cookie requests.
 /// On success the backend is in the configuration state.
 pub async fn connect(cfg: &Config, addr: &str, player: &Player) -> Result<Conn> {
@@ -60,12 +77,17 @@ pub async fn connect_with_cookies<C: CookieFetcher>(
     player: &Player,
     cookies: C,
 ) -> Result<Conn> {
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        connect_inner(cfg, addr, player, cookies),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out"))?
+    let ms = cfg.timeouts.backend_login_ms;
+    if ms == 0 {
+        connect_inner(cfg, addr, player, cookies).await
+    } else {
+        tokio::time::timeout(
+            Duration::from_millis(ms),
+            connect_inner(cfg, addr, player, cookies),
+        )
+        .await
+        .map_err(|_| anyhow!(BackendLoginTimeout))?
+    }
 }
 
 async fn connect_inner<C: CookieFetcher>(

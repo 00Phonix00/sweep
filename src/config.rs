@@ -321,6 +321,8 @@ autoclicker = true
 max_cps = 20
 noswing = true
 multi_interact = true
+elytra = true
+vehicle = true
 # Optional per-check overrides:
 # [anticheat.checks.speed]
 # vl_alert = 2

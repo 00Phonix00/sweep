@@ -212,8 +212,21 @@ async fn trigger(client: &mut Conn, ids: &versions::Ids, cmd: &str) {
     let mut w = Writer::new();
     w.string(cmd);
     client.send(&w.packet(ids.play_sb_chat)).await.unwrap();
-    let ack = read_until(client, ids.play_cb_system_chat).await;
-    assert!(contains(&ack.data, &format!("ack:{cmd}")));
+    loop {
+        let p = client.read().await.unwrap();
+        if p.id == ids.play_cb_ping {
+            // Vanilla clients immediately reply to Play pings with a matching Play pong.
+            client
+                .send(&Packet::new(ids.play_sb_pong, p.data.clone()))
+                .await
+                .unwrap();
+            continue;
+        }
+        if p.id == ids.play_cb_system_chat {
+            assert!(contains(&p.data, &format!("ack:{cmd}")));
+            break;
+        }
+    }
 }
 
 #[tokio::test]

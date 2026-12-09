@@ -143,6 +143,9 @@ impl AntiCheatState {
         self.decay_vl(cfg, now);
         self.expire_pending_teleports(now);
         self.prune_effects(now);
+        if let Some(v) = self.check_transaction_timeouts(cfg, now) {
+            return Some(v);
+        }
 
         // 1. Bad packets (always checked regardless of grace or gamemode).
         if cfg.bad_packets {
@@ -210,13 +213,20 @@ impl AntiCheatState {
             }
         }
 
-        let in_vehicle = self.is_in_vehicle_or_dismount(now);
-        let in_grace = self.in_grace(now);
-        let exempt_flight = self.is_exempt_flight();
-        let elytra_exempt = self.is_elytra_exempt(now);
-        let riptide_exempt = self.is_riptide_exempt(now);
-        let vertical_effect_exempt = self.has_vertical_effect_or_grace(now);
-        let swimming = self.swimming;
+        let union = self
+            .latency
+            .pending_union(self.elytra_gliding, self.riptide_active);
+        let in_vehicle = self.is_in_vehicle_or_dismount(now) || union.vehicle_transition;
+        let in_grace = self.in_grace(now) || union.movement_grace;
+        let exempt_flight = self.is_exempt_flight() || union.flying_allowed;
+        let elytra_post_grace =
+            self.elytra_grace_until.is_some_and(|t| now < t) || union.elytra_transition;
+        let elytra_active = self.elytra_gliding && !elytra_post_grace;
+        let elytra_exempt = self.elytra_gliding || elytra_post_grace;
+        let riptide_exempt = self.is_riptide_exempt(now) || union.riptide_transition;
+        let vertical_effect_exempt =
+            self.has_vertical_effect_or_grace(now) || union.vertical_effect;
+        let swimming = self.swimming || union.swimming;
 
         // World-backed environment flags (only populated when env.known is true).
         let in_water = env.known && (env.old.water || env.new.water);
@@ -263,7 +273,9 @@ impl AntiCheatState {
             || swimming
             || vertical_effect_exempt
             || medium_exempt;
-        if let Some(v) = self.check_pending_velocity(cfg, vel_dy, vel_exempt, now) {
+        if !union.movement_grace
+            && let Some(v) = self.check_pending_velocity(cfg, vel_dy, vel_exempt, now)
+        {
             if let Some(pos) = mv.pos {
                 self.last_pos = Some(pos);
             }
@@ -333,13 +345,42 @@ impl AntiCheatState {
             }
         }
 
-        let gravity = self.attr_gravity.clamp(0.0, 2.0);
+        let eff_gravity = union
+            .min_attr_gravity
+            .map_or(self.attr_gravity, |v| self.attr_gravity.min(v));
+        let gravity = eff_gravity.clamp(0.0, 2.0);
         let low_gravity_exempt = gravity < 0.01;
         let prev_on_ground = self.on_ground;
 
         let Some((x, y, z)) = mv.pos else {
             self.last_move_at = Some(now);
             self.speed_ticks = self.speed_ticks.saturating_sub(1);
+
+            if !in_grace
+                && !exempt_flight
+                && !riptide_exempt
+                && elytra_active
+                && !mv.on_ground
+                && let Some((lx, ly, lz)) = self.last_pos
+            {
+                self.on_ground = false;
+                return self.check_elytra_move(
+                    cfg,
+                    lx,
+                    ly,
+                    lz,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    gravity,
+                    vertical_effect_exempt,
+                    medium_exempt,
+                    env,
+                    now,
+                );
+            }
 
             if in_grace || exempt_flight || elytra_exempt || riptide_exempt {
                 self.on_ground = mv.on_ground;
@@ -520,19 +561,58 @@ impl AntiCheatState {
         self.prev_dy = dy;
         self.prev_horiz = horiz;
 
-        // Compute active effect, attribute, and surface scaling factors.
-        let speed_lvl = self.effect_level(effect_id::SPEED, now);
-        let jump_lvl = self.effect_level(effect_id::JUMP_BOOST, now);
-        let dolphins_grace = self.effect_level(effect_id::DOLPHINS_GRACE, now) > 0;
+        // Compute active effect, attribute, and surface scaling factors (lenient union with pending tx).
+        let speed_lvl = self
+            .effect_level(effect_id::SPEED, now)
+            .max(union.max_speed_lvl);
+        let jump_lvl = self
+            .effect_level(effect_id::JUMP_BOOST, now)
+            .max(union.max_jump_lvl);
+        let dolphins_grace =
+            self.effect_level(effect_id::DOLPHINS_GRACE, now) > 0 || union.dolphins_grace;
+
+        let eff_movement_speed = union
+            .max_attr_movement_speed
+            .map_or(self.attr_movement_speed, |v| {
+                self.attr_movement_speed.max(v)
+            });
+        let eff_water_efficiency = union
+            .max_attr_water_efficiency
+            .map_or(self.attr_water_movement_efficiency, |v| {
+                self.attr_water_movement_efficiency.max(v)
+            });
+        let eff_jump_strength = union
+            .max_attr_jump_strength
+            .map_or(self.attr_jump_strength, |v| self.attr_jump_strength.max(v));
+        let eff_step_height = union
+            .max_attr_step_height
+            .map_or(self.attr_step_height, |v| self.attr_step_height.max(v));
+
+        // Consume one tick of post-pong knockback / post-elytra / post-riptide velocity allowance.
+        let (kb_h, kb_v) = if self.kb_ticks > 0 {
+            let cur = (self.kb_horiz, self.kb_vy);
+            self.kb_ticks = self.kb_ticks.saturating_sub(1);
+            if mv.on_ground && self.kb_ticks < 19 {
+                self.kb_horiz = 0.0;
+                self.kb_vy = 0.0;
+                self.kb_ticks = 0;
+            } else {
+                self.kb_horiz = (self.kb_horiz * 0.91).max(0.0);
+                self.kb_vy = ((self.kb_vy - gravity) * 0.98).max(0.0);
+            }
+            cur
+        } else {
+            (0.0, 0.0)
+        };
 
         let effect_speed_scale = 1.0 + 0.2 * f64::from(speed_lvl);
-        let attr_speed_scale = (self.attr_movement_speed / DEFAULT_MOVEMENT_SPEED).clamp(1.0, 20.0);
+        let attr_speed_scale = (eff_movement_speed / DEFAULT_MOVEMENT_SPEED).clamp(1.0, 20.0);
         let mut speed_scale = attr_speed_scale.max(effect_speed_scale);
         if dolphins_grace {
             speed_scale = (speed_scale * 1.6).max(1.8);
         }
         if swimming || in_water || in_bubble {
-            let water_scale = 1.35 + 0.25 * self.attr_water_movement_efficiency.clamp(0.0, 1.0);
+            let water_scale = 1.35 + 0.25 * eff_water_efficiency.clamp(0.0, 1.0);
             speed_scale = speed_scale.max(water_scale);
         }
         if ice_exempt {
@@ -560,9 +640,12 @@ impl AntiCheatState {
         let bounce_exempt = self.in_bounce_grace(now);
 
         // 2b. ClickTP check: sudden large 3D teleport without a server teleport.
-        let effective_max_tp = cfg
+        let effective_max_tp = (cfg
             .max_teleport_distance
-            .max(cfg.max_horizontal_speed * speed_scale + 1.0);
+            .max(cfg.max_horizontal_speed * speed_scale + 1.0)
+            + kb_h
+            + kb_v)
+            .max(if elytra_exempt { 4.5 } else { 0.0 });
         if cfg.click_tp && dist_3d > effective_max_tp {
             self.last_move_at = Some(now);
             let tags = self.speed_modifier_tags(now, ice_exempt);
@@ -579,9 +662,9 @@ impl AntiCheatState {
             ));
         }
 
-        // Elytra gliding (+2s post-glide grace): exempt fly, speed, highjump, nofall, blink, spider, phase.
+        // Elytra gliding: run dedicated elytra physics check when confirmed (exempt during pending
+        // transition or fallback post-glide grace), and skip standard walk/fly/speed checks.
         if elytra_exempt {
-            self.last_valid_pos = Some((x, y, z));
             self.air_ticks = 0;
             self.air_launch_y = None;
             self.air_peak_y = Some(y);
@@ -598,6 +681,25 @@ impl AntiCheatState {
             self.blink_burst_start = None;
             self.blink_burst_packets = 0;
             self.blink_burst_dist = 0.0;
+            if elytra_active {
+                return self.check_elytra_move(
+                    cfg,
+                    x,
+                    y,
+                    z,
+                    dx,
+                    dy,
+                    dz,
+                    horiz,
+                    dist_3d,
+                    gravity,
+                    vertical_effect_exempt,
+                    medium_exempt,
+                    env,
+                    now,
+                );
+            }
+            self.last_valid_pos = Some((x, y, z));
             return None;
         }
 
@@ -822,11 +924,15 @@ impl AntiCheatState {
         }
 
         // 3b. HighJump check: scaled by jump_strength attribute, jump_boost effect, and gravity attribute.
-        let effective_jump_vel =
-            self.attr_jump_strength.clamp(0.0, 10.0) + 0.1 * f64::from(jump_lvl);
-        let max_takeoff_dy = 0.65_f64.max(effective_jump_vel + 0.05);
-        let max_jump_height =
-            2.65_f64.max(simulated_jump_height(effective_jump_vel, gravity) + 0.30);
+        let effective_jump_vel = eff_jump_strength.clamp(0.0, 10.0) + 0.1 * f64::from(jump_lvl);
+        let max_takeoff_dy = 0.65_f64.max(effective_jump_vel + 0.05).max(kb_v + 0.08);
+        let max_jump_height = 2.65_f64
+            .max(simulated_jump_height(effective_jump_vel, gravity) + 0.30)
+            + if kb_v > 0.05 {
+                simulated_jump_height(kb_v, gravity)
+            } else {
+                0.0
+            };
 
         if cfg.high_jump
             && !mv.on_ground
@@ -864,7 +970,7 @@ impl AntiCheatState {
 
         // 3c. Step check: instant ground-to-ground vertical climb scaled by step_height attribute
         // and allowing short blocks (stairs/slabs/snow/chests) and tall blocks (1.5-tall fences/walls).
-        let mut max_step_dy = (self.attr_step_height.clamp(0.0, 10.0) + 0.02).max(0.62);
+        let mut max_step_dy = (eff_step_height.clamp(0.0, 10.0) + 0.02).max(0.62);
         if env.known {
             if env.new.short || env.below.short || env.old.short {
                 max_step_dy = max_step_dy.max(1.02);
@@ -916,7 +1022,7 @@ impl AntiCheatState {
 
         // 4. Speed check: single-tick spike, sustained high speed, and Grim-style horizontal air-drag prediction.
         if cfg.speed {
-            let max_horiz = cfg.max_horizontal_speed * speed_scale;
+            let max_horiz = cfg.max_horizontal_speed * speed_scale + kb_h;
             if horiz > max_horiz {
                 let tags = self.speed_modifier_tags(now, ice_exempt);
                 return Some(self.flag_movement(
@@ -927,9 +1033,9 @@ impl AntiCheatState {
                 ));
             }
             let sustained_limit = if ice_exempt {
-                0.75 * speed_scale
+                0.75 * speed_scale + kb_h
             } else {
-                0.62 * speed_scale
+                0.62 * speed_scale + kb_h
             };
             if horiz > sustained_limit {
                 self.speed_ticks = self.speed_ticks.saturating_add(1);
@@ -952,6 +1058,7 @@ impl AntiCheatState {
                 && !dolphins_grace
                 && !medium_exempt
                 && !ice_exempt
+                && kb_h <= 0.05
                 && !mv.on_ground
                 && !prev_on_ground
                 && self.air_ticks >= 2
@@ -984,7 +1091,8 @@ impl AntiCheatState {
         // 5. Fly check: Grim-style vertical gravity prediction + ground-spoofed vertical climb.
         let max_ground_climb_dy = (max_step_dy + 0.03).max(0.65);
         let dolphins_water_glide = dolphins_grace && (-0.15..=0.15).contains(&dy);
-        let bounce_upward_exempt = bounce_exempt && dy > -0.15;
+        let bounce_upward_exempt =
+            (bounce_exempt && dy > -0.15) || (kb_v > 0.05 && dy <= kb_v + 0.15);
         if cfg.fly
             && !vertical_effect_exempt
             && !swimming

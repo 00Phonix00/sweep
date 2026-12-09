@@ -165,6 +165,12 @@ pub struct Ids {
     pub play_cb_update_attributes: i32,
     pub play_cb_set_passengers: i32,
     pub play_cb_explosion: Option<i32>,
+    pub play_cb_ping: i32,
+    pub play_sb_pong: i32,
+    pub play_cb_vehicle_move: i32,
+    pub play_sb_vehicle_move: i32,
+    pub play_sb_use_item: i32,
+    pub play_cb_container_set_slot: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -1059,6 +1065,67 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 ],
             )
         }),
+        play_cb_ping: pick(
+            pr,
+            &[
+                (V1_20_2, 0x33),
+                (V1_20_5, 0x35),
+                (V1_21_2, 0x37),
+                (V1_21_5, 0x36),
+                (V1_21_9, 0x3B),
+                (V26_1, 0x3D),
+                (V26_3, 0x3E),
+            ],
+        ),
+        play_sb_pong: pick(
+            pr,
+            &[
+                (V1_20_2, 0x23),
+                (V1_20_3, 0x24),
+                (V1_20_5, 0x27),
+                (V1_21_2, 0x29),
+                (V1_21_4, 0x2B),
+                (V1_21_6, 0x2C),
+                (V26_1, 0x2D),
+            ],
+        ),
+        play_cb_vehicle_move: pick(
+            pr,
+            &[
+                (V1_20_2, 0x2F),
+                (V1_20_5, 0x31),
+                (V1_21_2, 0x33),
+                (V1_21_5, 0x32),
+                (V1_21_9, 0x37),
+                (V26_1, 0x39),
+                (V26_3, 0x3A),
+            ],
+        ),
+        play_sb_vehicle_move: pick(
+            pr,
+            &[
+                (V1_20_2, 0x1A),
+                (V1_20_3, 0x1B),
+                (V1_20_5, 0x1E),
+                (V1_21_2, 0x20),
+                (V1_21_6, 0x21),
+                (V26_1, 0x22),
+            ],
+        ),
+        play_sb_use_item: pick(
+            pr,
+            &[
+                (V1_20_2, 0x35),
+                (V1_20_3, 0x36),
+                (V1_20_5, 0x39),
+                (V1_21_2, 0x3B),
+                (V1_21_4, 0x3D),
+                (V1_21_5, 0x3F),
+                (V1_21_6, 0x40),
+                (V26_1, 0x43),
+            ],
+        ),
+        play_cb_container_set_slot: pick(pr, &[(V1_20_2, 0x15), (V1_21_5, 0x14)]),
     })
 }
 
@@ -1627,5 +1694,45 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x86);
         assert_eq!(v.play_cb_set_passengers, 0x6D);
         assert_eq!(v.play_cb_explosion, None);
+        assert_eq!(v.play_cb_ping, 0x3E);
+        assert_eq!(v.play_sb_pong, 0x2D);
+        assert_eq!(v.play_cb_vehicle_move, 0x3A);
+        assert_eq!(v.play_sb_vehicle_move, 0x22);
+        assert_eq!(v.play_sb_use_item, 0x43);
+        assert_eq!(v.play_cb_container_set_slot, 0x14);
+
+        // Spot-check transaction, vehicle, use_item, and set_slot IDs across all protocol milestones.
+        for (proto, cb_ping, sb_pong, cb_veh, sb_veh, sb_use, cb_slot) in [
+            (764, 0x33, 0x23, 0x2F, 0x1A, 0x35, 0x15),
+            (765, 0x33, 0x24, 0x2F, 0x1B, 0x36, 0x15),
+            (766, 0x35, 0x27, 0x31, 0x1E, 0x39, 0x15),
+            (767, 0x35, 0x27, 0x31, 0x1E, 0x39, 0x15),
+            (768, 0x37, 0x29, 0x33, 0x20, 0x3B, 0x15),
+            (769, 0x37, 0x2B, 0x33, 0x20, 0x3D, 0x15),
+            (770, 0x36, 0x2B, 0x32, 0x20, 0x3F, 0x14),
+            (771, 0x36, 0x2C, 0x32, 0x21, 0x40, 0x14),
+            (773, 0x3B, 0x2C, 0x37, 0x21, 0x40, 0x14),
+            (774, 0x3B, 0x2C, 0x37, 0x21, 0x40, 0x14),
+            (775, 0x3D, 0x2D, 0x39, 0x22, 0x43, 0x14),
+            (776, 0x3D, 0x2D, 0x39, 0x22, 0x43, 0x14),
+            (777, 0x3E, 0x2D, 0x3A, 0x22, 0x43, 0x14),
+        ] {
+            let v = ids(proto).unwrap();
+            assert_eq!(v.play_cb_ping, cb_ping, "play_cb_ping for {proto}");
+            assert_eq!(v.play_sb_pong, sb_pong, "play_sb_pong for {proto}");
+            assert_eq!(
+                v.play_cb_vehicle_move, cb_veh,
+                "play_cb_vehicle_move for {proto}"
+            );
+            assert_eq!(
+                v.play_sb_vehicle_move, sb_veh,
+                "play_sb_vehicle_move for {proto}"
+            );
+            assert_eq!(v.play_sb_use_item, sb_use, "play_sb_use_item for {proto}");
+            assert_eq!(
+                v.play_cb_container_set_slot, cb_slot,
+                "play_cb_container_set_slot for {proto}"
+            );
+        }
     }
 }

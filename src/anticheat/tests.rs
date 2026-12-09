@@ -4664,3 +4664,934 @@ fn fuzz_all_parsers_fixed_seed_no_panics() {
     w_rem.varint(42).varint(i32::MIN);
     assert_eq!(parse_cb_remove_entity_effect(&w_rem.0, p::V1_20_2), None);
 }
+
+#[test]
+fn tx_ping_pong_roundtrip_rtt_and_lenient_union() {
+    use latency::{TX_ID_MAX, TX_ID_MIN, TransactionEvent, is_proxy_transaction_id};
+
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+    let mut t = after_join(base);
+
+    assert!(ac.transaction_rtt().is_none());
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &MoveEnv::unknown(), t)
+            .is_none()
+    );
+
+    // Queue Speed II via transaction; before pong, lenient union already allows 1.15 b/tick.
+    let tx1 = ac
+        .queue_transaction(
+            TransactionEvent::EntityEffect {
+                effect_id: effect_id::SPEED,
+                amplifier: 1,
+                duration_ticks: -1,
+            },
+            t,
+        )
+        .expect("should allocate proxy tx id");
+    assert!(is_proxy_transaction_id(tx1));
+    assert!((TX_ID_MIN..=TX_ID_MAX).contains(&tx1));
+    assert_eq!(ac.pending_transactions(), 1);
+
+    t += Duration::from_millis(50);
+    assert!(
+        ac.check_move(
+            &cfg,
+            pos_move(1.15, 64.0, 0.0, true),
+            &MoveEnv::unknown(),
+            t
+        )
+        .is_none(),
+        "lenient union must accept new Speed II before pong"
+    );
+
+    // Pong arrives 35ms after queuing -> RTT recorded and Speed II is now confirmed.
+    let t_pong1 = after_join(base) + Duration::from_millis(35);
+    assert!(ac.on_transaction_pong(&cfg, tx1, t_pong1).is_none());
+    assert_eq!(ac.pending_transactions(), 0);
+    assert_eq!(ac.transaction_rtt(), Some(Duration::from_millis(35)));
+    assert_eq!(ac.transaction_rtt_ms(), Some(35));
+
+    // Queue removal of Speed II: while pending, lenient union STILL accepts old Speed II.
+    let t_rem = t + Duration::from_millis(50);
+    let tx2 = ac
+        .queue_transaction(
+            TransactionEvent::RemoveEntityEffect {
+                effect_id: effect_id::SPEED,
+            },
+            t_rem,
+        )
+        .expect("should allocate second tx id");
+    assert_eq!(tx2, tx1 + 1);
+    t = t_rem + Duration::from_millis(50);
+    assert!(
+        ac.check_move(
+            &cfg,
+            pos_move(2.30, 64.0, 0.0, true),
+            &MoveEnv::unknown(),
+            t
+        )
+        .is_none(),
+        "lenient union must still allow old Speed II until pong confirms removal"
+    );
+
+    // Pong confirms removal -> immediately enforced with zero grace window!
+    let t_pong2 = t + Duration::from_millis(10);
+    assert!(ac.on_transaction_pong(&cfg, tx2, t_pong2).is_none());
+    assert_eq!(ac.transaction_rtt_ms(), Some(60));
+    t = t_pong2 + Duration::from_millis(50);
+    let v = ac
+        .check_move(
+            &cfg,
+            pos_move(3.45, 64.0, 0.0, true),
+            &MoveEnv::unknown(),
+            t,
+        )
+        .expect("speed after pong-confirmed effect removal must flag immediately");
+    assert_eq!(v.check, "speed");
+}
+
+#[test]
+fn tx_exact_anti_knockback_after_pong_and_legit_kb_arc() {
+    use latency::TransactionEvent;
+
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    cfg.setback = false;
+    let base = Instant::now();
+
+    // 1. Legit player with 250ms ping: 5 moves arrive BEFORE pong, then knockback happens AFTER pong.
+    let mut ac_legit = AntiCheatState::new(base);
+    ac_legit.on_login(42, 0, base);
+    let mut t = after_join(base);
+    assert!(
+        ac_legit
+            .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &MoveEnv::unknown(), t)
+            .is_none()
+    );
+    let mut x = 0.0;
+    for _ in 0..4 {
+        let tx = ac_legit
+            .queue_transaction(
+                TransactionEvent::Velocity {
+                    vx: 0.4,
+                    vy: 0.42,
+                    vz: 0.0,
+                },
+                t,
+            )
+            .expect("tx id");
+        // 5 ticks of stationary/normal movement BEFORE client receives velocity (high ping).
+        for _ in 0..5 {
+            t += Duration::from_millis(50);
+            assert!(
+                ac_legit
+                    .check_move(&cfg, pos_move(x, 64.0, 0.0, true), &MoveEnv::unknown(), t)
+                    .is_none()
+            );
+        }
+        // Client replies pong -> velocity is now applied!
+        assert!(ac_legit.on_transaction_pong(&cfg, tx, t).is_none());
+        // Next tick reflects knockback (vy=0.42, vx=0.4) -> passes velocity, speed, fly, highjump!
+        let mut y = 64.0;
+        let mut vx = 0.4;
+        let mut vy = 0.42;
+        for _ in 0..10 {
+            t += Duration::from_millis(50);
+            x += vx;
+            y += vy;
+            let on_g = y <= 64.0;
+            if on_g {
+                y = 64.0;
+                vy = 0.0;
+            } else {
+                vy = (vy - 0.08) * 0.98;
+            }
+            vx *= 0.91;
+            assert!(
+                ac_legit
+                    .check_move(&cfg, pos_move(x, y, 0.0, on_g), &MoveEnv::unknown(), t)
+                    .is_none(),
+                "legit knockback arc after pong must not flag"
+            );
+        }
+        t += Duration::from_secs(1);
+    }
+
+    // 2. Anti-KB cheater answers pong then ignores knockback on the next 2 ticks -> flags on 3rd hit.
+    let mut ac_cheat = AntiCheatState::new(base);
+    ac_cheat.on_login(42, 0, base);
+    let mut tc = after_join(base);
+    assert!(
+        ac_cheat
+            .check_move(
+                &cfg,
+                pos_move(0.0, 64.0, 0.0, true),
+                &MoveEnv::unknown(),
+                tc
+            )
+            .is_none()
+    );
+    let mut flagged = None;
+    for hit in 0..3 {
+        let tx = ac_cheat
+            .queue_transaction(
+                TransactionEvent::Velocity {
+                    vx: 0.0,
+                    vy: 0.4,
+                    vz: 0.0,
+                },
+                tc,
+            )
+            .expect("tx id");
+        tc += Duration::from_millis(30);
+        assert!(ac_cheat.on_transaction_pong(&cfg, tx, tc).is_none());
+        for _ in 0..2 {
+            tc += Duration::from_millis(50);
+            if let Some(v) = ac_cheat.check_move(
+                &cfg,
+                pos_move(0.0, 64.0, 0.0, true),
+                &MoveEnv::unknown(),
+                tc,
+            ) {
+                flagged = Some((hit, v));
+            }
+        }
+        tc += Duration::from_secs(2);
+    }
+    let (hit_idx, v) = flagged.expect("3 ignored tx-confirmed knockbacks must flag velocity");
+    assert_eq!(hit_idx, 2);
+    assert_eq!(v.check, "velocity");
+}
+
+#[test]
+fn tx_timeout_flags_once_falls_back_and_recovers_on_pong() {
+    use latency::TransactionEvent;
+
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+    let mut t = after_join(base);
+
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &MoveEnv::unknown(), t)
+            .is_none()
+    );
+    let tx = ac
+        .queue_transaction(
+            TransactionEvent::EntityEffect {
+                effect_id: effect_id::SPEED,
+                amplifier: 1,
+                duration_ticks: -1,
+            },
+            t,
+        )
+        .expect("tx id");
+    assert!(!ac.is_transaction_fallback());
+
+    // Advance past 5-second transaction timeout without replying pong.
+    t += Duration::from_secs(6);
+    let v = ac
+        .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &MoveEnv::unknown(), t)
+        .expect("unanswered transaction after 5s must flag bad_packets once");
+    assert_eq!(v.check, "bad_packets");
+    assert_eq!(v.vl, 1);
+    assert!(v.detail.contains("no transaction reply"));
+    assert!(ac.is_transaction_fallback());
+    assert_eq!(ac.pending_transactions(), 0);
+
+    // Subsequent transactions return None (no extra pings) and apply via fallback time grace.
+    assert!(
+        ac.queue_transaction(
+            TransactionEvent::Velocity {
+                vx: 1.5,
+                vy: 0.4,
+                vz: 0.0,
+            },
+            t,
+        )
+        .is_none()
+    );
+    t += Duration::from_millis(50);
+    // Fallback time grace protects movement and does NOT flag bad_packets a second time.
+    assert!(
+        ac.check_move(
+            &cfg,
+            pos_move(1.5, 64.4, 0.0, false),
+            &MoveEnv::unknown(),
+            t
+        )
+        .is_none()
+    );
+
+    // Late proxy pong exits fallback mode so future events resume transactions.
+    assert!(ac.on_transaction_pong(&cfg, tx, t).is_none());
+    assert!(!ac.is_transaction_fallback());
+    assert!(
+        ac.queue_transaction(
+            TransactionEvent::Abilities {
+                flying_allowed: false,
+            },
+            t,
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn tx_pending_cap_256_and_config_reset_clears_pending() {
+    use latency::{MAX_PENDING_TRANSACTIONS, TransactionEvent};
+
+    let base = Instant::now();
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(42, 0, base);
+    let t = after_join(base);
+
+    let mut last_id = None;
+    for _ in 0..MAX_PENDING_TRANSACTIONS {
+        let id = ac
+            .queue_transaction(
+                TransactionEvent::Abilities {
+                    flying_allowed: false,
+                },
+                t,
+            )
+            .expect("within 256 cap");
+        last_id = Some(id);
+    }
+    assert_eq!(ac.pending_transactions(), MAX_PENDING_TRANSACTIONS);
+    // 257th exceeds cap -> returns None and falls back safely.
+    assert!(
+        ac.queue_transaction(
+            TransactionEvent::Abilities {
+                flying_allowed: false,
+            },
+            t,
+        )
+        .is_none()
+    );
+
+    // Config/switch reset clears pending transactions while keeping IDs monotonic.
+    ac.on_reset(t);
+    assert_eq!(ac.pending_transactions(), 0);
+    let next_id = ac
+        .queue_transaction(
+            TransactionEvent::Abilities {
+                flying_allowed: false,
+            },
+            t,
+        )
+        .expect("fresh tx after reset");
+    assert_ne!(Some(next_id), last_id);
+}
+
+#[test]
+fn tx_rtt_replaces_keepalive_ping_in_combat_reach() {
+    use latency::TransactionEvent;
+
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+    let mut ac = AntiCheatState::new(base);
+    ac.on_login(1, 0, base);
+    let mut t = after_join(base);
+
+    // Establish 20ms transaction RTT.
+    let tx = ac
+        .queue_transaction(
+            TransactionEvent::Abilities {
+                flying_allowed: false,
+            },
+            t,
+        )
+        .unwrap();
+    t += Duration::from_millis(20);
+    assert!(ac.on_transaction_pong(&cfg, tx, t).is_none());
+    assert_eq!(ac.transaction_rtt_ms(), Some(20));
+
+    // Player stands at (0, 64, 0) looking +Z (yaw=0, pitch=0).
+    let mv = MovePacket {
+        pos: Some((0.0, 64.0, 0.0)),
+        rot: Some((0.0, 0.0)),
+        on_ground: true,
+    };
+    ac.on_move_rotation(mv.rot);
+    assert!(ac.check_move(&cfg, mv, &MoveEnv::unknown(), t).is_none());
+
+    // Target zombie (1.21 type 128) was close (z=2.5) 500ms ago, then moved to z=6.0 300ms ago.
+    ac.on_entity_spawn(10, 128, 0.0, 64.0, 2.5, p::V1_21, t);
+    t += Duration::from_millis(200);
+    ac.on_entity_position_sync(10, 0.0, 64.0, 6.0, t);
+    t += Duration::from_millis(300);
+
+    // Even if keep-alive ping passed in is 800ms, transaction RTT (20ms -> window 170ms) sees
+    // only the z=6.0 position and flags reach!
+    let v = ac
+        .check_attack(&cfg, 10, 800, t)
+        .expect("tight 20ms transaction RTT must override stale 800ms keep-alive ping");
+    assert_eq!(v.check, "reach");
+}
+
+#[test]
+fn elytra_vanilla_glide_dive_pullup_oscillation_and_firework_pass() {
+    use elytra::predict_elytra_step;
+    use latency::TransactionEvent;
+
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    let base = Instant::now();
+
+    let run_vanilla_profile =
+        |name: &str,
+         init_v: (f64, f64, f64),
+         ticks: usize,
+         use_firework: bool,
+         pitch_fn: &dyn Fn(usize) -> (f32, f32)| {
+            let mut ac = AntiCheatState::new(base);
+            ac.on_login(42, 0, base);
+            let mut t = after_join(base);
+
+            // Confirm elytra gliding via transaction (no 2s fallback grace).
+            let mut x = 0.0;
+            let mut y = 200.0;
+            let mut z = 0.0;
+            assert!(
+                ac.check_move(
+                    &cfg,
+                    MovePacket {
+                        pos: Some((x, y, z)),
+                        rot: Some((0.0, 0.0)),
+                        on_ground: false,
+                    },
+                    &MoveEnv::unknown(),
+                    t,
+                )
+                .is_none()
+            );
+            let tx = ac
+                .queue_transaction(
+                    TransactionEvent::EntityMetadata(EntityMetadataFlags {
+                        entity_id: 42,
+                        shared_flags: Some(0x80),
+                        living_flags: None,
+                    }),
+                    t,
+                )
+                .unwrap();
+            t += Duration::from_millis(25);
+            assert!(ac.on_transaction_pong(&cfg, tx, t).is_none());
+
+            if use_firework {
+                // Put firework_rocket in hotbar slot 0 (slot 36 of window 0) and select slot 0.
+                ac.on_cb_held_item_slot(0);
+                ac.on_cb_set_slot(0, 36, Some(1242), 774);
+                ac.on_use_item(0, t);
+            }
+
+            let (mut vx, mut vy, mut vz) = init_v;
+            for tick in 0..ticks {
+                t += Duration::from_millis(50);
+                let (yaw, pitch) = pitch_fn(tick);
+                if use_firework && tick < 30 {
+                    let yr = f64::from(yaw).to_radians();
+                    let pr = f64::from(pitch).to_radians();
+                    let lx = -yr.sin() * pr.cos();
+                    let ly = -pr.sin();
+                    let lz = yr.cos() * pr.cos();
+                    vx += lx * 0.1 + (lx * 1.5 - vx) * 0.5;
+                    vy += ly * 0.1 + (ly * 1.5 - vy) * 0.5;
+                    vz += lz * 0.1 + (lz * 1.5 - vz) * 0.5;
+                }
+                (vx, vy, vz) = predict_elytra_step(vx, vy, vz, yaw, pitch, 0.08);
+                x += vx;
+                y += vy;
+                z += vz;
+                let mv = MovePacket {
+                    pos: Some((x, y, z)),
+                    rot: Some((yaw, pitch)),
+                    on_ground: false,
+                };
+                ac.on_move_rotation(mv.rot);
+                let res = ac.check_move(&cfg, mv, &MoveEnv::unknown(), t);
+                assert!(
+                    res.is_none(),
+                    "vanilla elytra profile {name:?} false-flagged at tick {tick}: {res:?}"
+                );
+            }
+        };
+
+    run_vanilla_profile("level glide", (0.0, 0.0, 0.5), 80, false, &|_| (0.0, 0.0));
+    run_vanilla_profile("steep dive", (0.0, 0.0, 0.5), 60, false, &|_| (0.0, 75.0));
+    run_vanilla_profile("dive then pull-up", (0.0, 0.0, 0.5), 100, false, &|i| {
+        (0.0, if i < 50 { 55.0 } else { -45.0 })
+    });
+    run_vanilla_profile("40/-40 oscillation", (0.0, 0.0, 1.2), 120, false, &|i| {
+        (0.0, if (i % 40) < 20 { 40.0 } else { -40.0 })
+    });
+    run_vanilla_profile("spiral turn", (0.0, -0.3, 1.0), 80, false, &|i| {
+        ((i as f32) * 12.0, 20.0 * ((i as f32) * 0.1).sin())
+    });
+    run_vanilla_profile("firework level", (0.0, 0.0, 0.5), 50, true, &|_| (0.0, 0.0));
+    run_vanilla_profile("firework climb", (0.0, 0.0, 0.5), 50, true, &|_| {
+        (0.0, -80.0)
+    });
+}
+
+#[test]
+fn elytra_cheats_hover_constant_alt_climb_and_fake_firework_flag_with_setback() {
+    use latency::TransactionEvent;
+
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    cfg.setback = true;
+    let base = Instant::now();
+
+    let start_gliding = |ac: &mut AntiCheatState, t: &mut Instant| {
+        ac.on_login(42, 0, base);
+        let mv0 = MovePacket {
+            pos: Some((0.0, 100.0, 0.0)),
+            rot: Some((0.0, 0.0)),
+            on_ground: false,
+        };
+        ac.on_move_rotation(mv0.rot);
+        assert!(ac.check_move(&cfg, mv0, &MoveEnv::unknown(), *t).is_none());
+        let tx = ac
+            .queue_transaction(
+                TransactionEvent::EntityMetadata(EntityMetadataFlags {
+                    entity_id: 42,
+                    shared_flags: Some(0x80),
+                    living_flags: None,
+                }),
+                *t,
+            )
+            .unwrap();
+        *t += Duration::from_millis(20);
+        assert!(ac.on_transaction_pong(&cfg, tx, *t).is_none());
+    };
+
+    // 1. Hovering mid-air while gliding -> flags elytra with setback.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    start_gliding(&mut ac, &mut t);
+    let mut flagged = None;
+    for _ in 0..25 {
+        t += Duration::from_millis(50);
+        let mv = MovePacket {
+            pos: Some((0.0, 100.0, 0.0)),
+            rot: Some((0.0, 0.0)),
+            on_ground: false,
+        };
+        ac.on_move_rotation(mv.rot);
+        if let Some(v) = ac.check_move(&cfg, mv, &MoveEnv::unknown(), t) {
+            flagged = Some(v);
+            break;
+        }
+    }
+    let v = flagged.expect("elytra hover must flag");
+    assert_eq!(v.check, "elytra");
+    assert!(v.setback.is_some());
+
+    // 2. Constant-altitude fast flight (1.5 b/tick flat) without firework -> flags elytra with setback.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    start_gliding(&mut ac, &mut t);
+    let mut x = 0.0;
+    let mut flagged = None;
+    for _ in 0..20 {
+        t += Duration::from_millis(50);
+        x += 1.5;
+        let mv = MovePacket {
+            pos: Some((x, 100.0, 0.0)),
+            rot: Some((-90.0, 0.0)),
+            on_ground: false,
+        };
+        ac.on_move_rotation(mv.rot);
+        if let Some(v) = ac.check_move(&cfg, mv, &MoveEnv::unknown(), t) {
+            flagged = Some(v);
+            break;
+        }
+    }
+    let v = flagged.expect("constant-altitude fast elytra-fly must flag");
+    assert_eq!(v.check, "elytra");
+    assert!(v.setback.is_some());
+
+    // 3. Vertical climbing without boost (even when spamming use_item with a non-firework item in hand).
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    start_gliding(&mut ac, &mut t);
+    ac.on_cb_held_item_slot(0);
+    ac.on_cb_set_slot(0, 36, Some(1), 774); // stone, NOT firework_rocket (1242)
+    ac.on_use_item(0, t);
+    let mut y = 100.0;
+    let mut flagged = None;
+    for _ in 0..15 {
+        t += Duration::from_millis(50);
+        y += 0.5;
+        let mv = MovePacket {
+            pos: Some((0.0, y, 0.0)),
+            rot: Some((0.0, -80.0)),
+            on_ground: false,
+        };
+        ac.on_move_rotation(mv.rot);
+        if let Some(v) = ac.check_move(&cfg, mv, &MoveEnv::unknown(), t) {
+            flagged = Some(v);
+            break;
+        }
+    }
+    let v = flagged.expect("unboosted vertical elytra climb must flag");
+    assert_eq!(v.check, "elytra");
+    assert!(v.setback.is_some());
+}
+
+#[test]
+fn vehicle_boat_speed_ice_unknown_boat_fly_and_mounts() {
+    use latency::TransactionEvent;
+
+    let mut cfg = enabled_cfg();
+    cfg.action = "alert".into();
+    cfg.setback = true;
+    let base = Instant::now();
+
+    let known_env = |water: bool, ice: bool, solid_below: bool| {
+        let flags = world::EnvFlags {
+            water,
+            ice,
+            solid: solid_below,
+            ..Default::default()
+        };
+        MoveEnv {
+            old: flags,
+            new: flags,
+            below: flags,
+            solid_below: Some(solid_below),
+            old_in_solid: false,
+            new_in_solid: false,
+            known: true,
+        }
+    };
+
+    let mount_vehicle =
+        |ac: &mut AntiCheatState, vid: i32, etype: i32, proto: i32, t: &mut Instant| {
+            ac.on_login(42, 0, base);
+            ac.on_entity_spawn(vid, etype, 0.0, 64.0, 0.0, proto, *t);
+            let tx = ac
+                .queue_transaction(
+                    TransactionEvent::SetPassengers {
+                        vehicle_id: vid,
+                        passengers: vec![42],
+                    },
+                    *t,
+                )
+                .unwrap();
+            *t += Duration::from_millis(20);
+            assert!(ac.on_transaction_pong(&cfg, tx, *t).is_none());
+        };
+
+    // 1. Boat on water (proto 774, oak_boat = 89): 0.45 passes, 1.5 flags with VehicleSetback.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = after_join(base);
+    mount_vehicle(&mut ac, 500, 89, 774, &mut t);
+    let water_env = known_env(true, false, false);
+    let mut x = 0.0;
+    for _ in 0..8 {
+        t += Duration::from_millis(50);
+        x += 0.45;
+        let vm = VehicleMovePacket {
+            x,
+            y: 64.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: Some(false),
+        };
+        assert!(
+            ac.check_vehicle_move(&cfg, vm, &water_env, 774, t)
+                .is_none(),
+            "normal boat speed on water must pass"
+        );
+    }
+    let last_good_x = x;
+    t += Duration::from_millis(50);
+    let v = ac
+        .check_vehicle_move(
+            &cfg,
+            VehicleMovePacket {
+                x: x + 1.5,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: Some(false),
+            },
+            &water_env,
+            774,
+            t,
+        )
+        .expect("boat speed hack on water must flag");
+    assert_eq!(v.check, "vehicle");
+    let vsb = v.vehicle_setback.expect("vehicle must emit VehicleSetback");
+    assert!((vsb.x - last_good_x).abs() < 1e-6);
+
+    // 2. Boat on blue ice: 3.6 b/tick passes; 5.0 b/tick flags.
+    let ice_env = known_env(false, true, true);
+    let mut ac_ice = AntiCheatState::new(base);
+    let mut ti = after_join(base);
+    mount_vehicle(&mut ac_ice, 501, 89, 774, &mut ti);
+    let mut ix = 0.0;
+    for _ in 0..8 {
+        ti += Duration::from_millis(50);
+        ix += 3.6;
+        assert!(
+            ac_ice
+                .check_vehicle_move(
+                    &cfg,
+                    VehicleMovePacket {
+                        x: ix,
+                        y: 64.0,
+                        z: 0.0,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        on_ground: Some(true),
+                    },
+                    &ice_env,
+                    774,
+                    ti,
+                )
+                .is_none(),
+            "boat on blue ice at 3.6 b/tick must pass"
+        );
+    }
+    ti += Duration::from_millis(50);
+    assert_eq!(
+        ac_ice
+            .check_vehicle_move(
+                &cfg,
+                VehicleMovePacket {
+                    x: ix + 5.0,
+                    y: 64.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: Some(true),
+                },
+                &ice_env,
+                774,
+                ti,
+            )
+            .expect("boat >4.5 b/tick on ice must flag")
+            .check,
+        "vehicle"
+    );
+
+    // 3. Boat-fly in open air (known env, no water/bubble/solid) > 10 ticks -> flags; falling passes.
+    let air_env = known_env(false, false, false);
+    let mut ac_bf = AntiCheatState::new(base);
+    let mut tb = after_join(base);
+    mount_vehicle(&mut ac_bf, 502, 89, 774, &mut tb);
+    // Falling off cliff passes.
+    let mut fy = 64.0;
+    let mut fvy = 0.0;
+    for _ in 0..15 {
+        tb += Duration::from_millis(50);
+        fvy -= 0.04;
+        fy += fvy;
+        assert!(
+            ac_bf
+                .check_vehicle_move(
+                    &cfg,
+                    VehicleMovePacket {
+                        x: 0.0,
+                        y: fy,
+                        z: 0.0,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        on_ground: Some(false),
+                    },
+                    &air_env,
+                    774,
+                    tb,
+                )
+                .is_none(),
+            "boat falling in air must not flag boat-fly"
+        );
+    }
+    // Now hover/rise in air for > 10 ticks -> flags vehicle.
+    let mut bf_flag = None;
+    for i in 1..=15 {
+        tb += Duration::from_millis(50);
+        if let Some(v) = ac_bf.check_vehicle_move(
+            &cfg,
+            VehicleMovePacket {
+                x: 0.0,
+                y: fy + (i as f64) * 0.1,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: Some(false),
+            },
+            &air_env,
+            774,
+            tb,
+        ) {
+            bf_flag = Some(v);
+            break;
+        }
+    }
+    let v = bf_flag.expect("boat-fly rising in air > 10 ticks must flag");
+    assert_eq!(v.check, "vehicle");
+    assert!(v.vehicle_setback.is_some());
+
+    // 4. Horse (proto 774, horse = 66): normal gallop + full jump arc passes; speed & hover flag.
+    let mut ac_h = AntiCheatState::new(base);
+    let mut th = after_join(base);
+    mount_vehicle(&mut ac_h, 503, 66, 774, &mut th);
+    let ground_env = known_env(false, false, true);
+    let mut hx = 0.0;
+    let mut hy = 64.0;
+    let mut hvy = 0.9; // strong horse jump
+    for tick in 0..22 {
+        th += Duration::from_millis(50);
+        hx += 0.85;
+        hy += hvy;
+        hvy = (hvy - 0.08) * 0.98;
+        let on_g = tick == 21 || hy <= 64.0;
+        if hy < 64.0 {
+            hy = 64.0;
+        }
+        let env = if on_g { &ground_env } else { &air_env };
+        assert!(
+            ac_h.check_vehicle_move(
+                &cfg,
+                VehicleMovePacket {
+                    x: hx,
+                    y: hy,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: Some(on_g),
+                },
+                env,
+                774,
+                th,
+            )
+            .is_none(),
+            "horse jump arc must not flag at tick {tick}"
+        );
+    }
+    // Horse speed hack (2.2 b/tick) flags with setback.
+    th += Duration::from_millis(50);
+    let hv = ac_h
+        .check_vehicle_move(
+            &cfg,
+            VehicleMovePacket {
+                x: hx + 2.2,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: Some(true),
+            },
+            &ground_env,
+            774,
+            th,
+        )
+        .expect("horse 2.2 b/tick must flag");
+    assert_eq!(hv.check, "vehicle");
+    assert!(hv.vehicle_setback.is_some());
+
+    // 5. Minecart (proto 774, minecart = 85) is skipped even at high speed.
+    let mut ac_mc = AntiCheatState::new(base);
+    let mut tm = after_join(base);
+    mount_vehicle(&mut ac_mc, 504, 85, 774, &mut tm);
+    tm += Duration::from_millis(50);
+    assert!(
+        ac_mc
+            .check_vehicle_move(
+                &cfg,
+                VehicleMovePacket {
+                    x: 10.0,
+                    y: 70.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: Some(false),
+                },
+                &air_env,
+                774,
+                tm,
+            )
+            .is_none(),
+        "minecart must be skipped"
+    );
+}
+
+#[test]
+fn latency_elytra_vehicle_parsers_never_panic_on_malformed_inputs() {
+    let ping = encode_cb_ping(0x3B, latency::TX_ID_MIN);
+    assert_eq!(parse_sb_pong(&ping.data), Some(latency::TX_ID_MIN));
+    assert_eq!(parse_sb_pong(&[1, 2, 3]), None);
+
+    let vm_pkt = encode_cb_vehicle_move(0x37, 1.5, 64.25, -3.5, 45.0, -10.0);
+    assert_eq!(
+        parse_cb_vehicle_move(&vm_pkt.data),
+        Some((1.5, 64.25, -3.5))
+    );
+    let parsed_old = parse_sb_vehicle_move(&vm_pkt.data, p::V1_21).unwrap();
+    assert_eq!(parsed_old.on_ground, None);
+    let mut vm_new_bytes = vm_pkt.data.clone();
+    vm_new_bytes.push(1);
+    let parsed_new = parse_sb_vehicle_move(&vm_new_bytes, p::V1_21_4).unwrap();
+    assert_eq!(parsed_new.on_ground, Some(true));
+    assert_eq!(parse_sb_vehicle_move(&[0u8; 31], p::V1_21_4), None);
+
+    // container_set_slot across pre-1.20.5, 1.20.5..1.21.1, and 1.21.2+
+    let mut w_old = Writer::new();
+    w_old
+        .bytes(&[0u8])
+        .varint(1)
+        .bytes(&36i16.to_be_bytes())
+        .bool(true)
+        .varint(1066);
+    assert_eq!(
+        parse_cb_container_set_slot(&w_old.0, p::V1_20_2),
+        Some((0, 36, Some(1066)))
+    );
+    let mut w_mid = Writer::new();
+    w_mid
+        .bytes(&[0u8])
+        .varint(1)
+        .bytes(&36i16.to_be_bytes())
+        .varint(1)
+        .varint(1112);
+    assert_eq!(
+        parse_cb_container_set_slot(&w_mid.0, p::V1_21),
+        Some((0, 36, Some(1112)))
+    );
+    let mut w_new = Writer::new();
+    w_new
+        .varint(0)
+        .varint(1)
+        .bytes(&36i16.to_be_bytes())
+        .varint(0);
+    assert_eq!(
+        parse_cb_container_set_slot(&w_new.0, p::V1_21_9),
+        Some((0, 36, None))
+    );
+
+    // Malformed fuzz bytes never panic.
+    for proto in [p::V1_20_2, p::V1_20_5, p::V1_21_2, p::V1_21_9, p::V26_3] {
+        for sample in [&[][..], &[0xFF][..], &[0x80; 16][..], &[0x00; 40][..]] {
+            let _ = parse_sb_pong(sample);
+            let _ = parse_sb_vehicle_move(sample, proto);
+            let _ = parse_cb_vehicle_move(sample);
+            let _ = parse_sb_use_item_hand(sample);
+            let _ = parse_cb_container_set_slot(sample, proto);
+        }
+    }
+}

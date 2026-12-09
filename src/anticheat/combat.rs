@@ -31,16 +31,25 @@ const MAX_PENDING_SWING_ATTACKS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub(crate) struct EntityTrack {
+    pub(crate) entity_type: Option<i32>,
     pub(crate) size: Option<EntitySize>,
     pub(crate) slime_size: Option<u8>,
     pub(crate) positions: VecDeque<(Instant, (f64, f64, f64))>,
 }
 
 impl EntityTrack {
-    pub(crate) fn new(size: Option<EntitySize>, x: f64, y: f64, z: f64, now: Instant) -> Self {
+    pub(crate) fn new(
+        entity_type: Option<i32>,
+        size: Option<EntitySize>,
+        x: f64,
+        y: f64,
+        z: f64,
+        now: Instant,
+    ) -> Self {
         let mut positions = VecDeque::with_capacity(4);
         positions.push_back((now, (x, y, z)));
         Self {
+            entity_type,
             size,
             slime_size: None,
             positions,
@@ -150,8 +159,15 @@ pub(crate) fn ray_intersects_aabb(
 impl AntiCheatState {
     /// Returns the maximum allowed melee reach in blocks.
     pub fn reach_limit(&self, cfg: &AntiCheatConfig) -> f64 {
-        let bonus =
-            (self.attr_entity_interaction_range - DEFAULT_ENTITY_INTERACTION_RANGE).max(0.0);
+        let union = self
+            .latency
+            .pending_union(self.elytra_gliding, self.riptide_active);
+        let eff_range = union
+            .max_attr_interaction_range
+            .map_or(self.attr_entity_interaction_range, |v| {
+                self.attr_entity_interaction_range.max(v)
+            });
+        let bonus = (eff_range - DEFAULT_ENTITY_INTERACTION_RANGE).max(0.0);
         cfg.max_reach + bonus
     }
 
@@ -251,10 +267,10 @@ impl AntiCheatState {
             self.on_packet_entity_seen(entity_id);
             return;
         }
-        if let Some(prev) = self
-            .entities
-            .insert(entity_id, EntityTrack::new(size, x, y, z, now))
-            && prev.size.is_some_and(EntitySize::is_scalable)
+        if let Some(prev) = self.entities.insert(
+            entity_id,
+            EntityTrack::new(Some(entity_type), size, x, y, z, now),
+        ) && prev.size.is_some_and(EntitySize::is_scalable)
         {
             self.scalable_entities = self.scalable_entities.saturating_sub(1);
         }
@@ -303,8 +319,10 @@ impl AntiCheatState {
             && pos.z.is_finite()
             && self.entities.len() < MAX_TRACKED_ENTITIES
         {
-            self.entities
-                .insert(entity_id, EntityTrack::new(None, pos.x, pos.y, pos.z, now));
+            self.entities.insert(
+                entity_id,
+                EntityTrack::new(None, None, pos.x, pos.y, pos.z, now),
+            );
         } else {
             self.on_packet_entity_seen(entity_id);
         }
@@ -326,7 +344,7 @@ impl AntiCheatState {
             track.push(x, y, z, now);
         } else if self.entities.len() < MAX_TRACKED_ENTITIES {
             self.entities
-                .insert(entity_id, EntityTrack::new(None, x, y, z, now));
+                .insert(entity_id, EntityTrack::new(None, None, x, y, z, now));
         } else {
             self.on_packet_entity_seen(entity_id);
         }
@@ -544,8 +562,9 @@ impl AntiCheatState {
             && let Some((px, py, pz)) = self.last_pos
             && let Some(track) = self.entities.get(&entity_id)
         {
+            let effective_ping_ms = self.transaction_rtt_ms().unwrap_or(ping_ms);
             let window = Duration::from_millis(
-                u64::from(ping_ms.min(REACH_MAX_PING_MS)) + REACH_PING_MARGIN_MS,
+                u64::from(effective_ping_ms.min(REACH_MAX_PING_MS)) + REACH_PING_MARGIN_MS,
             );
             let eyes_all = [
                 (px, py + EYE_HEIGHTS[0], pz),

@@ -203,6 +203,10 @@ impl PacketCheckState {
         }
     }
 
+    pub(crate) fn current_slot(&self) -> Option<u8> {
+        self.current_slot
+    }
+
     pub(crate) fn reset(&mut self) {
         self.current_slot = None;
         self.dup_slot_times.clear();

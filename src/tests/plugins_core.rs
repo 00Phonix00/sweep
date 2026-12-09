@@ -81,7 +81,7 @@ async fn plugin_end_to_end_and_login_deny() {
     let wasm = wat::parse_str(&wat_src).unwrap();
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("testplug.wasm", &wasm, proxy.as_ref())
+        .load_bytes("testplug.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
@@ -156,7 +156,7 @@ async fn plugin_end_to_end_and_login_deny() {
         .load_bytes(
             "gate.wasm",
             &wat::parse_str(&deny_src).unwrap(),
-            proxy2.as_ref(),
+            proxy2.clone(),
         )
         .unwrap();
     proxy2.set_plugins(plugins2);
@@ -234,7 +234,7 @@ async fn plugin_send_from_command_does_not_deadlock() {
         .load_bytes(
             "mover.wasm",
             &wat::parse_str(&wat_src).unwrap(),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -404,7 +404,7 @@ async fn plugins_1_1_timer_chat_plugin_message_and_console() {
         .load_bytes(
             "p11.wasm",
             &wat::parse_str(&wat_src).unwrap(),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -451,7 +451,7 @@ async fn plugins_1_2_players_meta_and_ping_from_keepalive() {
     let wasm = wat_host_caller_plugin("p12meta", "checkplayers", r#"{"op":"players"}"#);
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("p12meta.wasm", &wasm, proxy.as_ref())
+        .load_bytes("p12meta.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
@@ -626,7 +626,7 @@ async fn plugins_1_2_config_and_ms_timer() {
         .load_bytes(
             "cfgms.wasm",
             &wat::parse_str(&wat_src).unwrap(),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -773,21 +773,21 @@ async fn plugins_1_3_http_success_allowlist_redirect_and_body_cap() {
         .load_bytes(
             "01_ok.wasm",
             &wat_http_tester_plugin(m_ok, &req_ok),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
         .load_bytes(
             "02_redir.wasm",
             &wat_http_tester_plugin(m_redir, &req_redir),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
         .load_bytes(
             "03_big.wasm",
             &wat_http_tester_plugin(m_big, &req_big),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -903,7 +903,7 @@ async fn plugins_1_3_http_inflight_limit_and_decrement() {
     let wasm = wat_http_tester_plugin(manifest, "{}");
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("lim.wasm", &wasm, proxy.as_ref())
+        .load_bytes("lim.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
@@ -958,7 +958,7 @@ async fn plugins_1_3_login_hold_deny_allow_timeout_and_disconnect() {
                 3000,
                 Some(r#"{"op":"login_decision","player":"tester","deny":"&cVPN blocked"}"#),
             ),
-            proxy1.as_ref(),
+            proxy1.clone(),
         )
         .unwrap();
     proxy1.set_plugins(plugins1);
@@ -993,7 +993,7 @@ async fn plugins_1_3_login_hold_deny_allow_timeout_and_disconnect() {
                 3000,
                 Some(r#"{"op":"login_decision","player":"Tester","deny":null}"#),
             ),
-            proxy2.as_ref(),
+            proxy2.clone(),
         )
         .unwrap();
     proxy2.set_plugins(plugins2);
@@ -1038,7 +1038,7 @@ async fn plugins_1_3_login_hold_deny_allow_timeout_and_disconnect() {
         .load_bytes(
             "hold_timeout.wasm",
             &wat_login_hold_plugin("holdtimeout", 150, None),
-            proxy3.as_ref(),
+            proxy3.clone(),
         )
         .unwrap();
     proxy3.set_plugins(plugins3);
@@ -1064,7 +1064,7 @@ async fn plugins_1_3_login_hold_deny_allow_timeout_and_disconnect() {
         .load_bytes(
             "hold_disc.wasm",
             &wat_login_hold_plugin("holddisc", 5000, None),
-            proxy4.as_ref(),
+            proxy4.clone(),
         )
         .unwrap();
     proxy4.set_plugins(plugins4);
@@ -1133,14 +1133,14 @@ async fn plugins_1_5_server_list_event_and_favicon_validation() {
         .load_bytes(
             "01_motd.wasm",
             &wat_event_recorder_with_response("motd1", &["server_list"], Some(&r1)),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
         .load_bytes(
             "02_motd2.wasm",
             &wat_event_recorder_with_response("motd2", &["server_list"], Some(&r2)),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -1192,7 +1192,7 @@ async fn plugins_1_5_server_list_event_and_favicon_validation() {
                 &["server_list"],
                 Some(&serde_json::json!({"favicon": valid_fav}).to_string()),
             ),
-            proxy2.as_ref(),
+            proxy2.clone(),
         )
         .unwrap();
     proxy2.set_plugins(plugins2);
@@ -1212,7 +1212,7 @@ async fn plugins_1_5_server_list_event_and_favicon_validation() {
                 &["server_list"],
                 Some(&serde_json::json!({"favicon": oversized_fav}).to_string()),
             ),
-            proxy3.as_ref(),
+            proxy3.clone(),
         )
         .unwrap();
     proxy3.set_plugins(plugins3);
@@ -1238,7 +1238,7 @@ async fn plugins_1_5_chat_cancel_ack_and_message_filters() {
         .load_bytes(
             "01_false.wasm",
             &wat_event_recorder_with_response("noncancel", &["chat"], Some(r#"{"cancel":false}"#)),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
@@ -1249,7 +1249,7 @@ async fn plugins_1_5_chat_cancel_ack_and_message_filters() {
                 &["chat", "switch"],
                 Some(r#"{"cancel":"&cYou are muted"}"#),
             ),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -1290,7 +1290,7 @@ async fn plugins_1_5_chat_cancel_ack_and_message_filters() {
                 &["chat", "switch"],
                 Some(r#"{"cancel":true}"#),
             ),
-            proxy2.as_ref(),
+            proxy2.clone(),
         )
         .unwrap();
     proxy2.set_plugins(plugins2);
@@ -1563,7 +1563,7 @@ async fn plugin_config_in_init_uses_file_stem_not_wasm_extension() {
 
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("myplug.wasm", &wasm, proxy.as_ref())
+        .load_bytes("myplug.wasm", &wasm, proxy.clone())
         .unwrap();
 
     let plugins_dir = proxy.plugins_dir();

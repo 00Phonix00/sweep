@@ -1,6 +1,6 @@
 # Writing a Plugin in TypeScript
 
-Sweep plugins can be written in TypeScript syntax using [AssemblyScript](https://www.assemblyscript.org/) via the `@sweep/pdk` package in `pdk-ts/`. It compiles directly to WebAssembly with zero runtime dependencies and implements Sweep's plugin ABI (v1, API 1.8).
+Sweep plugins can be written in TypeScript syntax using [AssemblyScript](https://www.assemblyscript.org/) via the `@sweep/pdk` package in `pdk-ts/`. It compiles directly to WebAssembly with zero runtime dependencies and implements Sweep's plugin ABI (v1, API 1.11), including inter-plugin `call` / `emit`, `Manifest.exportFn` / `depend` / `softDepend` / `customEvent`, `EventKind.Call`, `EventKind.Custom`, and `Response.result`.
 
 ## Installation
 

@@ -83,6 +83,9 @@ pub struct Config {
     /// Watch `plugins_dir` every 2 seconds and hot-reload changed or newly added `.wasm` files.
     #[serde(default)]
     pub plugins_auto_reload: bool,
+    /// Plugin runtime execution settings (`[plugins]`).
+    #[serde(default)]
+    pub plugins: crate::plugins::PluginsConfig,
     /// Optional Unix domain socket path for headless local control (`sweep ctl`).
     #[serde(default)]
     pub control_socket: Option<String>,
@@ -345,6 +348,11 @@ enabled = true
 auto_vanish_permission = "sweep.vanish.auto"
 actionbar = "&7You are vanished"
 storage_file = "vanish.json"
+
+# WebAssembly plugin runtime isolation and queue settings.
+[plugins]
+event_timeout_ms = 500
+queue_capacity = 4096
 "#
     )
 }
@@ -570,6 +578,12 @@ impl Config {
             bail!("limbo coordinates and orientation must be finite numbers");
         }
         self.anticheat.validate()?;
+        if self.plugins.event_timeout_ms == 0 {
+            bail!("plugins.event_timeout_ms must be greater than 0");
+        }
+        if self.plugins.queue_capacity == 0 {
+            bail!("plugins.queue_capacity must be greater than 0");
+        }
         Ok(())
     }
 

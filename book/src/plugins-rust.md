@@ -1,6 +1,6 @@
 # Writing a Plugin in Rust
 
-Any language that compiles to `wasm32-unknown-unknown` can target Sweep's plugin ABI (v1, API 1.8). For Rust, the repository provides the `sweep-pdk` crate in `pdk/`, which handles memory allocation, JSON serialization, WebAssembly exports, and native unit testing.
+Any language that compiles to `wasm32-unknown-unknown` can target Sweep's plugin ABI (v1, API 1.11). For Rust, the repository provides the `sweep-pdk` crate in `pdk/`, which handles memory allocation, JSON serialization, WebAssembly exports, and native unit testing.
 
 ## Project Setup
 
@@ -66,7 +66,7 @@ You can also pass standalone functions instead of a trait implementation: `sweep
 
 ## Available Host Helpers
 
-`sweep_pdk` exposes typed wrappers over Sweep's `host_call` and `log` imports (API 1.0–1.8):
+`sweep_pdk` exposes typed wrappers over Sweep's `host_call` and `log` imports (API 1.0–1.11):
 
 - **Players and servers:** `players()`, `player(name_or_uuid)`, `servers()`, `player_position(player)`
 - **Actions and rich text:** `message(player, text)`, `broadcast(text)`, `message_component(player, component)`, `broadcast_component(component)`, `message_component_with(component, filter)`, `send(player, server)`, `kick(player, reason)`, `transfer(player, host, port)`
@@ -76,6 +76,8 @@ You can also pass standalone functions instead of a trait implementation: `sweep
 - **Timers:** `schedule_every(id, secs)`, `schedule_after(id, secs)`, `schedule_every_ms(id, ms)`, `schedule_after_ms(id, ms)`, `cancel(id)`
 - **Tab list, HUD, and name tags:** `hud_settings(settings)`, `tab(updates)`, `tab_global(groups)`, `bossbar(updates)`, `sidebar(updates)`, `nametag(updates)`
 - **Titles, sounds, menus, and NPCs:** `title`, `actionbar`, `sound`, `stop_sound`, `gui_open`, `gui_set`, `gui_close`, `npc_create`, `npc_update`, `npc_remove`, `npc_list`
+- **Anti-cheat and vanish (API 1.9–1.10):** `anticheat_info`, `anticheat_exempt`, `anticheat_reset`, `vanish`, `is_vanished`
+- **Inter-plugin calls and custom events (API 1.11):** `call::<A, R>(plugin, fn_name, &args)`, `call_raw(plugin, fn_name, &args)`, `emit(channel, &data)`, plus `Manifest::export` / `exports`, `depend` / `depends`, `soft_depend` / `soft_depends`, `custom_event`, `all_custom_events`, `Event::Call`, `Event::Custom`, and `Response::result` / `Response::result_json`
 - **Logging:** `log_debug`, `log_info`, `log_warn`, `log_error`, and the formatting macros `sweep_pdk::debug!`, `info!`, `warn!`, `error!`
 
 Commands support `.alias(...)` / `.aliases(...)`, and plugins can subscribe to lifecycle and proxy events including `Event::Enable`, `Event::Disable`, `Event::ServerStatus`, and cancellable `Event::PlayerCommand`.

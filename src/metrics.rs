@@ -73,6 +73,30 @@ impl SwitchKind {
     }
 }
 
+/// Upper bounds (in seconds) for `sweep_plugin_event_duration_seconds` histogram buckets.
+const PLUGIN_LATENCY_BUCKETS: [f64; 12] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+];
+
+#[derive(Default)]
+struct LatencyHistogram {
+    buckets: [u64; PLUGIN_LATENCY_BUCKETS.len()],
+    count: u64,
+    sum_secs: f64,
+}
+
+impl LatencyHistogram {
+    fn observe(&mut self, secs: f64) {
+        self.count += 1;
+        self.sum_secs += secs;
+        for (i, &le) in PLUGIN_LATENCY_BUCKETS.iter().enumerate() {
+            if secs <= le {
+                self.buckets[i] += 1;
+            }
+        }
+    }
+}
+
 /// Live proxy state sampled on each Prometheus scrape.
 ///
 /// Implement this on `Arc<Proxy>` (or a lightweight state handle) so [`Metrics::render`]
@@ -87,6 +111,10 @@ pub trait Snapshot {
     fn server_status(&self) -> Vec<(String, Option<bool>, Option<u64>)>;
     /// Number of currently loaded plugins.
     fn plugins(&self) -> usize;
+    /// Current queued event depth for each loaded plugin as `(plugin_name, depth)`.
+    fn plugin_queue_depths(&self) -> Vec<(String, usize)> {
+        Vec::new()
+    }
 }
 
 /// Thread-safe Prometheus metrics collector for the proxy.
@@ -110,6 +138,9 @@ pub struct Metrics {
     anticheat_punishments: Mutex<BTreeMap<&'static str, u64>>,
     anticheat_log_dropped: AtomicU64,
     plugin_failures: Mutex<BTreeMap<String, u64>>,
+    plugin_events_dropped: Mutex<BTreeMap<String, u64>>,
+    plugin_timeouts: Mutex<BTreeMap<String, u64>>,
+    plugin_event_durations: Mutex<BTreeMap<String, LatencyHistogram>>,
     started: Instant,
 }
 
@@ -139,6 +170,9 @@ impl Metrics {
             anticheat_punishments: Mutex::new(BTreeMap::new()),
             anticheat_log_dropped: AtomicU64::new(0),
             plugin_failures: Mutex::new(BTreeMap::new()),
+            plugin_events_dropped: Mutex::new(BTreeMap::new()),
+            plugin_timeouts: Mutex::new(BTreeMap::new()),
+            plugin_event_durations: Mutex::new(BTreeMap::new()),
             started: Instant::now(),
         }
     }
@@ -234,6 +268,48 @@ impl Metrics {
             *count += 1;
         } else {
             map.insert(plugin.to_owned(), 1);
+        }
+    }
+
+    /// Call when an event is dropped because the plugin's bounded queue is full.
+    pub fn plugin_event_dropped(&self, plugin: &str) {
+        let mut map = self
+            .plugin_events_dropped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(plugin) {
+            *count += 1;
+        } else {
+            map.insert(plugin.to_owned(), 1);
+        }
+    }
+
+    /// Call when an awaited plugin event or inter-plugin call exceeds `event_timeout_ms`.
+    pub fn plugin_timeout(&self, plugin: &str) {
+        let mut map = self
+            .plugin_timeouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(plugin) {
+            *count += 1;
+        } else {
+            map.insert(plugin.to_owned(), 1);
+        }
+    }
+
+    /// Records the execution duration of a plugin event invocation.
+    pub fn plugin_event_duration(&self, plugin: &str, duration: Duration) {
+        let secs = duration.as_secs_f64();
+        let mut map = self
+            .plugin_event_durations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hist) = map.get_mut(plugin) {
+            hist.observe(secs);
+        } else {
+            let mut hist = LatencyHistogram::default();
+            hist.observe(secs);
+            map.insert(plugin.to_owned(), hist);
         }
     }
 
@@ -478,6 +554,99 @@ impl Metrics {
                     out,
                     "sweep_plugin_failures_total{{plugin=\"{}\"}} {count}",
                     escape_label(plugin)
+                );
+            }
+        }
+
+        write_header(
+            &mut out,
+            "sweep_plugin_events_dropped_total",
+            "counter",
+            "Total number of plugin events dropped because a plugin queue was full.",
+        );
+        {
+            let map = self
+                .plugin_events_dropped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (plugin, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "sweep_plugin_events_dropped_total{{plugin=\"{}\"}} {count}",
+                    escape_label(plugin)
+                );
+            }
+        }
+
+        write_header(
+            &mut out,
+            "sweep_plugin_timeouts_total",
+            "counter",
+            "Total number of awaited plugin events or calls that timed out.",
+        );
+        {
+            let map = self
+                .plugin_timeouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (plugin, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "sweep_plugin_timeouts_total{{plugin=\"{}\"}} {count}",
+                    escape_label(plugin)
+                );
+            }
+        }
+
+        let queue_depths = snap.plugin_queue_depths();
+        write_header(
+            &mut out,
+            "sweep_plugin_queue_depth",
+            "gauge",
+            "Current number of queued events waiting for each plugin worker.",
+        );
+        for (plugin, depth) in queue_depths {
+            let _ = writeln!(
+                out,
+                "sweep_plugin_queue_depth{{plugin=\"{}\"}} {depth}",
+                escape_label(&plugin)
+            );
+        }
+
+        write_header(
+            &mut out,
+            "sweep_plugin_event_duration_seconds",
+            "histogram",
+            "Execution duration of plugin event invocations in seconds.",
+        );
+        {
+            let map = self
+                .plugin_event_durations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (plugin, hist) in map.iter() {
+                let label = escape_label(plugin);
+                for (i, &le) in PLUGIN_LATENCY_BUCKETS.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "sweep_plugin_event_duration_seconds_bucket{{plugin=\"{label}\",le=\"{le}\"}} {}",
+                        hist.buckets[i]
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "sweep_plugin_event_duration_seconds_bucket{{plugin=\"{label}\",le=\"+Inf\"}} {}",
+                    hist.count
+                );
+                let _ = writeln!(
+                    out,
+                    "sweep_plugin_event_duration_seconds_sum{{plugin=\"{label}\"}} {:.6}",
+                    hist.sum_secs
+                );
+                let _ = writeln!(
+                    out,
+                    "sweep_plugin_event_duration_seconds_count{{plugin=\"{label}\"}} {}",
+                    hist.count
                 );
             }
         }
@@ -925,5 +1094,46 @@ mod tests {
         assert_eq!(n, 0);
 
         task.abort();
+    }
+
+    #[test]
+    fn plugin_runtime_metrics_render_dropped_timeouts_queue_depth_and_histogram() {
+        struct QueueSnap;
+        impl Snapshot for QueueSnap {
+            fn players_per_server(&self) -> Vec<(String, usize)> {
+                Vec::new()
+            }
+            fn server_status(&self) -> Vec<(String, Option<bool>, Option<u64>)> {
+                Vec::new()
+            }
+            fn plugins(&self) -> usize {
+                1
+            }
+            fn plugin_queue_depths(&self) -> Vec<(String, usize)> {
+                vec![("shop".into(), 17)]
+            }
+        }
+
+        let metrics = Metrics::new();
+        metrics.plugin_event_dropped("shop");
+        metrics.plugin_event_dropped("shop");
+        metrics.plugin_timeout("shop");
+        metrics.plugin_event_duration("shop", Duration::from_millis(3));
+        metrics.plugin_event_duration("shop", Duration::from_millis(120));
+
+        let out = metrics.render(&QueueSnap);
+        assert!(out.contains("sweep_plugin_events_dropped_total{plugin=\"shop\"} 2\n"));
+        assert!(out.contains("sweep_plugin_timeouts_total{plugin=\"shop\"} 1\n"));
+        assert!(out.contains("sweep_plugin_queue_depth{plugin=\"shop\"} 17\n"));
+        assert!(out.contains(
+            "sweep_plugin_event_duration_seconds_bucket{plugin=\"shop\",le=\"0.005\"} 1\n"
+        ));
+        assert!(out.contains(
+            "sweep_plugin_event_duration_seconds_bucket{plugin=\"shop\",le=\"0.25\"} 2\n"
+        ));
+        assert!(out.contains(
+            "sweep_plugin_event_duration_seconds_bucket{plugin=\"shop\",le=\"+Inf\"} 2\n"
+        ));
+        assert!(out.contains("sweep_plugin_event_duration_seconds_count{plugin=\"shop\"} 2\n"));
     }
 }

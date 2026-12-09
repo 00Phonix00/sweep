@@ -248,6 +248,7 @@ async fn start_proxy_in_dir(
         permissions: Default::default(),
         plugins_dir: dir.join("plugins").to_string_lossy().into_owned(),
         plugins_auto_reload: false,
+        plugins: Default::default(),
         control_socket: None,
         read_timeout_secs: 30,
         bungee_plugin_channel: true,
@@ -741,7 +742,7 @@ async fn plugin_api_1_10_vanish_ops_event_and_player_json() {
     let wasm = wat::parse_str(&wat_src).unwrap();
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("vanish_test.wasm", &wasm, proxy.as_ref())
+        .load_bytes("vanish_test.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 

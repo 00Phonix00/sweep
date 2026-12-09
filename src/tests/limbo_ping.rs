@@ -321,7 +321,7 @@ async fn ping_passthrough_respects_plugin_override() {
     );
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("motd_override.wasm", &wasm, proxy.as_ref())
+        .load_bytes("motd_override.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
     ping::ping_all(&proxy).await;
@@ -879,6 +879,7 @@ async fn limbo_capture_persisted_and_reloaded() {
         permissions: Default::default(),
         plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
         plugins_auto_reload: false,
+        plugins: Default::default(),
         control_socket: None,
         read_timeout_secs: 30,
         bungee_plugin_channel: true,
@@ -1026,7 +1027,7 @@ async fn limbo_chat_and_commands_reach_plugins() {
     );
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("limboplug.wasm", &plugin_wasm, proxy.as_ref())
+        .load_bytes("limboplug.wasm", &plugin_wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
     assert!(proxy.limbo_active());
@@ -1102,7 +1103,7 @@ async fn limbo_unknown_when_not_active() {
     );
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("chooser.wasm", &choose_wasm, proxy.as_ref())
+        .load_bytes("chooser.wasm", &choose_wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 

@@ -700,6 +700,7 @@ async fn play_read_timeout_closes_silent_session() {
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
+        plugins: Default::default(),
         control_socket: None,
         read_timeout_secs: 1,
         bungee_plugin_channel: true,

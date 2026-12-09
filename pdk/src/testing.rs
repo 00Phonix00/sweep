@@ -594,6 +594,8 @@ impl MockHost {
                     json!({ "ok": false })
                 }
             }
+            "call" => json!({ "ok": true, "result": Value::Null }),
+            "emit" => json!({ "ok": true, "delivered": 0 }),
             _ => json!({ "ok": true }),
         }
     }

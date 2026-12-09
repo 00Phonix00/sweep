@@ -97,6 +97,8 @@ pub enum EventKind {
     PlayerCommand,
     AnticheatFlag,
     Vanish,
+    Call,
+    Custom,
 }
 
 impl EventKind {
@@ -125,6 +127,8 @@ impl EventKind {
             EventKind::PlayerCommand => "player_command",
             EventKind::AnticheatFlag => "anticheat_flag",
             EventKind::Vanish => "vanish",
+            EventKind::Call => "call",
+            EventKind::Custom => "custom:*",
         }
     }
 }
@@ -213,6 +217,15 @@ pub struct Manifest {
     /// Grants permission to call `perm_user_*` mutation host ops (added in 1.8).
     #[serde(default, skip_serializing_if = "is_false")]
     pub permissions: bool,
+    /// Exported RPC function names callable by other plugins via `call` (added in 1.11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<String>,
+    /// Hard dependencies: plugin names that must be loaded before this plugin (added in 1.11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
+    /// Optional dependencies: if present, loaded before this plugin (added in 1.11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soft_depends: Vec<String>,
 }
 
 impl Manifest {
@@ -229,6 +242,9 @@ impl Manifest {
             http: Vec::new(),
             limbo: false,
             permissions: false,
+            exports: Vec::new(),
+            depends: Vec::new(),
+            soft_depends: Vec::new(),
         }
     }
 
@@ -304,6 +320,67 @@ impl Manifest {
     /// Grants or denies permission to call `perm_user_*` mutation host ops (added in 1.8).
     pub fn permissions(mut self, allowed: bool) -> Self {
         self.permissions = allowed;
+        self
+    }
+
+    /// Declares a single exported function callable by other plugins (added in 1.11).
+    pub fn export(mut self, name: impl Into<String>) -> Self {
+        self.exports.push(name.into());
+        self
+    }
+
+    /// Declares multiple exported functions callable by other plugins (added in 1.11).
+    pub fn exports<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.exports.extend(names.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds a hard plugin dependency (must be loaded before this plugin; added in 1.11).
+    pub fn depend(mut self, plugin: impl Into<String>) -> Self {
+        self.depends.push(plugin.into());
+        self
+    }
+
+    /// Adds multiple hard plugin dependencies (added in 1.11).
+    pub fn depends<I, S>(mut self, plugins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.depends.extend(plugins.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds an optional soft dependency (loaded before this plugin if present; added in 1.11).
+    pub fn soft_depend(mut self, plugin: impl Into<String>) -> Self {
+        self.soft_depends.push(plugin.into());
+        self
+    }
+
+    /// Adds multiple optional soft dependencies (added in 1.11).
+    pub fn soft_depends<I, S>(mut self, plugins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.soft_depends
+            .extend(plugins.into_iter().map(Into::into));
+        self
+    }
+
+    /// Subscribes to custom event-bus broadcasts on `channel` (`"custom:<channel>"`; added in 1.11).
+    pub fn custom_event(mut self, channel: impl AsRef<str>) -> Self {
+        self.events.push(format!("custom:{}", channel.as_ref()));
+        self
+    }
+
+    /// Subscribes to all custom event-bus broadcasts (`"custom:*"`; added in 1.11).
+    pub fn all_custom_events(mut self) -> Self {
+        self.events.push("custom:*".to_string());
         self
     }
 }
@@ -479,6 +556,21 @@ pub enum Event {
         player: Player,
         vanished: bool,
     },
+    /// Inter-plugin RPC call routed to an exported function of this plugin (added in 1.11).
+    Call {
+        from: String,
+        #[serde(rename = "fn")]
+        func: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    /// Custom event broadcast by another plugin via `emit` (added in 1.11).
+    Custom {
+        from: String,
+        channel: String,
+        #[serde(default)]
+        data: serde_json::Value,
+    },
 }
 
 /// Cancellation value for [`Response::cancel`] (`switch` and `chat` events).
@@ -584,6 +676,9 @@ pub struct Response {
     pub suggestions: Option<Vec<String>>,
     #[serde(flatten)]
     pub server_list: ServerListResponse,
+    /// Return value for an inter-plugin `call` event (added in 1.11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
 
 impl Response {
@@ -718,6 +813,22 @@ impl Response {
     /// Sets the `server_list` status fields on this response (added in 1.5).
     pub fn with_server_list(mut self, response: ServerListResponse) -> Self {
         self.server_list = response;
+        self
+    }
+
+    /// Returns a JSON value as the result of an inter-plugin `call` event (added in 1.11).
+    pub fn result(value: serde_json::Value) -> Self {
+        Self::new().with_result(value)
+    }
+
+    /// Serializes `value` as JSON and returns it as the result of a `call` event (added in 1.11).
+    pub fn result_json<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
+        Ok(Self::result(serde_json::to_value(value)?))
+    }
+
+    /// Sets the `result` field on this response for an inter-plugin `call` event (added in 1.11).
+    pub fn with_result(mut self, value: serde_json::Value) -> Self {
+        self.result = Some(value);
         self
     }
 }

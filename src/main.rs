@@ -362,7 +362,11 @@ async fn main() -> Result<()> {
     proxy_inner.set_restart_tx(restart_tx);
     let proxy = Arc::new(proxy_inner);
     proxy.bind_self();
-    let loaded_plugins = plugins::Plugins::load_dir(&plugins_dir, proxy.as_ref())?;
+    let loaded_plugins = plugins::Plugins::load_dir_with_config(
+        &plugins_dir,
+        proxy.cfg().plugins.clone(),
+        Arc::clone(&proxy) as Arc<dyn plugins::Host>,
+    )?;
     let plugin_count = loaded_plugins.list().len();
     proxy.set_plugins(loaded_plugins);
     tracing::info!("loaded {plugin_count} plugin(s)");

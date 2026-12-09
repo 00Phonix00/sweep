@@ -877,14 +877,14 @@ async fn plugins_1_4_gui_open_set_click_resync_close_and_replaced() {
         .load_bytes(
             "01_owner.wasm",
             &wat_gui_recorder_plugin("owner"),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
         .load_bytes(
             "02_bystander.wasm",
             &wat_gui_recorder_plugin("bystander"),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -992,6 +992,7 @@ async fn plugins_1_4_gui_open_set_click_resync_close_and_replaced() {
     assert_eq!(crate::gui::read_window_id(&mut r, proto).unwrap(), 127);
     assert_eq!(r.varint().unwrap(), 3);
 
+    proxy.plugins().flush().await;
     let click_raw = proxy.call(
         "owner",
         &serde_json::json!({"op": "data_get", "key": "last_click"}),
@@ -1040,6 +1041,7 @@ async fn plugins_1_4_gui_open_set_click_resync_close_and_replaced() {
         next_event(&mut ev).await,
         "a:sb_click:win=0:state=-1:slot=-999:btn=0:mode=0"
     );
+    proxy.plugins().flush().await;
     let click2_raw = proxy.call(
         "owner",
         &serde_json::json!({"op": "data_get", "key": "last_click"}),
@@ -1054,6 +1056,7 @@ async fn plugins_1_4_gui_open_set_click_resync_close_and_replaced() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
+    proxy.plugins().flush().await;
     let close_raw = proxy.call(
         "owner",
         &serde_json::json!({"op": "data_get", "key": "last_close"}),
@@ -1096,6 +1099,7 @@ async fn plugins_1_4_gui_open_set_click_resync_close_and_replaced() {
     let backend_open = expect(&mut c, ids.play_cb_open_screen).await;
     assert_eq!(backend_open.reader().varint().unwrap(), 5);
 
+    proxy.plugins().flush().await;
     let replaced_raw = proxy.call(
         "owner",
         &serde_json::json!({"op": "data_get", "key": "last_close"}),
@@ -1194,7 +1198,7 @@ async fn plugins_1_4_gui_closed_on_client_when_switching_servers() {
         .load_bytes(
             "01_owner.wasm",
             &wat_gui_recorder_plugin("owner"),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -1279,14 +1283,14 @@ async fn plugins_1_4_gui_764_replace_plugin_and_player_inv_click() {
         .load_bytes(
             "01_alpha.wasm",
             &wat_gui_recorder_plugin("alpha"),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
         .load_bytes(
             "02_beta.wasm",
             &wat_gui_recorder_plugin("beta"),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -1344,6 +1348,7 @@ async fn plugins_1_4_gui_764_replace_plugin_and_player_inv_click() {
         next_event(&mut ev).await,
         "a:sb_click:win=0:state=-1:slot=-999:btn=0:mode=0"
     );
+    proxy.plugins().flush().await;
     let ck_raw = proxy.call(
         "alpha",
         &serde_json::json!({"op": "data_get", "key": "last_click"}),
@@ -1374,6 +1379,7 @@ async fn plugins_1_4_gui_764_replace_plugin_and_player_inv_click() {
         next_event(&mut ev).await,
         "a:sb_click:win=0:state=-1:slot=-999:btn=0:mode=0"
     );
+    proxy.plugins().flush().await;
     assert!(
         proxy
             .call(
@@ -1617,14 +1623,14 @@ async fn plugins_1_6_npcs_spawn_update_remove_interact_look_position_and_switch(
         .load_bytes(
             "01_owner.wasm",
             &wat_npc_recorder_plugin("owner"),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
         .load_bytes(
             "02_bystander.wasm",
             &wat_npc_recorder_plugin("bystander"),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -1931,7 +1937,7 @@ async fn plugins_1_6_npcs_775_attack_776_unsupported_and_world_respawn() {
             .load_bytes(
                 "01_owner.wasm",
                 &wat_npc_recorder_plugin("owner"),
-                proxy.as_ref(),
+                proxy.clone(),
             )
             .unwrap();
         proxy.set_plugins(plugins);
@@ -1956,6 +1962,7 @@ async fn plugins_1_6_npcs_775_attack_776_unsupported_and_world_respawn() {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(ev.try_recv().is_err());
 
+        proxy.plugins().flush().await;
         let ck_raw = proxy.call(
             "owner",
             &serde_json::json!({"op": "data_get", "key": "last_click"}),

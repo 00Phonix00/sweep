@@ -115,6 +115,7 @@ import {
   bossbar,
   broadcast,
   broadcastComponent,
+  call,
   cancel,
   clearTitle,
   config,
@@ -124,6 +125,7 @@ import {
   dataKeys,
   dataSet,
   debug,
+  emit,
   error,
   guiClose,
   guiOpen,
@@ -209,7 +211,12 @@ export function manifest(): Manifest {
     .console(true)
     .http(["example.com"])
     .limbo(true)
-    .permissions(true);
+    .permissions(true)
+    .exportFn("balance")
+    .exports(["deposit"])
+    .depend("core")
+    .softDepend("logger")
+    .customEvent("shop:purchase");
 }
 
 export function onEvent(e: Event): Response | null {
@@ -301,6 +308,17 @@ export function onEvent(e: Event): Response | null {
           (e.vanished ? "1" : "0") +
           ":" +
           (e.player !== null && e.player!.vanished ? "1" : "0")
+      );
+    case EventKind.Call:
+      return Response.result(
+        JsonValue.object()
+          .setString("from", e.from)
+          .setString("fn", e.callFn)
+          .set("args", e.callArgs)
+      );
+    case EventKind.Custom:
+      return Response.reply(
+        "custom=" + e.from + ":" + e.channel + ":" + e.customData.getStringOr("item", "")
       );
     case EventKind.HttpResponse:
       return Response.reply(
@@ -537,6 +555,10 @@ export function testAllHostCalls(): bool {
   if (!vanish("Notch", true)) return false;
   if (!isVanished("Notch")) return false;
 
+  const bal = call("economy", "balance", JsonValue.object().setString("player", "Notch"));
+  if (bal === null || bal.asI32(0) != 100) return false;
+  if (emit("shop:purchase", JsonValue.object().setString("item", "diamond")) != 2) return false;
+
   const custom = hostCall(JsonValue.object().setString("op", "custom_ping"));
   if (!custom.getBool("pong")) return false;
 
@@ -707,7 +729,7 @@ test("PDK parses all Event variants and builds all Response variants", async () 
   ]) {
     assert.deepEqual(
       plugin.sweepEvent({ event: "enable", reason }),
-      { reply: `enable:${reason}:${code}:1.10` }
+      { reply: `enable:${reason}:${code}:1.11` }
     );
   }
   assert.ok(manifest.events.includes("disable"));
@@ -765,6 +787,28 @@ test("PDK parses all Event variants and builds all Response variants", async () 
       vanished: true,
     }),
     { reply: "vanish=Notch:1:1" }
+  );
+  assert.deepEqual(manifest.exports, ["balance", "deposit"]);
+  assert.deepEqual(manifest.depends, ["core"]);
+  assert.deepEqual(manifest.soft_depends, ["logger"]);
+  assert.ok(manifest.events.includes("custom:shop:purchase"));
+  assert.deepEqual(
+    plugin.sweepEvent({
+      event: "call",
+      from: "shop",
+      fn: "balance",
+      args: { player: "Notch" },
+    }),
+    { result: { from: "shop", fn: "balance", args: { player: "Notch" } } }
+  );
+  assert.deepEqual(
+    plugin.sweepEvent({
+      event: "custom",
+      from: "shop",
+      channel: "shop:purchase",
+      data: { item: "diamond" },
+    }),
+    { reply: "custom=shop:shop:purchase:diamond" }
   );
   assert.deepEqual(
     plugin.sweepEvent({ event: "http_response", id: 7, status: 200, body: "ok", error: null }),
@@ -909,6 +953,10 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
         };
       case "is_vanished":
         return true;
+      case "call":
+        return { ok: true, result: 100 };
+      case "emit":
+        return { ok: true, delivered: 2 };
       case "custom_ping":
         return { pong: true };
       default:
@@ -1043,6 +1091,17 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
   assert.deepEqual(byOp.get("is_vanished")[0], {
     op: "is_vanished",
     player: "Notch",
+  });
+  assert.deepEqual(byOp.get("call")[0], {
+    op: "call",
+    plugin: "economy",
+    fn: "balance",
+    args: { player: "Notch" },
+  });
+  assert.deepEqual(byOp.get("emit")[0], {
+    op: "emit",
+    channel: "shop:purchase",
+    data: { item: "diamond" },
   });
   assert.deepEqual(byOp.get("custom_ping")[0], { op: "custom_ping" });
 });

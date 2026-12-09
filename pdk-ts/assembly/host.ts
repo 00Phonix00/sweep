@@ -952,3 +952,57 @@ export function isVanished(playerName: string): bool {
   if (checkError(res)) return false;
   return res.asBool(false);
 }
+
+// ---------------------------------------------------------------- added in 1.11
+
+/**
+ * Calls an exported function `func` on another loaded plugin `plugin` (added in 1.11).
+ *
+ * Returns the JSON `result` on success, or `null` on error (check `lastError()` for
+ * `"not_loaded"`, `"not_exported"`, `"timeout"`, or `"cycle"`).
+ */
+export function call(
+  plugin: string,
+  func: string,
+  args: JsonValue = JsonValue.nullValue()
+): JsonValue | null {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "call")
+    .setString("plugin", plugin)
+    .setString("fn", func)
+    .set("args", args);
+  const res = hostCall(req);
+  const okVal = res.get("ok");
+  if (okVal === null || !okVal.isBool()) {
+    if (!checkHostError(res)) {
+      _lastError = "unexpected host response (expected object with boolean `ok` field)";
+    }
+    return null;
+  }
+  if (!okVal.asBool(false)) {
+    const err = res.getString("error");
+    _lastError = err !== null ? err : "call failed";
+    return null;
+  }
+  const out = res.get("result");
+  return out !== null ? out : JsonValue.nullValue();
+}
+
+/**
+ * Broadcasts a fire-and-forget custom event on `channel` to all plugins subscribed to
+ * `"custom:<channel>"` or `"custom:*"` (added in 1.11).
+ *
+ * Returns the number of subscribed plugins whose queues accepted the event, or `-1` on error.
+ */
+export function emit(
+  channel: string,
+  data: JsonValue = JsonValue.nullValue()
+): i32 {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "emit")
+    .setString("channel", channel)
+    .set("data", data);
+  return parseCountField(hostCall(req), "delivered");
+}

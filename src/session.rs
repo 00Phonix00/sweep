@@ -61,6 +61,7 @@ pub struct Proxy {
     pub http: reqwest::Client,
     plugin_http: reqwest::Client,
     self_ref: OnceLock<Weak<Proxy>>,
+    runtime_handle: OnceLock<tokio::runtime::Handle>,
     /// Sent in Login Success since 26.2.
     pub session_id: Uuid,
     pub perms: Arc<Permissions>,
@@ -400,6 +401,11 @@ impl Proxy {
             Some(base.join(&cfg.vanish.storage_file))
         };
         let vanish = vanish::VanishStore::open(vanish_path);
+        let plugins_cfg = cfg.plugins.clone();
+        let runtime_handle = OnceLock::new();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let _ = runtime_handle.set(h);
+        }
         let proxy = Self {
             cfg: std::sync::RwLock::new(Arc::new(cfg)),
             config_path,
@@ -412,11 +418,12 @@ impl Proxy {
                 .no_proxy()
                 .build()?,
             self_ref: OnceLock::new(),
+            runtime_handle,
             session_id: Uuid::new_v4(),
             perms,
             limiter,
             metrics: Arc::new(Metrics::new()),
-            plugins: std::sync::RwLock::new(Arc::new(Plugins::none())),
+            plugins: std::sync::RwLock::new(Arc::new(Plugins::with_config(plugins_cfg))),
             startup_enabled: AtomicBool::new(false),
             shutdown_disabled: AtomicBool::new(false),
             plugin_op_lock: tokio::sync::Mutex::new(()),
@@ -581,32 +588,73 @@ impl Proxy {
         self.plugins.read().unwrap().clone()
     }
 
+    pub fn host_arc(&self) -> Option<Arc<dyn Host>> {
+        self.self_ref
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|p| p as Arc<dyn Host>)
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.get().cloned())
+    }
+
+    /// Dispatches a plugin event asynchronously (awaited events wait up to `event_timeout_ms`;
+    /// pure notifications return immediately via fire-and-forget).
+    pub async fn dispatch_plugin(&self, event: &Event) -> crate::plugins::Response {
+        let Some(host) = self.host_arc() else {
+            return crate::plugins::Response::default();
+        };
+        self.plugins().dispatch(event, host).await
+    }
+
+    /// Dispatches a `login` event to all subscribed plugins asynchronously.
+    pub async fn dispatch_plugin_login(
+        &self,
+        event: &Event,
+    ) -> (crate::plugins::Response, Vec<(String, u64)>) {
+        let Some(host) = self.host_arc() else {
+            return (crate::plugins::Response::default(), Vec::new());
+        };
+        self.plugins().dispatch_login(event, host).await
+    }
+
+    /// Enqueues a fire-and-forget plugin notification without awaiting execution.
+    pub fn notify_plugin(&self, event: &Event) {
+        if let Some(host) = self.host_arc() {
+            self.plugins().notify(event, host);
+        }
+    }
+
+    /// Enqueues a fire-and-forget notification for a single named plugin without awaiting.
+    pub fn notify_plugin_to(&self, plugin: &str, event: &Event) {
+        if let Some(host) = self.host_arc() {
+            self.plugins().notify_to(plugin, event, host);
+        }
+    }
+
     /// Delivers `{"event":"enable","reason":"startup"}` once to all subscribed plugins
-    /// in load order after proxy startup is ready.
+    /// in load order after proxy startup is ready (fire-and-forget).
     pub fn dispatch_startup_enable(&self) {
         if self.startup_enabled.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.plugins().dispatch(
-            &Event::Enable {
-                reason: EnableReason::Startup,
-            },
-            self,
-        );
+        self.notify_plugin(&Event::Enable {
+            reason: EnableReason::Startup,
+        });
     }
 
     /// Delivers `{"event":"disable","reason":"shutdown"}` once to all subscribed plugins
-    /// in load order right before the proxy shuts down.
-    pub fn dispatch_shutdown_disable(&self) {
+    /// and cleanly shuts down their worker threads right before the proxy shuts down.
+    pub async fn dispatch_shutdown_disable(&self) {
         if self.shutdown_disabled.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.plugins().dispatch(
-            &Event::Disable {
-                reason: DisableReason::Shutdown,
-            },
-            self,
-        );
+        if let Some(host) = self.host_arc() {
+            self.plugins().dispatch_shutdown_all(host).await;
+        }
     }
 
     fn current_instance_id(&self, plugin: &str) -> Option<u64> {
@@ -725,8 +773,24 @@ impl Proxy {
             .await
             .with_context(|| format!("failed to read plugin `{}`", path.display()))?;
 
+        let host = self
+            .host_arc()
+            .context("proxy host handle unavailable; call bind_self() first")?;
         let new_id = Plugins::next_instance_id();
-        let prepared = snap.prepare_load_with_id(file_name, new_id, &bytes, stamp, self)?;
+        let snap_for_load = Arc::clone(&snap);
+        let file_name_owned = file_name.to_string();
+        let host_for_load = Arc::clone(&host);
+        let prepared = tokio::task::spawn_blocking(move || {
+            snap_for_load.prepare_load_with_id(
+                &file_name_owned,
+                new_id,
+                &bytes,
+                stamp,
+                host_for_load,
+            )
+        })
+        .await
+        .context("plugin load worker panicked")??;
         let info = prepared.info();
         let new_plugins = snap.with_loaded(prepared)?;
 
@@ -752,12 +816,12 @@ impl Proxy {
         drop(_op_guard);
         let plugins = self.plugins();
         if plugins.instance_id(&info.name) == Some(new_id) {
-            plugins.dispatch_to(
+            plugins.notify_to(
                 &info.name,
                 &Event::Enable {
                     reason: EnableReason::Load,
                 },
-                self,
+                host,
             );
         }
         Ok(info)
@@ -785,9 +849,25 @@ impl Proxy {
             .await
             .with_context(|| format!("failed to read plugin `{}`", path.display()))?;
 
+        let host = self
+            .host_arc()
+            .context("proxy host handle unavailable; call bind_self() first")?;
         let new_id = Plugins::next_instance_id();
         let mut init_guard = InitInstanceGuard::set(self, &old_name, new_id);
-        let prepared = snap.prepare_reload_with_id(&old_name, new_id, &bytes, stamp, self)?;
+        let snap_for_reload = Arc::clone(&snap);
+        let old_name_owned = old_name.clone();
+        let host_for_reload = Arc::clone(&host);
+        let prepared = tokio::task::spawn_blocking(move || {
+            snap_for_reload.prepare_reload_with_id(
+                &old_name_owned,
+                new_id,
+                &bytes,
+                stamp,
+                host_for_reload,
+            )
+        })
+        .await
+        .context("plugin reload worker panicked")??;
         let info = prepared.info();
         let new_plugins = snap.with_reloaded(&old_name, prepared)?;
 
@@ -801,18 +881,13 @@ impl Proxy {
 
         let old_cmds = snap.commands();
         let new_cmds = new_plugins.commands();
-        init_guard.clear();
-        snap.dispatch_to(
-            &old_name,
-            &Event::Disable {
-                reason: DisableReason::Reload,
-            },
-            self,
-        );
+        snap.dispatch_disable_and_shutdown(&old_name, DisableReason::Reload, Arc::clone(&host))
+            .await;
         {
             let mut guard = self.plugins.write().unwrap();
             self.release_plugin_resources(&old_name, old_id);
             *guard = Arc::new(new_plugins);
+            init_guard.clear();
         }
         if old_cmds != new_cmds {
             self.broadcast(|| Control::RefreshCommands);
@@ -826,18 +901,18 @@ impl Proxy {
         drop(_op_guard);
         let plugins = self.plugins();
         if plugins.instance_id(&info.name) == Some(new_id) {
-            plugins.dispatch_to(
+            plugins.notify_to(
                 &info.name,
                 &Event::Enable {
                     reason: EnableReason::Reload,
                 },
-                self,
+                host,
             );
         }
         Ok(info)
     }
 
-    pub async fn unload_plugin(&self, name: &str) -> Result<()> {
+    pub async fn unload_plugin(&self, name: &str) -> Result<Vec<String>> {
         let _op_guard = self.plugin_op_lock.lock().await;
 
         let snap = self.plugins();
@@ -847,17 +922,22 @@ impl Proxy {
         let old_id = snap
             .instance_id(&existing.name)
             .with_context(|| format!("unknown plugin `{name}`"))?;
+        let dependents = snap.dependents(&existing.name);
+        if !dependents.is_empty() {
+            tracing::warn!(
+                "unloading plugin `{}` while dependent plugin(s) are still loaded: {}",
+                existing.name,
+                dependents.join(", ")
+            );
+        }
         let new_plugins = snap.without_plugin(&existing.name)?;
 
         let old_cmds = snap.commands();
         let new_cmds = new_plugins.commands();
-        snap.dispatch_to(
-            &existing.name,
-            &Event::Disable {
-                reason: DisableReason::Unload,
-            },
-            self,
-        );
+        if let Some(host) = self.host_arc() {
+            snap.dispatch_disable_and_shutdown(&existing.name, DisableReason::Unload, host)
+                .await;
+        }
         {
             let mut guard = self.plugins.write().unwrap();
             self.release_plugin_resources(&existing.name, old_id);
@@ -867,7 +947,7 @@ impl Proxy {
             self.broadcast(|| Control::RefreshCommands);
         }
         tracing::info!("unloaded plugin {} ({})", existing.name, existing.file);
-        Ok(())
+        Ok(dependents)
     }
 
     /// Checks `plugins_dir` once for changed or newly added `.wasm` files when
@@ -1133,6 +1213,16 @@ impl Proxy {
             if new_cfg.plugins_dir != guard.plugins_dir {
                 warnings.push("plugins_dir changed: restart Sweep to apply it".into());
             }
+            if new_cfg.plugins != guard.plugins {
+                if new_cfg.plugins.queue_capacity != guard.plugins.queue_capacity {
+                    warnings.push(
+                        "plugins.queue_capacity changed: reload plugins to apply to existing plugins"
+                            .into(),
+                    );
+                }
+                let mut p_guard = self.plugins.write().unwrap();
+                *p_guard = Arc::new(p_guard.with_updated_config(new_cfg.plugins.clone()));
+            }
             if new_cfg.control_socket != guard.control_socket {
                 warnings.push("control_socket changed: restart Sweep to apply it".into());
             }
@@ -1145,6 +1235,9 @@ impl Proxy {
 
     pub fn bind_self(self: &Arc<Self>) {
         let _ = self.self_ref.set(Arc::downgrade(self));
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let _ = self.runtime_handle.set(h);
+        }
     }
 
     /// Spawns background tasks for plugin timers, global tab list, and queued plugin console commands.
@@ -1231,7 +1324,9 @@ impl Proxy {
             {
                 continue;
             }
-            plugins.dispatch_to(&plugin, &Event::Timer { id }, self);
+            if let Some(host) = self.host_arc() {
+                plugins.notify_to(&plugin, &Event::Timer { id }, host);
+            }
         }
     }
 
@@ -1525,17 +1620,8 @@ impl Proxy {
             player: player_json,
             vanished,
         };
-        if from_plugin {
-            if let Some(proxy_arc) = self.self_ref.get().and_then(Weak::upgrade)
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
-                handle.spawn(async move {
-                    proxy_arc.plugins().dispatch(&ev, proxy_arc.as_ref());
-                });
-            }
-        } else {
-            self.plugins().dispatch(&ev, self);
-        }
+        let _ = from_plugin;
+        self.notify_plugin(&ev);
         true
     }
 
@@ -2812,7 +2898,7 @@ impl Proxy {
         let Some(proxy) = self.self_ref.get().and_then(Weak::upgrade) else {
             return err_json("http runtime unavailable");
         };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = self.runtime_handle() else {
             return err_json("tokio runtime unavailable");
         };
 
@@ -2866,10 +2952,25 @@ impl Proxy {
                 },
             };
 
+            // If this HTTP request was started inside `sweep_init` during a reload, wait for
+            // the reload swap to finish (or abort) before checking the active instance id.
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while proxy
+                .init_instances
+                .lock()
+                .unwrap()
+                .get(&plugin_name)
+                .copied()
+                == Some(instance_id)
+                && tokio::time::Instant::now() < wait_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
             if guard.take() {
                 let plugins = proxy.plugins();
                 if plugins.instance_id(&plugin_name) == Some(instance_id) {
-                    plugins.dispatch_to(&plugin_name, &event, proxy.as_ref());
+                    plugins.notify_to(&plugin_name, &event, Arc::clone(&proxy) as Arc<dyn Host>);
                 }
             }
         });
@@ -3507,8 +3608,10 @@ impl Proxy {
         }
         let perms = Arc::clone(&self.perms);
         let target = player.to_string();
-        let found = block_on_runtime(async move { perms.find_user(&target).await })?
-            .map_err(|e| format!("failed to look up player '{player}': {e:#}"))?;
+        let found = block_on_runtime(self.runtime_handle(), async move {
+            perms.find_user(&target).await
+        })?
+        .map_err(|e| format!("failed to look up player '{player}': {e:#}"))?;
         found
             .map(|u| u.uuid)
             .ok_or_else(|| format!("unknown player '{player}'"))
@@ -3556,7 +3659,9 @@ impl Proxy {
         node.server = server;
         node.expiry = expiry;
         let perms = Arc::clone(&self.perms);
-        match block_on_runtime(async move { perms.set_user_node(uuid, node).await }) {
+        match block_on_runtime(self.runtime_handle(), async move {
+            perms.set_user_node(uuid, node).await
+        }) {
             Ok(Ok(())) => {
                 self.bump_perm_epoch();
                 self.mark_hud_dirty();
@@ -3597,9 +3702,9 @@ impl Proxy {
         };
         let perms = Arc::clone(&self.perms);
         let key = permission.to_string();
-        match block_on_runtime(
-            async move { perms.unset_user_node(uuid, &key, server.as_deref()).await },
-        ) {
+        match block_on_runtime(self.runtime_handle(), async move {
+            perms.unset_user_node(uuid, &key, server.as_deref()).await
+        }) {
             Ok(Ok(removed)) => {
                 if removed {
                     self.bump_perm_epoch();
@@ -3652,7 +3757,9 @@ impl Proxy {
         node.server = server;
         node.expiry = expiry;
         let perms = Arc::clone(&self.perms);
-        match block_on_runtime(async move { perms.set_user_node(uuid, node).await }) {
+        match block_on_runtime(self.runtime_handle(), async move {
+            perms.set_user_node(uuid, node).await
+        }) {
             Ok(Ok(())) => {
                 self.bump_perm_epoch();
                 self.mark_hud_dirty();
@@ -3694,9 +3801,9 @@ impl Proxy {
         };
         let perms = Arc::clone(&self.perms);
         let key = format!("group.{group_lower}");
-        match block_on_runtime(
-            async move { perms.unset_user_node(uuid, &key, server.as_deref()).await },
-        ) {
+        match block_on_runtime(self.runtime_handle(), async move {
+            perms.unset_user_node(uuid, &key, server.as_deref()).await
+        }) {
             Ok(Ok(removed)) => {
                 if removed {
                     self.bump_perm_epoch();
@@ -3913,7 +4020,7 @@ impl Proxy {
         let Some(proxy) = self.self_ref.get().and_then(Weak::upgrade) else {
             return;
         };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = self.runtime_handle() else {
             return;
         };
         let target = uuid.to_string();
@@ -3932,7 +4039,7 @@ impl Proxy {
         let Some(proxy) = self.self_ref.get().and_then(Weak::upgrade) else {
             return;
         };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let Some(handle) = self.runtime_handle() else {
             return;
         };
         let plugin = plugin.to_string();
@@ -4354,13 +4461,20 @@ fn toml_to_json(v: toml::Value) -> Result<Value, &'static str> {
     })
 }
 
-fn block_on_runtime<F, T>(fut: F) -> std::result::Result<T, String>
+fn block_on_runtime<F, T>(
+    handle: Option<tokio::runtime::Handle>,
+    fut: F,
+) -> std::result::Result<T, String>
 where
     F: std::future::Future<Output = T> + Send,
     T: Send,
 {
-    let handle = tokio::runtime::Handle::try_current()
-        .map_err(|_| "async runtime unavailable".to_string())?;
+    let handle = handle.ok_or_else(|| "async runtime unavailable".to_string())?;
+    // When executing on a dedicated plugin OS thread (not inside a Tokio worker),
+    // `handle.block_on` can run directly without `block_in_place` or spawning a thread.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Ok(handle.block_on(fut));
+    }
     match handle.runtime_flavor() {
         tokio::runtime::RuntimeFlavor::MultiThread => {
             Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
@@ -4411,6 +4525,18 @@ fn err_json(msg: &str) -> Value {
 impl Host for Proxy {
     fn on_plugin_failure(&self, plugin: &str) {
         self.metrics.plugin_failure(plugin);
+    }
+
+    fn on_plugin_event_dropped(&self, plugin: &str) {
+        self.metrics.plugin_event_dropped(plugin);
+    }
+
+    fn on_plugin_timeout(&self, plugin: &str) {
+        self.metrics.plugin_timeout(plugin);
+    }
+
+    fn on_plugin_event_duration(&self, plugin: &str, duration: Duration) {
+        self.metrics.plugin_event_duration(plugin, duration);
     }
 
     fn call(&self, plugin: &str, request: &Value) -> Value {
@@ -4933,6 +5059,10 @@ impl Snapshot for Proxy {
     fn plugins(&self) -> usize {
         self.plugins().list().len()
     }
+
+    fn plugin_queue_depths(&self) -> Vec<(String, usize)> {
+        self.plugins().queue_depths()
+    }
 }
 
 impl bungeecord::Network for Proxy {
@@ -5417,6 +5547,7 @@ async fn run_with_deadline<T>(
 }
 
 pub async fn handle(proxy: Arc<Proxy>, mut stream: TcpStream, mut addr: SocketAddr) -> Result<()> {
+    proxy.bind_self();
     let _active_guard = proxy.track_connection();
     proxy.metrics.connection_opened();
     let mut restart_rx = proxy.subscribe_restart();
@@ -5557,14 +5688,13 @@ async fn status(
         };
         match p.id {
             0x00 => {
-                let resp = proxy.plugins().dispatch(
-                    &Event::ServerList {
+                let resp = proxy
+                    .dispatch_plugin(&Event::ServerList {
                         address: addr.ip().to_string(),
                         protocol,
                         host: host.clone(),
-                    },
-                    proxy,
-                );
+                    })
+                    .await;
                 let cfg = proxy.cfg();
                 let passthrough = match cfg.ping_passthrough {
                     crate::config::PingPassthrough::Disabled => None,
@@ -5932,12 +6062,11 @@ async fn login_inner<'a>(
         u32::MAX,
         floodgate_data.as_ref(),
     );
-    let (login_resp, holds) = proxy.plugins().dispatch_login(
-        &Event::Login {
+    let (login_resp, holds) = proxy
+        .dispatch_plugin_login(&Event::Login {
             player: login_player,
-        },
-        proxy,
-    );
+        })
+        .await;
     if let Some(reason) = login_resp.deny {
         proxy.metrics.rejected("plugin_deny");
         login_disconnect(conn, &messages::legacy(&reason), protocol).await?;
@@ -6304,12 +6433,9 @@ async fn login(
     let disconnect_player = session.player_json();
     drop(session);
     tracing::info!("{name} disconnected");
-    proxy.plugins().dispatch(
-        &Event::Disconnect {
-            player: disconnect_player,
-        },
-        proxy,
-    );
+    proxy.notify_plugin(&Event::Disconnect {
+        player: disconnect_player,
+    });
     result
 }
 
@@ -6728,13 +6854,13 @@ impl Session<'_> {
             .clone()
             .or_else(|| self.first_candidate(&tries, None));
         let preferred = if let Some(first_try) = proposed {
-            let resp = self.proxy.plugins().dispatch(
-                &Event::ChooseServer {
+            let resp = self
+                .proxy
+                .dispatch_plugin(&Event::ChooseServer {
                     player: self.player_json(),
                     server: first_try,
-                },
-                self.proxy,
-            );
+                })
+                .await;
             resp.server
                 .filter(|s| self.proxy.is_concrete_target(s))
                 .or(resumed)
@@ -6784,14 +6910,11 @@ impl Session<'_> {
             }
         } else {
             let first = self.current();
-            self.proxy.plugins().dispatch(
-                &Event::Connected {
-                    player: self.player_json(),
-                    server: first.clone(),
-                    previous: None,
-                },
-                self.proxy,
-            );
+            self.proxy.notify_plugin(&Event::Connected {
+                player: self.player_json(),
+                server: first.clone(),
+                previous: None,
+            });
             let is_forced = cfg.forced_host_servers(&self.host).is_some_and(|list| {
                 list.iter().any(|entry| {
                     entry == &first
@@ -6942,14 +7065,11 @@ impl Session<'_> {
             self.send_client(&pkt).await?;
         }
 
-        self.proxy.plugins().dispatch(
-            &Event::Connected {
-                player: self.player_json(),
-                server: limbo_name,
-                previous,
-            },
-            self.proxy,
-        );
+        self.proxy.notify_plugin(&Event::Connected {
+            player: self.player_json(),
+            server: limbo_name,
+            previous,
+        });
 
         let mut sections =
             limbo::section_count_for(&self.dimension_heights, self.world.dimension.as_ref());
@@ -7108,14 +7228,11 @@ impl Session<'_> {
             self.write_chat(&text).await?;
         }
 
-        self.proxy.plugins().dispatch(
-            &Event::Connected {
-                player: self.player_json(),
-                server: limbo_name,
-                previous,
-            },
-            self.proxy,
-        );
+        self.proxy.notify_plugin(&Event::Connected {
+            player: self.player_json(),
+            server: limbo_name,
+            previous,
+        });
 
         self.flush_pending_effects().await?;
         self.reset_limbo_timers();
@@ -7358,14 +7475,13 @@ impl Session<'_> {
                 if let Some(old) = prev
                     && (old.plugin != plugin || old.id != id)
                 {
-                    self.proxy.plugins().dispatch_to(
+                    self.proxy.notify_plugin_to(
                         &old.plugin,
                         &Event::GuiClose {
                             player: self.player_json(),
                             id: old.id,
                             reason: "replaced".to_string(),
                         },
-                        self.proxy,
                     );
                 }
                 let open_pkt =
@@ -7620,14 +7736,13 @@ impl Session<'_> {
         }
         if let Some(menu) = self.open_menu.take() {
             self.clear_proxy_open_gui(menu.seq);
-            self.proxy.plugins().dispatch_to(
+            self.proxy.notify_plugin_to(
                 &menu.plugin,
                 &Event::GuiClose {
                     player: self.player_json(),
                     id: menu.id,
                     reason: "switch".to_string(),
                 },
-                self.proxy,
             );
         }
         Ok(())
@@ -7636,14 +7751,13 @@ impl Session<'_> {
     fn handle_player_gui_close(&mut self) {
         if let Some(menu) = self.open_menu.take() {
             self.clear_proxy_open_gui(menu.seq);
-            self.proxy.plugins().dispatch_to(
+            self.proxy.notify_plugin_to(
                 &menu.plugin,
                 &Event::GuiClose {
                     player: self.player_json(),
                     id: menu.id,
                     reason: "player".to_string(),
                 },
-                self.proxy,
             );
         }
     }
@@ -7682,7 +7796,7 @@ impl Session<'_> {
             && gui::click_may_touch_player_inventory(rows, click.slot, click.mode);
 
         if let Some(ev) = click_event {
-            self.proxy.plugins().dispatch_to(&plugin, &ev, self.proxy);
+            self.proxy.notify_plugin_to(&plugin, &ev);
         }
 
         if let Some(pkt) = content_pkt {
@@ -7835,19 +7949,19 @@ impl Session<'_> {
             }
         }
 
-        // Dispatch plugin event synchronously (same non-blocking in-process path as other
-        // session-side events); a plugin returning {"cancel": true} rolls back VL, setback, and
-        // punishment state and suppresses alerts & punishments.
-        let plugin_resp = self.proxy.plugins().dispatch(
-            &Event::AnticheatFlag {
+        // Dispatch plugin event asynchronously on dedicated plugin threads; a plugin returning
+        // {"cancel": true} rolls back VL, setback, and punishment state and suppresses alerts &
+        // punishments.
+        let plugin_resp = self
+            .proxy
+            .dispatch_plugin(&Event::AnticheatFlag {
                 player: self.player_json(),
                 check: v.check.to_string(),
                 vl: v.vl,
                 detail: v.detail.clone(),
                 server: server.clone(),
-            },
-            self.proxy,
-        );
+            })
+            .await;
         if plugin_resp
             .cancel
             .as_ref()
@@ -8704,14 +8818,14 @@ impl Session<'_> {
                         };
                         let args: Vec<String> =
                             rest.split_whitespace().map(str::to_string).collect();
-                        let resp = self.proxy.plugins().dispatch(
-                            &Event::PlayerCommand {
+                        let resp = self
+                            .proxy
+                            .dispatch_plugin(&Event::PlayerCommand {
                                 player: self.player_json(),
                                 command: cmd_name.to_string(),
                                 args,
-                            },
-                            self.proxy,
-                        );
+                            })
+                            .await;
                         if let Some(cancel) = resp.cancel
                             && cancel.is_cancelled()
                         {
@@ -8730,13 +8844,13 @@ impl Session<'_> {
                     let mut r = p.reader();
                     if let Ok(message) = r.string(256) {
                         let offset = parse_chat_offset(&mut r).unwrap_or(0);
-                        let resp = self.proxy.plugins().dispatch(
-                            &Event::Chat {
+                        let resp = self
+                            .proxy
+                            .dispatch_plugin(&Event::Chat {
                                 player: self.player_json(),
                                 message,
-                            },
-                            self.proxy,
-                        );
+                            })
+                            .await;
                         if let Some(cancel) = resp.cancel
                             && cancel.is_cancelled()
                         {
@@ -8837,15 +8951,12 @@ impl Session<'_> {
             return false;
         }
         let data = base64::engine::general_purpose::STANDARD.encode(payload);
-        self.proxy.plugins().dispatch(
-            &Event::PluginMessage {
-                player: self.player_json(),
-                channel: channel.to_string(),
-                data,
-                from,
-            },
-            self.proxy,
-        );
+        self.proxy.notify_plugin(&Event::PluginMessage {
+            player: self.player_json(),
+            channel: channel.to_string(),
+            data,
+            from,
+        });
         true
     }
 
@@ -9114,14 +9225,13 @@ impl Session<'_> {
                     }
                     if let Some(menu) = self.open_menu.take() {
                         self.clear_proxy_open_gui(menu.seq);
-                        self.proxy.plugins().dispatch_to(
+                        self.proxy.notify_plugin_to(
                             &menu.plugin,
                             &Event::GuiClose {
                                 player: self.player_json(),
                                 id: menu.id,
                                 reason: "replaced".to_string(),
                             },
-                            self.proxy,
                         );
                     }
                 } else if p.id == self.ids.play_cb_container_close {
@@ -9172,15 +9282,15 @@ impl Session<'_> {
 
             let default_fallback = self.first_candidate(&tries, Some(&from));
             let reason_plain = messages::component_to_plain(&reason, self.player.protocol);
-            let kicked_resp = self.proxy.plugins().dispatch(
-                &Event::Kicked {
+            let kicked_resp = self
+                .proxy
+                .dispatch_plugin(&Event::Kicked {
                     player: self.player_json(),
                     server: from.clone(),
                     reason: reason_plain,
                     fallback: default_fallback,
-                },
-                self.proxy,
-            );
+                })
+                .await;
             if let Some(msg) = kicked_resp.disconnect {
                 if let Some(b) = &mut self.backend {
                     b.kicked = true;
@@ -9211,14 +9321,11 @@ impl Session<'_> {
                 let to = self.current();
                 self.message(&messages::kicked(&from, &reason, self.player.protocol, &to))
                     .await?;
-                self.proxy.plugins().dispatch(
-                    &Event::Connected {
-                        player: self.player_json(),
-                        server: to,
-                        previous: Some(from),
-                    },
-                    self.proxy,
-                );
+                self.proxy.notify_plugin(&Event::Connected {
+                    player: self.player_json(),
+                    server: to,
+                    previous: Some(from),
+                });
                 self.switch_client(true).await?;
                 return Ok(Flow::Continue);
             }
@@ -9542,7 +9649,7 @@ impl Session<'_> {
                 npc::Click::Left => "left",
                 npc::Click::Right => "right",
             };
-            self.proxy.plugins().dispatch_to(
+            self.proxy.notify_plugin_to(
                 &plugin,
                 &Event::NpcClick {
                     player: self.player_json(),
@@ -9550,7 +9657,6 @@ impl Session<'_> {
                     click: click_str.to_string(),
                     sneaking,
                 },
-                self.proxy,
             );
         }
         // Always drop interact/attack packets targeting proxy NPCs (never forward to backend).
@@ -9738,14 +9844,11 @@ impl Session<'_> {
                 let to = self.current();
                 self.message(&messages::went_down(&backend.name, &to))
                     .await?;
-                self.proxy.plugins().dispatch(
-                    &Event::Connected {
-                        player: self.player_json(),
-                        server: to,
-                        previous: Some(backend.name),
-                    },
-                    self.proxy,
-                );
+                self.proxy.notify_plugin(&Event::Connected {
+                    player: self.player_json(),
+                    server: to,
+                    previous: Some(backend.name),
+                });
                 self.switch_client(true).await?;
                 return Ok(Flow::Continue);
             }
@@ -10074,14 +10177,14 @@ impl Session<'_> {
         if current == target {
             return self.message(&messages::already_on(target)).await;
         }
-        let resp = self.proxy.plugins().dispatch(
-            &Event::Switch {
+        let resp = self
+            .proxy
+            .dispatch_plugin(&Event::Switch {
                 player: self.player_json(),
                 from: current.clone(),
                 to: target.to_string(),
-            },
-            self.proxy,
-        );
+            })
+            .await;
         if let Some(cancel) = resp.cancel
             && cancel.is_cancelled()
         {
@@ -10110,14 +10213,11 @@ impl Session<'_> {
                 self.in_limbo = None;
                 self.limbo_fallback = None;
                 self.track_server();
-                self.proxy.plugins().dispatch(
-                    &Event::Connected {
-                        player: self.player_json(),
-                        server: target.to_string(),
-                        previous: Some(current),
-                    },
-                    self.proxy,
-                );
+                self.proxy.notify_plugin(&Event::Connected {
+                    player: self.player_json(),
+                    server: target.to_string(),
+                    previous: Some(current),
+                });
                 self.switch_client(false).await
             }
             Err(e) => {
@@ -10489,14 +10589,14 @@ impl Session<'_> {
                     return Ok(true);
                 }
                 let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-                let resp = self.proxy.plugins().dispatch(
-                    &Event::Command {
+                let resp = self
+                    .proxy
+                    .dispatch_plugin(&Event::Command {
                         player: Some(self.player_json()),
                         command: cmd.name,
                         args,
-                    },
-                    self.proxy,
-                );
+                    })
+                    .await;
                 if let Some(reply) = resp.reply {
                     self.message(&messages::legacy(&reply)).await?;
                 }
@@ -10716,14 +10816,14 @@ impl Session<'_> {
                         {
                             return Ok(false);
                         }
-                        let resp = self.proxy.plugins().dispatch(
-                            &Event::TabComplete {
+                        let resp = self
+                            .proxy
+                            .dispatch_plugin(&Event::TabComplete {
                                 player: self.player_json(),
                                 command: c.name,
                                 args: args.into_iter().map(str::to_string).collect(),
-                            },
-                            self.proxy,
-                        );
+                            })
+                            .await;
                         Some(resp.suggestions.unwrap_or_default())
                     }
                     None => None,
@@ -10917,6 +11017,7 @@ mod limbo_reconnect_tests {
             permissions: Default::default(),
             plugins_dir: "plugins".into(),
             plugins_auto_reload: false,
+            plugins: Default::default(),
             control_socket: None,
             read_timeout_secs: 30,
             bungee_plugin_channel: true,

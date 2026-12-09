@@ -1,6 +1,6 @@
 //! Rust Plugin Development Kit (`sweep-pdk`) for Sweep WebAssembly plugins.
 //!
-//! Implements the Sweep plugin ABI (version 1, API 1.10) documented in `docs/plugins.md`.
+//! Implements the Sweep plugin ABI (version 1, API 1.11) documented in `docs/plugins.md`.
 //!
 //! # Quick start
 //!
@@ -48,11 +48,11 @@ pub use base64::{decode as base64_decode, encode as base64_encode};
 pub use host::{
     AnticheatInfo, ClickAction, ClickEvent, HoverContent, HttpRequest, MessageFilter, ProxyInfo,
     TextComponent, anticheat_exempt, anticheat_info, anticheat_reset, broadcast,
-    broadcast_component, cancel, config, console, data_delete, data_get, data_keys, data_set,
-    has_permission, http, is_vanished, kick, log_debug, log_error, log_info, log_warn,
-    login_decision, message, message_component, message_component_with, message_permission,
-    message_server, message_with, perm_user_group_add, perm_user_group_remove, perm_user_set,
-    perm_user_unset, player, players, plugin_message, proxy_info, schedule_after,
+    broadcast_component, call, call_raw, cancel, config, console, data_delete, data_get, data_keys,
+    data_set, emit, has_permission, http, is_vanished, kick, log_debug, log_error, log_info,
+    log_warn, login_decision, message, message_component, message_component_with,
+    message_permission, message_server, message_with, perm_user_group_add, perm_user_group_remove,
+    perm_user_set, perm_user_unset, player, players, plugin_message, proxy_info, schedule_after,
     schedule_after_ms, schedule_every, schedule_every_ms, send, servers, time_ms, transfer, vanish,
 };
 pub use hud::{
@@ -868,7 +868,7 @@ mod tests {
 
     #[test]
     fn api_v1_8_manifest_and_events() {
-        assert_eq!(API_VERSION, "1.10");
+        assert_eq!(API_VERSION, "1.11");
 
         let manifest = Manifest::new("admin", "0.1.0")
             .events([
@@ -1042,5 +1042,71 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn api_v1_11_inter_plugin_manifest_events_and_response() {
+        let manifest = Manifest::new("shop", "1.0.0")
+            .export("buy")
+            .exports(["price", "catalog"])
+            .depend("economy")
+            .soft_depend("logger")
+            .custom_event("economy:transfer")
+            .all_custom_events();
+        assert_eq!(
+            serde_json::to_value(&manifest).unwrap(),
+            json!({
+                "abi": 1,
+                "name": "shop",
+                "version": "1.0.0",
+                "events": ["custom:economy:transfer", "custom:*"],
+                "commands": [],
+                "exports": ["buy", "price", "catalog"],
+                "depends": ["economy"],
+                "soft_depends": ["logger"]
+            })
+        );
+
+        let call_ev: Event = serde_json::from_value(json!({
+            "event": "call",
+            "from": "shop",
+            "fn": "balance",
+            "args": { "player": "Notch" }
+        }))
+        .expect("deserialize call event");
+        match call_ev {
+            Event::Call { from, func, args } => {
+                assert_eq!(from, "shop");
+                assert_eq!(func, "balance");
+                assert_eq!(args, json!({ "player": "Notch" }));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let custom_ev: Event = serde_json::from_value(json!({
+            "event": "custom",
+            "from": "shop",
+            "channel": "shop:purchase",
+            "data": { "item": "sword" }
+        }))
+        .expect("deserialize custom event");
+        match custom_ev {
+            Event::Custom {
+                from,
+                channel,
+                data,
+            } => {
+                assert_eq!(from, "shop");
+                assert_eq!(channel, "shop:purchase");
+                assert_eq!(data, json!({ "item": "sword" }));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let resp = Response::result_json(&json!({ "balance": 100 })).unwrap();
+        assert_eq!(
+            serde_json::to_value(resp).unwrap(),
+            json!({ "result": { "balance": 100 } })
+        );
     }
 }

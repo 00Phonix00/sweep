@@ -345,3 +345,12 @@ Integrated proxy-level `/vanish` (see [Vanish](./vanish.md)). When nobody is van
 | `auto_vanish_permission` | `"sweep.vanish.auto"` | Permission that automatically vanishes players on join (`""` disables). |
 | `actionbar` | `"&7You are vanished"` | Action bar reminder sent every 2 seconds while vanished (`""` disables). |
 | `storage_file` | `"vanish.json"` | JSON file relative to `sweep.toml` storing persisted vanished UUIDs (`""` disables disk persistence). |
+
+## `[plugins]`
+
+Controls runtime isolation and queueing for WebAssembly plugins (each plugin executes on its own OS thread off the Tokio network workers):
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `event_timeout_ms` | `500` | Wall-clock timeout in milliseconds for awaited plugin events and inter-plugin `call` requests (must be `> 0`). Updates live on `reload`. |
+| `queue_capacity` | `4096` | Bounded event queue capacity per plugin worker thread (must be `> 0`). When full, notifications are dropped and awaited events return no response (`sweep_plugin_events_dropped_total`). |

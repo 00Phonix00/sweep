@@ -214,13 +214,32 @@ impl AntiCheatState {
         self.sneaking
     }
 
-    /// Records a `play_sb_player_action` (`block_dig`) status to suppress digging swings in `autoclicker`.
+    /// Records a normalized `play_sb_player_action` (`block_dig`) status to suppress digging swings in `autoclicker`.
     pub fn on_player_action(&mut self, status: i32) {
         match status {
             0 => self.digging = true,
             1 | 2 => self.digging = false,
+            3 | 4 | 6 => self.on_inventory_bulk_change(),
             _ => {}
         }
+    }
+
+    /// Records a raw protocol-specific `play_sb_player_action` status.
+    ///
+    /// On 26.3 (`protocol >= 777`), status `1` (`CHANGE_DESTROY_DIRECTION`) keeps `self.digging`
+    /// unchanged (preserving suppression if already digging, without letting a cheat arm
+    /// `self.digging` when not digging) and statuses `>= 2` shift down by 1.
+    pub fn on_player_action_for_protocol(&mut self, raw_status: i32, protocol: i32) {
+        if protocol >= crate::versions::p::V26_3 {
+            if raw_status == 1 {
+                return;
+            }
+            if raw_status >= 2 {
+                self.on_player_action(raw_status - 1);
+                return;
+            }
+        }
+        self.on_player_action(raw_status);
     }
 
     /// Returns whether the player is currently tracked as digging a block.

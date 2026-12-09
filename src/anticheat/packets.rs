@@ -255,6 +255,9 @@ impl AntiCheatState {
         now: Instant,
     ) -> Option<(Violation, bool)> {
         if !cfg.badpackets_slot {
+            if (0..=8).contains(&slot) {
+                self.packets.current_slot = Some(slot as u8);
+            }
             return None;
         }
         self.decay_vl(cfg, now);

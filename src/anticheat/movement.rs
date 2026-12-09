@@ -311,6 +311,7 @@ impl AntiCheatState {
             self.blink_burst_start = None;
             self.blink_burst_packets = 0;
             self.blink_burst_dist = 0.0;
+            self.elytra.on_setback();
             return None;
         }
 
@@ -364,6 +365,10 @@ impl AntiCheatState {
                 && let Some((lx, ly, lz)) = self.last_pos
             {
                 self.on_ground = false;
+                let external_exempt = self.elytra.consume_impulse_grace()
+                    || self.in_bounce_grace(now)
+                    || bubble_exempt
+                    || (env.known && env.solid_below == Some(true));
                 return self.check_elytra_move(
                     cfg,
                     lx,
@@ -377,6 +382,7 @@ impl AntiCheatState {
                     gravity,
                     vertical_effect_exempt,
                     medium_exempt,
+                    external_exempt,
                     env,
                     now,
                 );
@@ -548,6 +554,7 @@ impl AntiCheatState {
             self.blink_burst_start = None;
             self.blink_burst_packets = 0;
             self.blink_burst_dist = 0.0;
+            self.elytra.on_setback();
             return None;
         }
 
@@ -682,6 +689,11 @@ impl AntiCheatState {
             self.blink_burst_packets = 0;
             self.blink_burst_dist = 0.0;
             if elytra_active {
+                let external_exempt = self.elytra.consume_impulse_grace()
+                    || bounce_exempt
+                    || bubble_exempt
+                    || mv.on_ground
+                    || (env.known && env.solid_below == Some(true));
                 return self.check_elytra_move(
                     cfg,
                     x,
@@ -695,10 +707,12 @@ impl AntiCheatState {
                     gravity,
                     vertical_effect_exempt,
                     medium_exempt,
+                    external_exempt,
                     env,
                     now,
                 );
             }
+            self.elytra.on_setback();
             self.last_valid_pos = Some((x, y, z));
             return None;
         }

@@ -172,14 +172,13 @@ fn use_on(
 
 #[test]
 fn hardness_generator_spot_checks() {
-    for proto in 764..=775 {
+    for proto in 764..=777 {
         assert!(
             hardness::table_for_protocol(proto).is_some(),
             "expected hardness table for protocol {proto}"
         );
     }
-    assert!(hardness::table_for_protocol(776).is_none());
-    assert!(hardness::table_for_protocol(777).is_none());
+    assert!(hardness::table_for_protocol(778).is_none());
 
     // 1.21.11 (774) spot checks.
     let t774 = hardness::table_for_protocol(774).unwrap();
@@ -227,6 +226,32 @@ fn hardness_generator_spot_checks() {
     assert_eq!(t775.lookup(1).hardness(), 1.5); // stone
     assert_eq!(t775.lookup(85).hardness(), -1.0); // bedrock
     assert_eq!(t775.lookup(3369).hardness(), 50.0); // obsidian
+
+    // 26.2 (776) and 26.3 (777) jar-extracted spot checks.
+    let t776 = hardness::table_for_protocol(776).unwrap();
+    assert_eq!(t776.lookup(1).hardness(), 1.5); // stone
+    assert_eq!(t776.lookup(10).hardness(), 0.5); // dirt
+    assert_eq!(t776.lookup(85).hardness(), -1.0); // bedrock
+    assert_eq!(t776.lookup(3369).hardness(), 50.0); // obsidian
+    assert_eq!(t776.lookup(30416).hardness(), 3.0); // deepslate
+    assert!(t776.lookup(15279).is_instant()); // bamboo
+    assert_eq!(t776.lookup(24688).hardness(), 1.5); // potent_sulfur
+    assert_eq!(t776.lookup(25926).hardness(), 1.5); // cinnabar
+
+    let t777 = hardness::table_for_protocol(777).unwrap();
+    assert_eq!(t777.lookup(1).hardness(), 1.5); // stone
+    assert_eq!(t777.lookup(10).hardness(), 0.5); // dirt
+    assert_eq!(t777.lookup(88).hardness(), -1.0); // bedrock
+    assert_eq!(t777.lookup(4925).hardness(), 50.0); // obsidian
+    assert_eq!(t777.lookup(33773).hardness(), 3.0); // deepslate
+    assert!(t777.lookup(18636).is_instant()); // bamboo
+    assert_eq!(t777.lookup(27).hardness(), 2.0); // poplar_planks
+    assert_eq!(t777.lookup(2425).hardness(), 0.8); // white_wool_stairs
+    assert_eq!(t777.lookup(2425).tool, ToolCategory::Shears5);
+    assert_eq!(t777.lookup(519).hardness(), 0.2); // red_poplar_leaves
+    assert_eq!(t777.lookup(519).tool, ToolCategory::Shears15);
+    assert!(t777.lookup(2367).is_instant()); // red_shrub
+    assert!(t777.lookup(11227).is_instant()); // shelf_mushroom
 
     // Min break ticks sanity: obsidian (Netherite Eff V + Haste II = 49.0 speed -> ceil(1500/49) = 31).
     assert_eq!(min_break_ticks(obsidian, 0, 1.0, 0.0), Some(31));
@@ -451,7 +476,11 @@ fn nuker_legit_passes_burst_and_far_break_flag() {
         (3, 1, 5, STATE_BAMBOO_774),
         (4, 1, 5, STATE_BAMBOO_774),
         (5, 1, 5, STATE_BAMBOO_774),
-        (6, 1, 5, STATE_STONE_774),
+        (6, 1, 5, STATE_BAMBOO_774),
+        (2, 1, 5, STATE_STONE_774),
+        (7, 1, 5, STATE_STONE_774),
+        (8, 1, 5, STATE_STONE_774),
+        (9, 1, 5, STATE_STONE_774),
     ]);
 
     // 1. Legit: 1 instant break every 60 ms never flags nuker.
@@ -465,23 +494,60 @@ fn nuker_legit_passes_burst_and_far_break_flag() {
         t += Duration::from_millis(60);
     }
 
-    // 2. Burst of 3 different block positions within 50 ms flags nuker.
-    let (mut ac_burst, mut t) = ready_state(base, (4.5, 64.0, 3.5), (0.0, 0.0));
+    // 1b. Legit: tapping 4 stone blocks without Haste II is not instant-break and never flags nuker.
+    let (mut ac_stone, mut t) = ready_state(base, (5.5, 64.0, 3.5), (0.0, 0.0));
+    for bx in [2, 7, 8, 9] {
+        assert!(
+            ac_stone
+                .check_player_action(&cfg, dig_act(0, bx, 65, 5, 2), Some(&world), 20, t)
+                .is_none()
+        );
+        t += Duration::from_millis(5);
+    }
+
+    // 2a. Single 3-block burst in 20 ms (e.g. 100 ms TCP coalescing stall) is buffered; a 2nd burst
+    //     within 10 s flags nuker.
+    let (mut ac_buf, mut t) = ready_state(base, (4.5, 64.0, 3.5), (0.0, 0.0));
+    for bx in 3..=5 {
+        assert!(
+            ac_buf
+                .check_player_action(&cfg, dig_act(0, bx, 65, 5, 2), Some(&world), 20, t)
+                .is_none()
+        );
+        t += Duration::from_millis(10);
+    }
+    t += Duration::from_millis(200);
     assert!(
-        ac_burst
+        ac_buf
             .check_player_action(&cfg, dig_act(0, 3, 65, 5, 2), Some(&world), 20, t)
             .is_none()
     );
     t += Duration::from_millis(10);
     assert!(
-        ac_burst
+        ac_buf
             .check_player_action(&cfg, dig_act(0, 4, 65, 5, 2), Some(&world), 20, t)
             .is_none()
     );
     t += Duration::from_millis(10);
-    let (v, drop) = ac_burst
+    let (v, drop) = ac_buf
         .check_player_action(&cfg, dig_act(0, 5, 65, 5, 2), Some(&world), 20, t)
-        .expect("3 distinct instant breaks in 20ms must flag nuker");
+        .expect("2nd 3-block burst within 10s must flag nuker");
+    assert_eq!(v.check, "nuker");
+    assert!(!drop);
+
+    // 2b. Single-tick burst of 4 different instant-break blocks within 50 ms flags nuker immediately.
+    let (mut ac_burst, mut t) = ready_state(base, (4.5, 64.0, 3.5), (0.0, 0.0));
+    for bx in 3..=5 {
+        assert!(
+            ac_burst
+                .check_player_action(&cfg, dig_act(0, bx, 65, 5, 2), Some(&world), 20, t)
+                .is_none()
+        );
+        t += Duration::from_millis(10);
+    }
+    let (v, drop) = ac_burst
+        .check_player_action(&cfg, dig_act(0, 6, 65, 5, 2), Some(&world), 20, t)
+        .expect("4 distinct instant breaks in 30ms must flag nuker immediately");
     assert_eq!(v.check, "nuker");
     assert!(!drop);
 
@@ -705,21 +771,32 @@ fn fastplace_legit_and_offhand_dedup_pass_sustained_cheat_flags() {
         t += Duration::from_millis(160);
     }
 
-    // 3. Brief 1-second burst at 15/sec does NOT flag.
+    // 3. Legit fast butterfly clicking (14 placements/sec for 3 seconds) passes.
+    let (mut ac_bf, mut t) = ready_state(base, (0.5, 64.0, 0.5), (0.0, 30.0));
+    for _ in 0..42 {
+        assert!(
+            ac_bf
+                .check_use_item_on(&cfg, use_on(0, 0, 64, 2, 2, 0.4, 0.6, 0.0), None, t)
+                .is_none()
+        );
+        t += Duration::from_millis(72);
+    }
+
+    // 3b. Brief 1-second burst at 20/sec does NOT flag.
     let (mut ac_burst, mut t) = ready_state(base, (0.5, 64.0, 0.5), (0.0, 30.0));
-    for _ in 0..15 {
+    for _ in 0..20 {
         assert!(
             ac_burst
                 .check_use_item_on(&cfg, use_on(0, 0, 64, 2, 2, 0.4, 0.6, 0.0), None, t)
                 .is_none()
         );
-        t += Duration::from_millis(65);
+        t += Duration::from_millis(50);
     }
 
-    // 4. Cheat: 15 placements/sec sustained for 3 seconds flags fastplace (never drops).
+    // 4. Cheat: 20 placements/sec (0-tick fastplace) sustained for 3 seconds flags fastplace (never drops).
     let (mut ac_cheat, mut t) = ready_state(base, (0.5, 64.0, 0.5), (0.0, 30.0));
     let mut flagged = false;
-    for _ in 0..50 {
+    for _ in 0..65 {
         if let Some((v, drop)) =
             ac_cheat.check_use_item_on(&cfg, use_on(0, 0, 64, 2, 2, 0.43, 0.61, 0.0), None, t)
         {
@@ -728,11 +805,11 @@ fn fastplace_legit_and_offhand_dedup_pass_sustained_cheat_flags() {
             flagged = true;
             break;
         }
-        t += Duration::from_millis(65);
+        t += Duration::from_millis(48);
     }
     assert!(
         flagged,
-        "sustained 15/s use_item_on for >2s must flag fastplace"
+        "sustained 20/s use_item_on for >2s must flag fastplace"
     );
 }
 
@@ -1012,6 +1089,7 @@ async fn interact_backend_conn_774(
     set_local(&mut sec8, 5, 1, 5, 2); // bamboo at (5, 65, 5)
     set_local(&mut sec8, 6, 1, 5, 2); // bamboo at (6, 65, 5)
     set_local(&mut sec8, 7, 1, 5, 2); // bamboo at (7, 65, 5)
+    set_local(&mut sec8, 8, 1, 5, 2); // bamboo at (8, 65, 5)
     let chunk_data = build_chunk_data_774(
         0,
         0,
@@ -1154,8 +1232,8 @@ async fn anticheat_e2e_block_interact_fastbreak_nuker_and_use_item_on() {
             .unwrap();
     }
 
-    // 3. Nuker: 3 distinct instant-break bamboo blocks broken immediately in one burst -> flags nuker!
-    for bx in 5..=7 {
+    // 3. Nuker: 4 distinct instant-break bamboo blocks broken immediately in one burst -> flags nuker!
+    for bx in 5..=8 {
         player
             .send(&player_action_pkt(&ids, 0, bx, 65, 5, 2))
             .await
@@ -1186,4 +1264,225 @@ async fn anticheat_e2e_block_interact_fastbreak_nuker_and_use_item_on() {
         rendered.contains(r#"sweep_anticheat_flags_total{check="nuker"} 1"#),
         "expected nuker flag in metrics: {rendered}"
     );
+}
+
+#[test]
+fn interact_pending_transaction_union_rtt_26_3_change_direction_and_vanilla_fps() {
+    use crate::anticheat::latency::TransactionEvent;
+    use crate::versions::p;
+
+    let cfg = enabled_cfg();
+    let base = Instant::now();
+
+    // 1. Pending BlockInteractionRange increase via transaction must allow extended reach
+    //    immediately (lenient union) before pong arrives, then enforce after pong.
+    let (mut ac, mut t) = ready_state(base, (0.5, 64.0, 0.5), (0.0, 0.0));
+    let tx1 = ac
+        .queue_transaction(
+            TransactionEvent::UpdateAttributes(vec![(AttributeKind::BlockInteractionRange, 7.0)]),
+            t,
+        )
+        .expect("tx1 queued");
+    // Distance to (8, 65, 0) is 7.5: allowed while tx1 is pending!
+    assert!(
+        ac.check_player_action(&cfg, dig_act(0, 8, 65, 0, 4), None, 20, t)
+            .is_none()
+    );
+    assert!(
+        ac.check_use_item_on(&cfg, use_on(0, 8, 65, 0, 4, 0.0, 0.5, 0.5), None, t)
+            .is_none()
+    );
+    // Acknowledge tx1 -> RTT = 300ms measured.
+    t += Duration::from_millis(300);
+    assert!(ac.on_transaction_pong(&cfg, tx1, t).is_none());
+    assert_eq!(ac.transaction_rtt_ms(), Some(300));
+
+    // Pending reduction back to 4.5 still allows 7.5 while in flight, then rejects after pong.
+    let tx2 = ac
+        .queue_transaction(
+            TransactionEvent::UpdateAttributes(vec![(AttributeKind::BlockInteractionRange, 4.5)]),
+            t,
+        )
+        .expect("tx2 queued");
+    assert!(
+        ac.check_player_action(&cfg, dig_act(0, 8, 65, 0, 4), None, 20, t)
+            .is_none()
+    );
+    t += Duration::from_millis(20);
+    assert!(ac.on_transaction_pong(&cfg, tx2, t).is_none());
+    let (v, drop) = ac
+        .check_player_action(&cfg, dig_act(0, 8, 65, 0, 4), None, 20, t)
+        .expect("after pong reduced range to 4.5, 7.5 must flag block_reach");
+    assert_eq!(v.check, "block_reach");
+    assert!(drop);
+
+    // 2. Respawn transaction resets block interaction attributes.
+    let tx_r = ac
+        .queue_transaction(
+            TransactionEvent::UpdateAttributes(vec![(AttributeKind::BlockInteractionRange, 8.0)]),
+            t,
+        )
+        .unwrap();
+    t += Duration::from_millis(20);
+    ac.on_transaction_pong(&cfg, tx_r, t);
+    assert_eq!(ac.block_reach_limit(), 8.5);
+    let tx_resp = ac
+        .queue_transaction(TransactionEvent::Respawn { gamemode: Some(0) }, t)
+        .unwrap();
+    t += Duration::from_millis(20);
+    ac.on_transaction_pong(&cfg, tx_resp, t);
+    assert_eq!(ac.block_reach_limit(), 5.0);
+
+    // 3. FastBreak uses measured transaction RTT (400ms -> 200ms jitter) even if keepalive ping is 20ms.
+    let world_obs = world_with_blocks_774(&[(3, 1, 5, STATE_OBSIDIAN_774)]);
+    let (mut ac_fb, mut t) = ready_state(base, (3.5, 64.0, 3.5), (0.0, 0.0));
+    let tx_rtt = ac_fb
+        .queue_transaction(
+            TransactionEvent::UpdateAttributes(vec![(AttributeKind::BlockBreakSpeed, 1.0)]),
+            t,
+        )
+        .unwrap();
+    t += Duration::from_millis(400);
+    ac_fb.on_transaction_pong(&cfg, tx_rtt, t);
+    assert_eq!(ac_fb.transaction_rtt_ms(), Some(400));
+    // Obsidian expected_ms = (31 - 1) * 50 = 1500ms; with 400ms RTT jitter = 200ms -> min = 1300ms.
+    // 1350ms passes (would have flagged under stale 20ms keepalive ping where min = 1450ms!).
+    for _ in 0..4 {
+        assert!(
+            ac_fb
+                .check_player_action(&cfg, dig_act(0, 3, 65, 5, 2), Some(&world_obs), 20, t)
+                .is_none()
+        );
+        t += Duration::from_millis(1350);
+        assert!(
+            ac_fb
+                .check_player_action(&cfg, dig_act(2, 3, 65, 5, 2), Some(&world_obs), 20, t)
+                .is_none()
+        );
+        t += Duration::from_millis(100);
+    }
+
+    // 4. 26.3 CHANGE_DESTROY_DIRECTION (status 1) preserves active dig timer & does not arm digging when idle.
+    let (mut ac_26, mut t) = ready_state(base, (3.5, 64.0, 3.5), (0.0, 0.0));
+    ac_26.on_player_action_for_protocol(1, p::V26_3);
+    assert!(
+        !ac_26.is_digging(),
+        "CHANGE_DESTROY_DIRECTION must not arm digging when not already digging"
+    );
+    // Start dig (status 0), then CHANGE_DESTROY_DIRECTION (status 1) mid-dig, then STOP (status 3) after 1600ms -> PASS.
+    ac_26.on_player_action_for_protocol(0, p::V26_3);
+    assert!(ac_26.is_digging());
+    assert!(
+        ac_26
+            .check_player_action_for_protocol(
+                &cfg,
+                dig_act(0, 3, 65, 5, 2),
+                p::V26_3,
+                Some(&world_obs),
+                20,
+                t
+            )
+            .is_none()
+    );
+    t += Duration::from_millis(800);
+    ac_26.on_player_action_for_protocol(1, p::V26_3);
+    assert!(ac_26.is_digging());
+    assert!(
+        ac_26
+            .check_player_action_for_protocol(
+                &cfg,
+                dig_act(1, 3, 65, 5, 4),
+                p::V26_3,
+                Some(&world_obs),
+                20,
+                t
+            )
+            .is_none()
+    );
+    t += Duration::from_millis(800);
+    ac_26.on_player_action_for_protocol(3, p::V26_3);
+    assert!(!ac_26.is_digging());
+    assert!(
+        ac_26
+            .check_player_action_for_protocol(
+                &cfg,
+                dig_act(3, 3, 65, 5, 4),
+                p::V26_3,
+                Some(&world_obs),
+                20,
+                t
+            )
+            .is_none()
+    );
+
+    // 5. WallInteract passes in 1x1 trapdoor crawl tunnel (solid stone ceiling at y+1) and when
+    //    instamining a tunnel before server block_change arrives (recently dug blocker).
+    let crawl_world = world_with_blocks_774(&[
+        (2, 1, 2, STATE_STONE_774), // ceiling at y=65 directly above player at (2.5, 64.0, 2.5)
+        (3, 1, 2, STATE_STONE_774), // ceiling above tunnel
+        (4, 0, 2, STATE_STONE_774), // target block at y=64 in 1x1 tunnel
+        (4, 1, 2, STATE_STONE_774), // ceiling above target
+    ]);
+    let (mut ac_crawl, mut t) = ready_state(base, (2.5, 64.0, 2.5), (-90.0, 0.0));
+    for _ in 0..5 {
+        assert!(
+            ac_crawl
+                .check_player_action(&cfg, dig_act(0, 4, 64, 2, 4), Some(&crawl_world), 20, t)
+                .is_none(),
+            "1x1 crawl tunnel mining must not flag wallinteract"
+        );
+        t += Duration::from_millis(200);
+    }
+
+    // Instamine tunnel race: dig (4, 65, 2) (bamboo/instant), then dig (5, 65, 2) behind solid stone (4, 65, 2)
+    // simulated via finish_digging on (4, 65, 2) before server block_change arrives.
+    let tunnel_world = world_with_blocks_774(&[
+        (4, 1, 2, STATE_STONE_774),
+        (5, 1, 2, STATE_STONE_774),
+        (4, 0, 2, STATE_STONE_774),
+        (4, 2, 2, STATE_STONE_774),
+        (4, 1, 1, STATE_STONE_774),
+        (4, 1, 3, STATE_STONE_774),
+    ]);
+    let (mut ac_tun, mut t) = ready_state(base, (2.5, 64.0, 2.5), (-90.0, 0.0));
+    for _ in 0..5 {
+        // Finish digging front block (4, 65, 2), then immediately start digging behind it (5, 65, 2).
+        let _ =
+            ac_tun.check_player_action(&cfg, dig_act(0, 4, 65, 2, 4), Some(&tunnel_world), 20, t);
+        t += Duration::from_millis(300);
+        let _ =
+            ac_tun.check_player_action(&cfg, dig_act(2, 4, 65, 2, 4), Some(&tunnel_world), 20, t);
+        t += Duration::from_millis(20);
+        assert!(
+            ac_tun
+                .check_player_action(&cfg, dig_act(0, 5, 65, 2, 4), Some(&tunnel_world), 20, t)
+                .is_none(),
+            "digging behind a just-broken block before block_change arrives must not flag wallinteract"
+        );
+        t += Duration::from_millis(200);
+    }
+
+    // 6. Scaffold must NOT flag vanilla Shift+S sneak-bridging with stationary mouse (constant cursor).
+    let (mut ac_sneak, mut t) = ready_state(base, (0.5, 64.0, 0.5), (0.0, 76.0));
+    ac_sneak.on_sneak(true);
+    let mut z_s = 0.5;
+    for i in 1..=12 {
+        for _ in 0..6 {
+            t += Duration::from_millis(50);
+            z_s += 0.13;
+            let mv = MovePacket {
+                pos: Some((0.5, 64.0, z_s)),
+                rot: Some((0.0, 76.0)),
+                on_ground: true,
+            };
+            ac_sneak.on_move_rotation(mv.rot);
+            let _ = ac_sneak.check_move(&cfg, mv, &MoveEnv::unknown(), t);
+        }
+        assert!(
+            ac_sneak
+                .check_use_item_on(&cfg, use_on(0, 0, 63, i, 3, 0.3712, 0.6481, 1.0), None, t)
+                .is_none(),
+            "vanilla stationary-mouse Shift+S bridging must not flag scaffold at block {i}"
+        );
+    }
 }

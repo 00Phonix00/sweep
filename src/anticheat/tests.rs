@@ -5850,3 +5850,275 @@ fn protocol_26_2_and_26_3_attributes_effects_and_packet_layouts() {
             .contains(&(0x7B, crate::packets::Layout::VarInt0))
     );
 }
+
+#[test]
+fn elytra_external_impulses_slot_tracking_vehicle_bubble_camel_and_mid_session_swallow() {
+    use crate::anticheat::latency::TransactionEvent;
+    use crate::anticheat::world::EnvFlags;
+
+    let base = Instant::now();
+    let cfg = AntiCheatConfig {
+        enabled: true,
+        elytra: true,
+        vehicle: true,
+        badpackets_slot: false,
+        ..Default::default()
+    };
+
+    // 1. Held slot is still tracked for elytra fireworks even when badpackets_slot is disabled.
+    let mut ac = AntiCheatState::new(base);
+    let mut t = base + Duration::from_secs(6);
+    assert!(ac.check_held_item_slot(&cfg, 3, t).is_none());
+    ac.on_cb_set_slot(0, 39, Some(1272), p::V26_2); // slot 39 = hotbar slot 3 -> firework rocket on 776
+    let tx_e = ac
+        .queue_transaction(
+            TransactionEvent::EntityMetadata(EntityMetadataFlags {
+                entity_id: 1,
+                shared_flags: Some(0x80),
+                living_flags: None,
+            }),
+            t,
+        )
+        .unwrap();
+    t += Duration::from_millis(50);
+    ac.on_transaction_pong(&cfg, tx_e, t);
+    ac.on_use_item(0, t); // main hand -> uses slot 3 which holds firework rocket!
+    assert!(
+        ac.check_move(
+            &cfg,
+            MovePacket {
+                pos: Some((0.0, 100.0, 0.0)),
+                rot: Some((0.0, -20.0)),
+                on_ground: false,
+            },
+            &MoveEnv::unknown(),
+            t,
+        )
+        .is_none()
+    );
+    t += Duration::from_millis(50);
+    // Climbing smoothly while firework boosted must pass (proves slot 3 was tracked despite badpackets_slot=false).
+    assert!(
+        ac.check_move(
+            &cfg,
+            MovePacket {
+                pos: Some((0.0, 101.2, 1.4)),
+                rot: Some((0.0, -20.0)),
+                on_ground: false,
+            },
+            &MoveEnv::unknown(),
+            t,
+        )
+        .is_none()
+    );
+
+    // 2. Elytra after riptide / knockback / explosion / teleport resets energy baseline cleanly.
+    let mut ac_e = AntiCheatState::new(base);
+    let mut t = base + Duration::from_secs(6);
+    let tx_g = ac_e
+        .queue_transaction(
+            TransactionEvent::EntityMetadata(EntityMetadataFlags {
+                entity_id: 1,
+                shared_flags: Some(0x80),
+                living_flags: None,
+            }),
+            t,
+        )
+        .unwrap();
+    t += Duration::from_millis(50);
+    ac_e.on_transaction_pong(&cfg, tx_g, t);
+    // Seed initial low-energy glide at y=100.
+    let mut pos = (0.0, 100.0, 0.0);
+    for _ in 0..3 {
+        assert!(
+            ac_e.check_move(
+                &cfg,
+                MovePacket {
+                    pos: Some(pos),
+                    rot: Some((0.0, 0.0)),
+                    on_ground: false,
+                },
+                &MoveEnv::unknown(),
+                t,
+            )
+            .is_none()
+        );
+        t += Duration::from_millis(50);
+        pos.1 -= 0.1;
+        pos.2 += 0.5;
+    }
+    // Wind-charge explosion while gliding launches player upward (+1.5/tick) without flagging.
+    let tx_exp = ac_e
+        .queue_transaction(
+            TransactionEvent::Explosion {
+                kx: 0.0,
+                ky: 1.5,
+                kz: 0.5,
+            },
+            t,
+        )
+        .unwrap();
+    t += Duration::from_millis(50);
+    ac_e.on_transaction_pong(&cfg, tx_exp, t);
+    pos.1 += 1.4;
+    pos.2 += 0.8;
+    assert!(
+        ac_e.check_move(
+            &cfg,
+            MovePacket {
+                pos: Some(pos),
+                rot: Some((0.0, -30.0)),
+                on_ground: false,
+            },
+            &MoveEnv::unknown(),
+            t,
+        )
+        .is_none(),
+        "explosion impulse while gliding must not flag elytra energy gain"
+    );
+
+    // 3. Boat popping off a soul-sand bubble column into open air for 15 ticks must not flag boat-fly.
+    let mut ac_b = AntiCheatState::new(base);
+    let mut t = base + Duration::from_secs(6);
+    ac_b.on_login(1, 0, t);
+    ac_b.on_entity_spawn(50, 9, 0.5, 64.0, 0.5, 764, t); // 764 boat type = 9
+    ac_b.on_set_passengers(50, &[1], t);
+    let mut y = 64.0;
+    let bubble_env = MoveEnv {
+        old: EnvFlags {
+            bubble_column: true,
+            ..Default::default()
+        },
+        new: EnvFlags {
+            bubble_column: true,
+            ..Default::default()
+        },
+        below: EnvFlags {
+            bubble_column: true,
+            ..Default::default()
+        },
+        solid_below: Some(false),
+        old_in_solid: false,
+        new_in_solid: false,
+        known: true,
+    };
+    let air_env = MoveEnv {
+        old: EnvFlags::default(),
+        new: EnvFlags::default(),
+        below: EnvFlags::default(),
+        solid_below: Some(false),
+        old_in_solid: false,
+        new_in_solid: false,
+        known: true,
+    };
+    assert!(
+        ac_b.check_vehicle_move(
+            &cfg,
+            VehicleMovePacket {
+                x: 0.5,
+                y,
+                z: 0.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                on_ground: Some(false),
+            },
+            &bubble_env,
+            764,
+            t,
+        )
+        .is_none()
+    );
+    // Boat pops upward out of bubble column for 15 ticks in air -> protected by bubble_grace_ticks.
+    for _ in 0..15 {
+        t += Duration::from_millis(50);
+        y += 0.08;
+        assert!(
+            ac_b.check_vehicle_move(
+                &cfg,
+                VehicleMovePacket {
+                    x: 0.5,
+                    y,
+                    z: 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    on_ground: Some(false),
+                },
+                &air_env,
+                764,
+                t,
+            )
+            .is_none(),
+            "boat popping off soul-sand bubble column must not false-flag boat-fly"
+        );
+    }
+
+    // 4. Camel standing on a solid ledge edge (0.80 blocks past block boundary) samples solid_below = Some(true).
+    let ids774 = crate::versions::ids(774).unwrap();
+    let chunk0 = crate::limbo::empty_chunk_packet(&ids774, 774, 0, 0, 24);
+    let mut w = super::world::World::new(774);
+    w.on_login(None, None);
+    w.on_chunk_data(&chunk0.data);
+    let packed_pos: i64 = (5i64 << 38) | (5i64 << 12) | 63i64; // packed (5, 63, 5)
+    let mut bc = Writer::new();
+    bc.bytes(&packed_pos.to_be_bytes()).varint(1); // stone
+    w.on_block_change(&bc.0);
+    let camel_env = MoveEnv::sample_vehicle(&w, None, (6.80, 64.0, 5.5));
+    assert!(camel_env.known);
+    assert_eq!(camel_env.solid_below, Some(true));
+
+    // 5. Mid-session proxy ping / setback swallow state helpers.
+    let mut ac_sw = AntiCheatState::new(base);
+    assert!(!ac_sw.has_sent_proxy_pings());
+    assert!(!ac_sw.has_pending_setbacks());
+    let tx = ac_sw
+        .queue_transaction(
+            TransactionEvent::Abilities {
+                flying_allowed: false,
+            },
+            base,
+        )
+        .unwrap();
+    assert!(ac_sw.has_sent_proxy_pings());
+    let sb_cfg = AntiCheatConfig {
+        enabled: true,
+        setback: true,
+        ..Default::default()
+    };
+    assert!(
+        ac_sw
+            .on_transaction_pong(&sb_cfg, tx, base + Duration::from_millis(20))
+            .is_none()
+    );
+    let t_sb = base + Duration::from_secs(6);
+    assert!(
+        ac_sw
+            .check_move(
+                &sb_cfg,
+                MovePacket {
+                    pos: Some((0.0, 64.0, 0.0)),
+                    rot: Some((0.0, 0.0)),
+                    on_ground: true,
+                },
+                &MoveEnv::unknown(),
+                t_sb,
+            )
+            .is_none()
+    );
+    let v = ac_sw
+        .check_move(
+            &sb_cfg,
+            MovePacket {
+                pos: Some((50.0, 64.0, 0.0)),
+                rot: Some((0.0, 0.0)),
+                on_ground: true,
+            },
+            &MoveEnv::unknown(),
+            t_sb + Duration::from_millis(50),
+        )
+        .expect("50-block teleport must flag clicktp with setback");
+    let sb = v.setback.expect("setback expected").teleport_id;
+    assert!(ac_sw.has_pending_setbacks());
+    assert!(!ac_sw.try_absorb_setback_confirm(sb + 1));
+    assert!(ac_sw.try_absorb_setback_confirm(sb));
+    assert!(!ac_sw.has_pending_setbacks());
+}

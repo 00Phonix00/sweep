@@ -329,7 +329,7 @@ pub fn look_packets(npc: &Npc, protocol: i32, yaw: f32, pitch: f32) -> Vec<Packe
     };
 
     vec![
-        entity_rotation_packet(npc.entity_id, yaw, pitch, &ids),
+        entity_rotation_packet(npc.entity_id, yaw, pitch, protocol, &ids),
         head_rotation_packet(npc.entity_id, yaw, &ids),
     ]
 }
@@ -548,12 +548,25 @@ fn head_rotation_packet(entity_id: i32, yaw: f32, ids: &Ids) -> Packet {
     w.packet(ids.play_cb_head_rotation)
 }
 
-fn entity_rotation_packet(entity_id: i32, yaw: f32, pitch: f32, ids: &Ids) -> Packet {
+fn entity_rotation_packet(
+    entity_id: i32,
+    yaw: f32,
+    pitch: f32,
+    protocol: i32,
+    ids: &Ids,
+) -> Packet {
     let mut w = Writer::new();
     w.varint(entity_id);
-    w.0.push(angle_byte(yaw) as u8);
-    w.0.push(angle_byte(pitch) as u8);
-    w.bool(true);
+    if protocol >= p::V26_3 {
+        // 26.3+ ClientboundMoveEntityPacket$Rot writes onGround before yRot and xRot.
+        w.bool(true);
+        w.0.push(angle_byte(yaw) as u8);
+        w.0.push(angle_byte(pitch) as u8);
+    } else {
+        w.0.push(angle_byte(yaw) as u8);
+        w.0.push(angle_byte(pitch) as u8);
+        w.bool(true);
+    }
     w.packet(ids.play_cb_entity_rotation)
 }
 

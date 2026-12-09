@@ -6925,6 +6925,7 @@ impl Session<'_> {
         self.clear_pos();
         self.anticheat.on_reset(Instant::now());
         self.ac_world.clear();
+        self.vanish_view.on_world_reset(true);
         self.last_right_click = None;
         self.clear_gui_on_switch(true).await?;
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
@@ -7010,6 +7011,7 @@ impl Session<'_> {
         self.clear_pos();
         self.anticheat.on_reset(Instant::now());
         self.ac_world.on_config_start();
+        self.vanish_view.on_world_reset(true);
         self.spawned_npcs.clear();
         self.last_right_click = None;
         self.config_hash = Sha256::new();
@@ -7218,7 +7220,12 @@ impl Session<'_> {
                 }
                 Ok(Flow::Continue)
             }
-            Control::TabGlobal(entries) => {
+            Control::TabGlobal(mut entries) => {
+                if self.proxy.vanish.has_online_vanished() && !self.can_see_vanished() {
+                    let me = self.player.profile.uuid;
+                    entries
+                        .retain(|e| e.uuid == me || !self.proxy.vanish.is_online_vanished(e.uuid));
+                }
                 if self.state == State::Play {
                     for pkt in self.view.set_global(&entries) {
                         self.send_client(&pkt).await?;
@@ -7527,6 +7534,7 @@ impl Session<'_> {
                 profile,
             } => {
                 if self.state == State::Play
+                    && self.in_limbo.is_none()
                     && uuid != self.player.profile.uuid
                     && !self.can_see_vanished()
                 {
@@ -7718,12 +7726,20 @@ impl Session<'_> {
                 self.send_client(&pkt).await?;
             }
         }
-        if let Some(entries) = pending.global {
+        let hide_vanished = self.proxy.vanish.has_online_vanished() && !self.can_see_vanished();
+        let me = self.player.profile.uuid;
+        if let Some(mut entries) = pending.global {
+            if hide_vanished {
+                entries.retain(|e| e.uuid == me || !self.proxy.vanish.is_online_vanished(e.uuid));
+            }
             for pkt in self.view.set_global(&entries) {
                 self.send_client(&pkt).await?;
             }
         }
         for (uuid, look) in pending.looks {
+            if hide_vanished && uuid != me && self.proxy.vanish.is_online_vanished(uuid) {
+                continue;
+            }
             for pkt in self.view.look_changed(uuid, &look) {
                 self.send_client(&pkt).await?;
             }
@@ -8174,31 +8190,28 @@ impl Session<'_> {
             return Ok(AntiCheatAction::Allow);
         }
         if p.id == ids.play_sb_player_action {
-            if let Some(mut act) = anticheat::interact::parse_sb_player_action(&p.data) {
-                // 26.3 inserted CHANGE_DESTROY_DIRECTION at ordinal 1: it continues the current
-                // dig, so it only marks digging and never restarts the fastbreak timer.
-                let change_direction = self.player.protocol >= p::V26_3 && act.status == 1;
-                act.status =
-                    anticheat::normalize_player_action_status(act.status, self.player.protocol);
-                self.anticheat.on_player_action(act.status);
-                if !change_direction {
-                    let cfg = self.proxy.cfg();
-                    let ping_ms = match self.ping.load(Ordering::Relaxed) {
-                        u32::MAX => 100,
-                        ms => ms,
-                    };
-                    let world = self.ac_world_tracking_active().then_some(&self.ac_world);
-                    if let Some((v, drop)) =
-                        self.anticheat
-                            .check_player_action(&cfg.anticheat, act, world, ping_ms, now)
-                    {
-                        return self.handle_anticheat_violation(v, drop).await;
-                    }
+            if let Some(act) = anticheat::interact::parse_sb_player_action(&p.data) {
+                self.anticheat
+                    .on_player_action_for_protocol(act.status, self.player.protocol);
+                let cfg = self.proxy.cfg();
+                let ping_ms = match self.ping.load(Ordering::Relaxed) {
+                    u32::MAX => 100,
+                    ms => ms,
+                };
+                let world = self.ac_world_tracking_active().then_some(&self.ac_world);
+                if let Some((v, drop)) = self.anticheat.check_player_action_for_protocol(
+                    &cfg.anticheat,
+                    act,
+                    self.player.protocol,
+                    world,
+                    ping_ms,
+                    now,
+                ) {
+                    return self.handle_anticheat_violation(v, drop).await;
                 }
-            } else if let Some(status) =
-                anticheat::parse_sb_player_action_dig_status(&p.data, self.player.protocol)
-            {
-                self.anticheat.on_player_action(status);
+            } else if let Ok(raw_status) = p.reader().varint() {
+                self.anticheat
+                    .on_player_action_for_protocol(raw_status, self.player.protocol);
             }
             return Ok(AntiCheatAction::Allow);
         }
@@ -8551,6 +8564,11 @@ impl Session<'_> {
         {
             return true;
         }
+        if (id == ids.play_sb_pong && self.anticheat.has_sent_proxy_pings())
+            || (id == ids.play_sb_teleport_confirm && self.anticheat.has_pending_setbacks())
+        {
+            return true;
+        }
         if !self.entity_map.is_identity()
             && self.play.as_ref().is_some_and(|t| t.sb.get(id).is_some())
         {
@@ -8641,6 +8659,30 @@ impl Session<'_> {
                         AntiCheatAction::Drop => return Ok(Flow::Continue),
                         AntiCheatAction::Disconnect => return Ok(Flow::Stop),
                     }
+                } else if !self.awaiting_login {
+                    // If anticheat was disabled via /reload or the player gained the bypass
+                    // permission mid-session, still swallow any proxy-injected pong or setback
+                    // teleport confirm so synthetic proxy IDs are never forwarded to the backend.
+                    if p.id == ids.play_sb_pong
+                        && self.anticheat.has_sent_proxy_pings()
+                        && let Some(pong_id) = anticheat::parse_sb_pong(&p.data)
+                        && anticheat::latency::is_proxy_transaction_id(pong_id)
+                    {
+                        let cfg = self.proxy.cfg();
+                        let _ = self.anticheat.on_transaction_pong(
+                            &cfg.anticheat,
+                            pong_id,
+                            Instant::now(),
+                        );
+                        return Ok(Flow::Continue);
+                    }
+                    if p.id == ids.play_sb_teleport_confirm
+                        && self.anticheat.has_pending_setbacks()
+                        && let Some(tid) = anticheat::parse_sb_teleport_confirm(&p.data)
+                        && self.anticheat.try_absorb_setback_confirm(tid)
+                    {
+                        return Ok(Flow::Continue);
+                    }
                 }
                 if p.id == ids.play_sb_move_pos || p.id == ids.play_sb_move_pos_rot {
                     self.record_player_move(&p).await?;
@@ -8667,6 +8709,7 @@ impl Session<'_> {
                     self.clear_pos();
                     self.anticheat.on_reset(Instant::now());
                     self.ac_world.on_config_start();
+                    self.vanish_view.on_world_reset(true);
                     self.last_right_click = None;
                     // The client left play: it closes its screens itself.
                     self.clear_gui_on_switch(false).await?;
@@ -8770,6 +8813,7 @@ impl Session<'_> {
                     self.clear_pos();
                     self.anticheat.on_reset(Instant::now());
                     self.ac_world.on_config_start();
+                    self.vanish_view.on_world_reset(true);
                     self.last_right_click = None;
                     if let Some((host, port)) = self.pending_transfer.take() {
                         if let Some(id) = self.ids.cfg_cb_transfer {
@@ -9105,7 +9149,13 @@ impl Session<'_> {
                         self.flush_pending_effects().await?;
                         return Ok(Flow::Continue);
                     }
-                    BackendPlay::Dropped => return Ok(Flow::Continue),
+                    BackendPlay::Dropped => {
+                        if let Some(tx_id) = pending_ac_ping {
+                            let ping = anticheat::encode_cb_ping(self.ids.play_cb_ping, tx_id);
+                            self.send_client(&ping).await?;
+                        }
+                        return Ok(Flow::Continue);
+                    }
                     BackendPlay::Continue => {}
                 }
                 if p.id == self.ids.play_cb_open_screen {
@@ -9141,17 +9191,31 @@ impl Session<'_> {
                     .filter_backend(&p, &|uuid| self.proxy.looks.get(uuid))
                 {
                     tab::Filter::Pass => {}
-                    tab::Filter::Drop => return Ok(Flow::Continue),
+                    tab::Filter::Drop => {
+                        if let Some(tx_id) = pending_ac_ping {
+                            let ping = anticheat::encode_cb_ping(self.ids.play_cb_ping, tx_id);
+                            self.send_client(&ping).await?;
+                        }
+                        return Ok(Flow::Continue);
+                    }
                     tab::Filter::Then(extra) => {
                         self.send_client(&p).await?;
                         for pkt in extra {
                             self.send_client(&pkt).await?;
+                        }
+                        if let Some(tx_id) = pending_ac_ping {
+                            let ping = anticheat::encode_cb_ping(self.ids.play_cb_ping, tx_id);
+                            self.send_client(&ping).await?;
                         }
                         return Ok(Flow::Continue);
                     }
                     tab::Filter::Replace(pkts) => {
                         for pkt in pkts {
                             self.send_client(&pkt).await?;
+                        }
+                        if let Some(tx_id) = pending_ac_ping {
+                            let ping = anticheat::encode_cb_ping(self.ids.play_cb_ping, tx_id);
+                            self.send_client(&ping).await?;
                         }
                         return Ok(Flow::Continue);
                     }
@@ -9592,17 +9656,10 @@ impl Session<'_> {
         p: &mut Packet,
         layout: Option<packets::Layout>,
     ) -> bool {
-        let player_entity_type = npc::entity_data(self.player.protocol).map(|d| d.player_type);
         if !self.vanish_filter_active() || self.can_see_vanished() {
             if p.id == self.ids.play_cb_spawn_entity {
                 let view = &self.view;
-                self.vanish_view.observe_visible_spawn(p, |u| {
-                    view.knows(u)
-                        || player_entity_type.is_some_and(|pt| {
-                            vanish::parse_spawn_entity(&p.data, self.player.protocol)
-                                .is_some_and(|e| e.entity_type == pt)
-                        })
-                });
+                self.vanish_view.observe_visible_spawn(p, |u| view.knows(u));
             } else if p.id == self.ids.play_cb_remove_entities {
                 self.vanish_view.observe_visible_destroy(p);
             }
@@ -9610,19 +9667,12 @@ impl Session<'_> {
         }
         let vanish_store = &self.proxy.vanish;
         let view = &self.view;
-        let protocol = self.player.protocol;
         match self.vanish_view.filter_backend(
             p,
             layout,
             &|u| vanish_store.is_online_vanished(u),
             &|n| vanish_store.is_online_vanished_name(n),
-            &|u| {
-                view.knows(u)
-                    || player_entity_type.is_some_and(|pt| {
-                        vanish::parse_spawn_entity(&p.data, protocol)
-                            .is_some_and(|e| e.entity_type == pt)
-                    })
-            },
+            &|u| view.knows(u),
         ) {
             vanish::VanishFilter::Pass => false,
             vanish::VanishFilter::Drop => true,

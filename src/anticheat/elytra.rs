@@ -109,6 +109,7 @@ pub(crate) struct ElytraState {
     offhand_firework: Option<bool>,
     last_horiz: f64,
     last_dy: f64,
+    impulse_grace_ticks: u8,
 }
 
 impl ElytraState {
@@ -124,6 +125,7 @@ impl ElytraState {
             offhand_firework: None,
             last_horiz: 0.0,
             last_dy: 0.0,
+            impulse_grace_ticks: 0,
         }
     }
 
@@ -138,6 +140,7 @@ impl ElytraState {
         self.offhand_firework = None;
         self.last_horiz = 0.0;
         self.last_dy = 0.0;
+        self.impulse_grace_ticks = 0;
     }
 
     pub(crate) fn clear_inventory_cache(&mut self) {
@@ -173,6 +176,7 @@ impl ElytraState {
         self.glide_ticks = 0;
         self.physics_buffer = 0.0;
         self.max_energy = None;
+        self.impulse_grace_ticks = 0;
         if let Some(used_at) = self.recent_use_item_at
             && now.saturating_duration_since(used_at) <= PRE_GLIDE_USE_ITEM_WINDOW
         {
@@ -186,12 +190,29 @@ impl ElytraState {
         self.physics_buffer = 0.0;
         self.max_energy = None;
         self.firework_boost_until = None;
+        self.impulse_grace_ticks = 0;
     }
 
     pub(crate) fn on_setback(&mut self) {
         self.prev_vel = None;
         self.physics_buffer = 0.0;
         self.max_energy = None;
+    }
+
+    /// Records an external knockback/explosion impulse while gliding, resetting the energy
+    /// baseline and granting brief grace while the impulse accelerates the player.
+    pub(crate) fn on_external_impulse(&mut self) {
+        self.on_setback();
+        self.impulse_grace_ticks = 4;
+    }
+
+    pub(crate) fn consume_impulse_grace(&mut self) -> bool {
+        if self.impulse_grace_ticks > 0 {
+            self.impulse_grace_ticks -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn last_horiz(&self) -> f64 {
@@ -282,6 +303,7 @@ impl AntiCheatState {
         gravity: f64,
         vertical_effect_exempt: bool,
         medium_exempt: bool,
+        external_exempt: bool,
         env: &MoveEnv,
         now: Instant,
     ) -> Option<Violation> {
@@ -292,6 +314,7 @@ impl AntiCheatState {
             || self.is_exempt("elytra", now)
             || vertical_effect_exempt
             || medium_exempt
+            || external_exempt
             || gravity < 0.01
             || (env.known && (env.new.water || env.new.lava || env.new.bubble_column))
         {

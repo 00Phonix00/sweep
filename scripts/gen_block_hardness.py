@@ -2,14 +2,15 @@
 """Generate compact run-length encoded block hardness tables for Sweep's anticheat.
 
 Reads PrismarineJS `minecraft-data` `blocks-*.json` (and matching `items-*.json`
-when present to check whether golden tools can harvest a block) and produces
-`src/anticheat/hardness.rs` with a shared profile table and deduplicated per-protocol
-RLE state-ID tables.
+when present to check whether golden tools can harvest a block) or Mojang server
+jar extracts (`{"format": "mojang-jar", "blocks": [...], "tags": {...}}`), and
+produces `src/anticheat/hardness.rs` with a shared profile table and deduplicated
+per-protocol RLE state-ID tables.
 
 Usage:
   python3 scripts/gen_block_hardness.py \\
       --out src/anticheat/hardness.rs \\
-      764=/path/to/blocks-1.20.2.json ... 775=/path/to/blocks-26.1.json
+      764=/path/to/blocks-1.20.2.json ... 777=/path/to/blocks-26.3-jar.json
 """
 
 from __future__ import annotations
@@ -98,16 +99,77 @@ def classify_block(entry: dict, items_by_id: dict[str, str]) -> tuple[int, int]:
     return (h_centi, TOOL_GOLD)
 
 
+def classify_mojang_jar_block(entry: dict, tags: dict[str, set[str]]) -> tuple[int, int]:
+    """Return `(hardness_centi, tool_category)` for a Mojang jar-extracted block entry."""
+    name = str(entry["name"]).removeprefix("minecraft:")
+    hardness = float(entry["destroyTime"])
+    if hardness < 0.0:
+        return (-100, TOOL_UNBREAKABLE)
+    h_centi = int(round(hardness * 100.0))
+    if h_centi == 0:
+        return (0, TOOL_NONE)
+
+    if name in tags.get("sword_instantly_mines", set()) or name in SWORD_INSTANT_BLOCKS:
+        return (h_centi, TOOL_SWORD_INSTANT)
+    if (
+        name == "cobweb"
+        or name in tags.get("shears_extreme_breaking_speed", set())
+        or name in tags.get("leaves", set())
+    ):
+        return (h_centi, TOOL_SHEARS_15)
+    if (
+        name in tags.get("shears_major_breaking_speed", set())
+        or name in tags.get("shears_minor_breaking_speed", set())
+        or name in tags.get("wool", set())
+        or name in ("vine", "glow_lichen")
+    ):
+        return (h_centi, TOOL_SHEARS_5)
+
+    mineable = (
+        name in tags.get("mineable/pickaxe", set())
+        or name in tags.get("mineable/axe", set())
+        or name in tags.get("mineable/shovel", set())
+        or name in tags.get("mineable/hoe", set())
+    )
+    if mineable:
+        req = bool(entry.get("requiresCorrectToolForDrops", False))
+        needs_higher = (
+            name in tags.get("needs_stone_tool", set())
+            or name in tags.get("needs_iron_tool", set())
+            or name in tags.get("needs_diamond_tool", set())
+        )
+        if req and needs_higher:
+            return (h_centi, TOOL_NETHERITE)
+        return (h_centi, TOOL_GOLD)
+    if name in tags.get("sword_efficient", set()):
+        return (h_centi, TOOL_GOLD)
+    return (h_centi, TOOL_NONE)
+
+
 def load_state_profiles(path: Path) -> list[tuple[int, int]]:
     with path.open("r", encoding="utf-8") as f:
         raw = json.load(f)
+
+    unknown = (-32768, TOOL_UNKNOWN)
+    if isinstance(raw, dict) and raw.get("format") == "mojang-jar":
+        blocks = raw["blocks"]
+        tags = {k: set(v) for k, v in raw.get("tags", {}).items()}
+        max_sid = max(int(b["maxStateId"]) for b in blocks)
+        profiles: list[tuple[int, int]] = [unknown] * (max_sid + 1)
+        for entry in blocks:
+            prof = classify_mojang_jar_block(entry, tags)
+            min_id = int(entry["minStateId"])
+            max_id = int(entry["maxStateId"])
+            for sid in range(min_id, max_id + 1):
+                profiles[sid] = prof
+        return profiles
+
     if not isinstance(raw, list):
-        raise ValueError(f"Expected minecraft-data blocks list in {path}")
+        raise ValueError(f"Expected minecraft-data blocks list or mojang-jar dict in {path}")
 
     items_by_id = load_items_for_blocks(path)
     max_sid = max(int(b["maxStateId"]) for b in raw)
-    unknown = (-32768, TOOL_UNKNOWN)
-    profiles: list[tuple[int, int]] = [unknown] * (max_sid + 1)
+    profiles = [unknown] * (max_sid + 1)
 
     for entry in raw:
         prof = classify_block(entry, items_by_id)
@@ -138,7 +200,7 @@ def format_rust(
         "// To regenerate or add protocol versions, run:",
         "//   python3 scripts/gen_block_hardness.py \\",
         "//       --out src/anticheat/hardness.rs \\",
-        "//       764=blocks-1.20.2.json ... 775=blocks-26.1.json",
+        "//       764=blocks-1.20.2.json ... 777=blocks-26.3-jar.json",
         "",
         "/// Tool category determining the fastest legitimate mining speed for a block.",
         "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]",

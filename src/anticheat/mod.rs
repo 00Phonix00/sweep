@@ -16,6 +16,8 @@ mod blocks;
 mod combat;
 pub mod elytra;
 pub mod entities;
+pub mod hardness;
+pub mod interact;
 pub mod latency;
 mod movement;
 pub mod packets;
@@ -74,6 +76,8 @@ const PHASE_BUFFER_WINDOW: Duration = Duration::from_secs(2);
 pub mod effect_id {
     pub const SPEED: i32 = 0;
     pub const SLOWNESS: i32 = 1;
+    pub const HASTE: i32 = 2;
+    pub const MINING_FATIGUE: i32 = 3;
     pub const JUMP_BOOST: i32 = 7;
     pub const LEVITATION: i32 = 24;
     pub const SLOW_FALLING: i32 = 27;
@@ -86,7 +90,7 @@ pub const SETBACK_TELEPORT_ID_BASE: i32 = 0x4000_0000;
 /// Canonical list of known anti-cheat check names (used for config override validation,
 /// `/ac checks`, `/ac exempt`, `/ac reset`, and plugin ops).
 /// Checks that only alert by default (see [`AntiCheatConfig::check_punish_vl`]).
-pub const ALERT_ONLY_CHECKS: &[&str] = &["aim"];
+pub const ALERT_ONLY_CHECKS: &[&str] = &["aim", "scaffold"];
 
 pub const KNOWN_CHECKS: &[&str] = &[
     "bad_packets",
@@ -114,6 +118,12 @@ pub const KNOWN_CHECKS: &[&str] = &[
     "invalid_interact",
     "elytra",
     "vehicle",
+    "fastbreak",
+    "nuker",
+    "block_reach",
+    "wallinteract",
+    "fastplace",
+    "scaffold",
 ];
 
 /// Returns `true` if `name` is in [`KNOWN_CHECKS`].
@@ -223,6 +233,18 @@ pub struct AntiCheatConfig {
     pub elytra: bool,
     /// Detect boat/mount speed hacks and boat/mount fly.
     pub vehicle: bool,
+    /// Detect breaking non-instant blocks faster than the fastest legitimate vanilla tool/Haste bound, or finishing without starting.
+    pub fastbreak: bool,
+    /// Detect breaking more than 2 distinct block positions within 50ms or breaking blocks past ~6 blocks.
+    pub nuker: bool,
+    /// Detect digging or interacting with blocks beyond vanilla block interaction reach.
+    pub block_reach: bool,
+    /// Detect digging or interacting with blocks occluded by a full solid block.
+    pub wallinteract: bool,
+    /// Detect sustained `use_item_on` rates above 10/s for 2 seconds.
+    pub fastplace: bool,
+    /// Detect scaffold-bridging heuristics (alert-only by default).
+    pub scaffold: bool,
     /// Proxy console commands executed when a check's VL reaches its `punish_vl`.
     /// Supports `<player>`, `<uuid>`, `<check>`, `<vl>`, `<server>`.
     /// When empty and `action = "kick"`, uses the built-in kick behaviour.
@@ -282,6 +304,12 @@ impl Default for AntiCheatConfig {
             multi_interact: true,
             elytra: true,
             vehicle: true,
+            fastbreak: true,
+            nuker: true,
+            block_reach: true,
+            wallinteract: true,
+            fastplace: true,
+            scaffold: true,
             punish_commands: Vec::new(),
             punish_cooldown_secs: 30,
             alert_cooldown_ms: 1000,
@@ -412,6 +440,12 @@ impl AntiCheatConfig {
             "invalid_interact" => Some(self.invalid_interact),
             "elytra" => Some(self.elytra),
             "vehicle" => Some(self.vehicle),
+            "fastbreak" => Some(self.fastbreak),
+            "nuker" => Some(self.nuker),
+            "block_reach" => Some(self.block_reach),
+            "wallinteract" => Some(self.wallinteract),
+            "fastplace" => Some(self.fastplace),
+            "scaffold" => Some(self.scaffold),
             _ => None,
         }
     }
@@ -726,6 +760,9 @@ pub struct AntiCheatState {
     attr_movement_efficiency: f64,
     attr_water_movement_efficiency: f64,
     attr_entity_interaction_range: f64,
+    attr_block_interaction_range: Option<f64>,
+    attr_block_break_speed: f64,
+    attr_mining_efficiency: f64,
     elytra_gliding: bool,
     elytra_grace_until: Option<Instant>,
     riptide_active: bool,
@@ -755,6 +792,7 @@ pub struct AntiCheatState {
     kb_horiz: f64,
     kb_vy: f64,
     kb_ticks: u8,
+    interact: interact::InteractState,
     check_vls: HashMap<&'static str, CheckVl>,
     last_tick: Instant,
     last_punish_at: Option<Instant>,
@@ -823,6 +861,9 @@ impl AntiCheatState {
             attr_movement_efficiency: 0.0,
             attr_water_movement_efficiency: 0.0,
             attr_entity_interaction_range: DEFAULT_ENTITY_INTERACTION_RANGE,
+            attr_block_interaction_range: None,
+            attr_block_break_speed: 1.0,
+            attr_mining_efficiency: 0.0,
             elytra_gliding: false,
             elytra_grace_until: None,
             riptide_active: false,
@@ -852,6 +893,7 @@ impl AntiCheatState {
             kb_horiz: 0.0,
             kb_vy: 0.0,
             kb_ticks: 0,
+            interact: interact::InteractState::new(),
             check_vls: HashMap::new(),
             last_tick: now,
             last_punish_at: None,
@@ -1054,6 +1096,9 @@ impl AntiCheatState {
         self.attr_movement_efficiency = 0.0;
         self.attr_water_movement_efficiency = 0.0;
         self.attr_entity_interaction_range = DEFAULT_ENTITY_INTERACTION_RANGE;
+        self.attr_block_interaction_range = None;
+        self.attr_block_break_speed = 1.0;
+        self.attr_mining_efficiency = 0.0;
         self.elytra_gliding = false;
         self.elytra_grace_until = None;
         self.riptide_active = false;
@@ -1083,6 +1128,7 @@ impl AntiCheatState {
         self.kb_horiz = 0.0;
         self.kb_vy = 0.0;
         self.kb_ticks = 0;
+        self.interact.reset();
         self.grant_grace(now, JOIN_GRACE);
     }
 
@@ -1877,6 +1923,15 @@ impl AntiCheatState {
             match kind {
                 AttributeKind::EntityInteractionRange => {
                     self.attr_entity_interaction_range = val.clamp(0.0, 64.0);
+                }
+                AttributeKind::BlockInteractionRange => {
+                    self.attr_block_interaction_range = Some(val.clamp(0.0, 64.0));
+                }
+                AttributeKind::BlockBreakSpeed => {
+                    self.attr_block_break_speed = val.clamp(0.0, 1024.0);
+                }
+                AttributeKind::MiningEfficiency => {
+                    self.attr_mining_efficiency = val.clamp(0.0, 1024.0);
                 }
                 AttributeKind::MovementSpeed => self.attr_movement_speed = val.max(0.0),
                 AttributeKind::JumpStrength => self.attr_jump_strength = val.max(0.0),

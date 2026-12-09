@@ -377,8 +377,11 @@ impl TransactionTracker {
                                         .map_or(clamped, |prev| prev.max(clamped)),
                                 );
                             }
-                            AttributeKind::SafeFallDistance | AttributeKind::MovementEfficiency => {
-                            }
+                            AttributeKind::SafeFallDistance
+                            | AttributeKind::MovementEfficiency
+                            | AttributeKind::BlockInteractionRange
+                            | AttributeKind::BlockBreakSpeed
+                            | AttributeKind::MiningEfficiency => {}
                         }
                     }
                 }

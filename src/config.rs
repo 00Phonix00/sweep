@@ -323,6 +323,12 @@ noswing = true
 multi_interact = true
 elytra = true
 vehicle = true
+fastbreak = true
+nuker = true
+block_reach = true
+wallinteract = true
+fastplace = true
+scaffold = true
 # Optional per-check overrides:
 # [anticheat.checks.speed]
 # vl_alert = 2

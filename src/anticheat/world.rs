@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
 use super::blocks::{self, BlockTable};
+use super::hardness::{self, BlockHardness, HardnessTable, ToolCategory, UNKNOWN_PROFILE};
 use crate::protocol::Reader;
 use crate::seamless::Dimension;
 use crate::versions::p;
@@ -274,18 +275,42 @@ impl Default for DimensionBounds {
     }
 }
 
+/// Result of a full-solid voxel raycast through the tracked block world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaycastHit {
+    /// No full-solid (`BlockClass::is_solid_full`) block lies strictly between start and target.
+    Clear,
+    /// A full-solid block at `(x, y, z)` obstructs the ray strictly before target.
+    Blocked(i32, i32, i32),
+    /// World tracking unavailable, coordinates invalid, or an unloaded/`UNKNOWN` cell was crossed.
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    class: BlockClass,
+    hardness_idx: u8,
+}
+
+impl Cell {
+    const UNKNOWN: Self = Self {
+        class: BlockClass::UNKNOWN,
+        hardness_idx: UNKNOWN_PROFILE,
+    };
+}
+
 #[derive(Debug, Clone)]
 enum Section {
-    /// All 4096 blocks share a single `BlockClass` (zero heap allocation).
-    Uniform(BlockClass),
-    /// Up to 16 distinct `BlockClass`es packed as 4-bit nibbles (2 KiB).
+    /// All 4096 blocks share a single `(BlockClass, hardness_idx)` cell (zero heap allocation).
+    Uniform(Cell),
+    /// Up to 16 distinct cells packed as 4-bit nibbles (2 KiB).
     Packed4 {
-        palette: Vec<BlockClass>,
+        palette: Vec<Cell>,
         data: Box<[u8; 2048]>,
     },
-    /// Up to 256 distinct `BlockClass`es stored as 1 byte per block (4 KiB).
+    /// Up to 256 distinct cells stored as 1 byte per block (4 KiB).
     Packed8 {
-        palette: Vec<BlockClass>,
+        palette: Vec<Cell>,
         data: Box<[u8; 4096]>,
     },
 }
@@ -297,7 +322,7 @@ impl Section {
     }
 
     #[inline]
-    fn get(&self, lx: usize, ly: usize, lz: usize) -> BlockClass {
+    fn get(&self, lx: usize, ly: usize, lz: usize) -> Cell {
         let idx = Self::block_index(lx, ly, lz);
         match self {
             Self::Uniform(c) => *c,
@@ -308,38 +333,38 @@ impl Section {
                 } else {
                     byte >> 4
                 } as usize;
-                palette.get(pi).copied().unwrap_or(BlockClass::UNKNOWN)
+                palette.get(pi).copied().unwrap_or(Cell::UNKNOWN)
             }
             Self::Packed8 { palette, data } => palette
                 .get(data[idx] as usize)
                 .copied()
-                .unwrap_or(BlockClass::UNKNOWN),
+                .unwrap_or(Cell::UNKNOWN),
         }
     }
 
-    fn set(&mut self, lx: usize, ly: usize, lz: usize, class: BlockClass) {
+    fn set(&mut self, lx: usize, ly: usize, lz: usize, cell: Cell) {
         let idx = Self::block_index(lx, ly, lz);
         match self {
             Self::Uniform(old) => {
-                if *old == class {
+                if *old == cell {
                     return;
                 }
                 let old_val = *old;
                 let mut data = Box::new([0u8; 2048]);
                 write_nibble(&mut data, idx, 1);
                 *self = Self::Packed4 {
-                    palette: vec![old_val, class],
+                    palette: vec![old_val, cell],
                     data,
                 };
             }
             Self::Packed4 { palette, data } => {
-                if let Some(pi) = palette.iter().position(|&c| c == class) {
+                if let Some(pi) = palette.iter().position(|&c| c == cell) {
                     write_nibble(data, idx, pi as u8);
                     return;
                 }
                 if palette.len() < 16 {
                     let pi = palette.len() as u8;
-                    palette.push(class);
+                    palette.push(cell);
                     write_nibble(data, idx, pi);
                     return;
                 }
@@ -351,7 +376,7 @@ impl Section {
                     wide[i * 2 + 1] = b >> 4;
                 }
                 let pi = palette.len() as u8;
-                palette.push(class);
+                palette.push(cell);
                 wide[idx] = pi;
                 let moved_palette = std::mem::take(palette);
                 *self = Self::Packed8 {
@@ -360,15 +385,15 @@ impl Section {
                 };
             }
             Self::Packed8 { palette, data } => {
-                if let Some(pi) = palette.iter().position(|&c| c == class) {
+                if let Some(pi) = palette.iter().position(|&c| c == cell) {
                     data[idx] = pi as u8;
                 } else if palette.len() < 256 {
                     let pi = palette.len() as u8;
-                    palette.push(class);
+                    palette.push(cell);
                     data[idx] = pi;
                 } else {
-                    // Unreachable for valid Minecraft classes; fall back cleanly to UNKNOWN.
-                    if let Some(ui) = palette.iter().position(|&c| c == BlockClass::UNKNOWN) {
+                    // Unreachable for valid Minecraft cells; fall back cleanly to UNKNOWN.
+                    if let Some(ui) = palette.iter().position(|&c| c == Cell::UNKNOWN) {
                         data[idx] = ui as u8;
                     }
                 }
@@ -396,6 +421,7 @@ struct ChunkColumn {
 pub struct World {
     protocol: i32,
     table: Option<&'static BlockTable>,
+    hardness_table: Option<&'static HardnessTable>,
     dimension_bounds: HashMap<Vec<u8>, DimensionBounds>,
     bounds: DimensionBounds,
     view_distance: i32,
@@ -409,13 +435,31 @@ impl World {
     /// If `protocol` has no generated block table, tracking is inactive and all
     /// queries report unknown (`None` / `EnvFlags::unknown = true`).
     pub fn new(protocol: i32) -> Self {
-        Self::with_table(protocol, blocks::table_for_protocol(protocol))
+        Self::with_tables(
+            protocol,
+            blocks::table_for_protocol(protocol),
+            hardness::table_for_protocol(protocol),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_table(protocol: i32, table: Option<&'static BlockTable>) -> Self {
+        Self::with_tables(
+            protocol,
+            table,
+            table.and_then(|_| hardness::table_for_protocol(protocol)),
+        )
+    }
+
+    pub(crate) fn with_tables(
+        protocol: i32,
+        table: Option<&'static BlockTable>,
+        hardness_table: Option<&'static HardnessTable>,
+    ) -> Self {
         Self {
             protocol,
             table,
+            hardness_table,
             dimension_bounds: HashMap::new(),
             bounds: DimensionBounds::OVERWORLD,
             view_distance: DEFAULT_VIEW_DISTANCE,
@@ -572,7 +616,13 @@ impl World {
         }
 
         let expected_sections = self.bounds.section_count();
-        let Some(column) = parse_chunk_body(&mut r, self.protocol, expected_sections, table) else {
+        let Some(column) = parse_chunk_body(
+            &mut r,
+            self.protocol,
+            expected_sections,
+            table,
+            self.hardness_table,
+        ) else {
             // Drop stale data so mismatched/malformed chunks report UNKNOWN.
             self.chunks.remove(&(cx, cz));
             return;
@@ -619,8 +669,8 @@ impl World {
         let x = (packed >> 38) as i32;
         let z = ((packed << 26) >> 38) as i32;
         let y = ((packed << 52) >> 52) as i32;
-        let class = lookup_state(table, state_id);
-        self.set_block(x, y, z, class);
+        let cell = lookup_cell(table, self.hardness_table, state_id);
+        self.set_block(x, y, z, cell);
     }
 
     /// Applies a section block batch update from `play_cb_multi_block_change`.
@@ -665,16 +715,22 @@ impl World {
             let lz = (local >> 4) & 0xF;
             let ly = local & 0xF;
             let state_raw = rec >> 12;
-            let class = if state_raw <= u64::from(u32::MAX) {
-                table.lookup(state_raw as u32)
+            let cell = if state_raw <= u64::from(u32::MAX) {
+                let sid = state_raw as u32;
+                Cell {
+                    class: table.lookup(sid),
+                    hardness_idx: self
+                        .hardness_table
+                        .map_or(UNKNOWN_PROFILE, |ht| ht.lookup_index(sid)),
+                }
             } else {
-                BlockClass::UNKNOWN
+                Cell::UNKNOWN
             };
-            section.set(lx, ly, lz, class);
+            section.set(lx, ly, lz, cell);
         }
     }
 
-    fn set_block(&mut self, x: i32, y: i32, z: i32, class: BlockClass) {
+    fn set_block(&mut self, x: i32, y: i32, z: i32, cell: Cell) {
         if y < self.bounds.min_y || y >= self.bounds.max_y() {
             return;
         }
@@ -691,7 +747,20 @@ impl World {
         let lx = x.rem_euclid(16) as usize;
         let ly = rel_y & 0xF;
         let lz = z.rem_euclid(16) as usize;
-        section.set(lx, ly, lz, class);
+        section.set(lx, ly, lz, cell);
+    }
+
+    #[inline]
+    fn cell_at(&self, x: i32, y: i32, z: i32) -> Option<Cell> {
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        let col = self.chunks.get(&(cx, cz))?;
+        let rel_y = (y - self.bounds.min_y) as usize;
+        let sec = col.sections.get(rel_y >> 4)?;
+        let lx = x.rem_euclid(16) as usize;
+        let ly = rel_y & 0xF;
+        let lz = z.rem_euclid(16) as usize;
+        Some(sec.get(lx, ly, lz))
     }
 
     /// Returns the `BlockClass` at integer block coordinates `(x, y, z)`, or
@@ -701,16 +770,118 @@ impl World {
         self.table?;
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
-        let col = self.chunks.get(&(cx, cz))?;
+        if !self.chunks.contains_key(&(cx, cz)) {
+            return None;
+        }
         if y < self.bounds.min_y || y >= self.bounds.max_y() {
             return Some(BlockClass::AIR);
         }
-        let rel_y = (y - self.bounds.min_y) as usize;
-        let sec = col.sections.get(rel_y >> 4)?;
-        let lx = x.rem_euclid(16) as usize;
-        let ly = rel_y & 0xF;
-        let lz = z.rem_euclid(16) as usize;
-        Some(sec.get(lx, ly, lz))
+        self.cell_at(x, y, z).map(|c| c.class)
+    }
+
+    /// Returns the `BlockHardness` profile at integer block coordinates `(x, y, z)`,
+    /// or `None` if world/hardness tracking is unavailable or the chunk is not loaded.
+    #[inline]
+    pub fn hardness_at(&self, x: i32, y: i32, z: i32) -> Option<BlockHardness> {
+        self.table?;
+        self.hardness_table?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        if !self.chunks.contains_key(&(cx, cz)) {
+            return None;
+        }
+        if y < self.bounds.min_y || y >= self.bounds.max_y() {
+            return Some(BlockHardness {
+                hardness_centi: 0,
+                tool: ToolCategory::None,
+            });
+        }
+        self.cell_at(x, y, z)
+            .map(|c| hardness::profile(c.hardness_idx))
+    }
+
+    /// Casts a 3D voxel ray from `start` to `end`, checking whether any full-solid
+    /// (`BlockClass::is_solid_full`) block lies strictly between `start` and `target`.
+    pub fn raycast_solid_full(
+        &self,
+        start: (f64, f64, f64),
+        end: (f64, f64, f64),
+        target: (i32, i32, i32),
+    ) -> RaycastHit {
+        if self.table.is_none()
+            || !start.0.is_finite()
+            || !start.1.is_finite()
+            || !start.2.is_finite()
+            || !end.0.is_finite()
+            || !end.1.is_finite()
+            || !end.2.is_finite()
+            || start.0.abs() > MAX_QUERY_COORD
+            || start.1.abs() > MAX_QUERY_COORD
+            || start.2.abs() > MAX_QUERY_COORD
+            || end.0.abs() > MAX_QUERY_COORD
+            || end.1.abs() > MAX_QUERY_COORD
+            || end.2.abs() > MAX_QUERY_COORD
+        {
+            return RaycastHit::Unknown;
+        }
+
+        let dx = end.0 - start.0;
+        let dy = end.1 - start.1;
+        let dz = end.2 - start.2;
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if dist_sq > 256.0 {
+            return RaycastHit::Unknown;
+        }
+
+        let mut vx = start.0.floor() as i32;
+        let mut vy = start.1.floor() as i32;
+        let mut vz = start.2.floor() as i32;
+        if (vx, vy, vz) == target || dist_sq < 1e-12 {
+            return RaycastHit::Clear;
+        }
+
+        let axis_setup = |s: f64, d: f64, v: i32| -> (i32, f64, f64) {
+            if d > 0.0 {
+                (1, ((v + 1) as f64 - s) / d, 1.0 / d)
+            } else if d < 0.0 {
+                (-1, (v as f64 - s) / d, -1.0 / d)
+            } else {
+                (0, f64::INFINITY, f64::INFINITY)
+            }
+        };
+
+        let (step_x, mut t_max_x, t_delta_x) = axis_setup(start.0, dx, vx);
+        let (step_y, mut t_max_y, t_delta_y) = axis_setup(start.1, dy, vy);
+        let (step_z, mut t_max_z, t_delta_z) = axis_setup(start.2, dz, vz);
+
+        for _ in 0..64 {
+            let t_next = t_max_x.min(t_max_y).min(t_max_z);
+            if t_next >= 1.0 - 1e-6 {
+                return RaycastHit::Clear;
+            }
+            if t_max_x <= t_next + 1e-9 {
+                vx = vx.saturating_add(step_x);
+                t_max_x += t_delta_x;
+            }
+            if t_max_y <= t_next + 1e-9 {
+                vy = vy.saturating_add(step_y);
+                t_max_y += t_delta_y;
+            }
+            if t_max_z <= t_next + 1e-9 {
+                vz = vz.saturating_add(step_z);
+                t_max_z += t_delta_z;
+            }
+            if (vx, vy, vz) == target {
+                return RaycastHit::Clear;
+            }
+            match self.class_at(vx, vy, vz) {
+                None => return RaycastHit::Unknown,
+                Some(cls) if cls.is_unknown() => return RaycastHit::Unknown,
+                Some(cls) if cls.is_solid_full() => return RaycastHit::Blocked(vx, vy, vz),
+                Some(_) => {}
+            }
+        }
+        RaycastHit::Clear
     }
 
     /// Returns the union of block classes for all cells intersecting the AABB
@@ -929,11 +1100,15 @@ fn chunk_dist_sq(a: (i32, i32), b: (i32, i32)) -> i64 {
 }
 
 #[inline]
-fn lookup_state(table: &BlockTable, state_id: i32) -> BlockClass {
+fn lookup_cell(table: &BlockTable, hardness_table: Option<&HardnessTable>, state_id: i32) -> Cell {
     if state_id < 0 {
-        BlockClass::UNKNOWN
+        Cell::UNKNOWN
     } else {
-        table.lookup(state_id as u32)
+        let sid = state_id as u32;
+        Cell {
+            class: table.lookup(sid),
+            hardness_idx: hardness_table.map_or(UNKNOWN_PROFILE, |ht| ht.lookup_index(sid)),
+        }
     }
 }
 
@@ -954,6 +1129,7 @@ fn parse_chunk_body(
     protocol: i32,
     expected_sections: usize,
     table: &BlockTable,
+    hardness_table: Option<&HardnessTable>,
 ) -> Option<ChunkColumn> {
     // 1. Skip heightmaps.
     if protocol < p::V1_21_5 {
@@ -980,7 +1156,7 @@ fn parse_chunk_body(
     let mut sections = Vec::with_capacity(expected_sections);
     for _ in 0..expected_sections {
         let _non_air_count = sr.bytes(2).ok()?;
-        let sec = parse_block_section(&mut sr, protocol, table)?;
+        let sec = parse_block_section(&mut sr, protocol, table, hardness_table)?;
         skip_biome_container(&mut sr, protocol)?;
         sections.push(sec);
     }
@@ -993,7 +1169,12 @@ fn parse_chunk_body(
     Some(ChunkColumn { sections })
 }
 
-fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -> Option<Section> {
+fn parse_block_section(
+    sr: &mut Reader<'_>,
+    protocol: i32,
+    table: &BlockTable,
+    hardness_table: Option<&HardnessTable>,
+) -> Option<Section> {
     let bpe = sr.bytes(1).ok()?[0];
     if bpe == 0 {
         let state_id = sr.varint().ok()?;
@@ -1004,7 +1185,11 @@ fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -
             }
             sr.bytes((long_len as usize) * 8).ok()?;
         }
-        return Some(Section::Uniform(lookup_state(table, state_id)));
+        return Some(Section::Uniform(lookup_cell(
+            table,
+            hardness_table,
+            state_id,
+        )));
     }
 
     if bpe <= 8 {
@@ -1013,16 +1198,16 @@ fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -
             return None;
         }
         let palette_len = palette_len as usize;
-        let mut class_palette: Vec<BlockClass> = Vec::with_capacity(palette_len.min(16));
-        let mut wire_to_class = [0u8; 256];
-        for slot in wire_to_class.iter_mut().take(palette_len) {
+        let mut cell_palette: Vec<Cell> = Vec::with_capacity(palette_len.min(16));
+        let mut wire_to_cell = [0u8; 256];
+        for slot in wire_to_cell.iter_mut().take(palette_len) {
             let sid = sr.varint().ok()?;
-            let cls = lookup_state(table, sid);
-            let idx = if let Some(pos) = class_palette.iter().position(|&c| c == cls) {
+            let cell = lookup_cell(table, hardness_table, sid);
+            let idx = if let Some(pos) = cell_palette.iter().position(|&c| c == cell) {
                 pos
             } else {
-                let pos = class_palette.len();
-                class_palette.push(cls);
+                let pos = cell_palette.len();
+                cell_palette.push(cell);
                 pos
             };
             *slot = idx as u8;
@@ -1032,17 +1217,17 @@ fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -
         let expected_longs = 4096usize.div_ceil(entries_per_long);
         let long_bytes = read_paletted_longs(sr, protocol, expected_longs)?;
 
-        // Fast path: all palette entries collapsed to a single BlockClass.
-        if class_palette.len() == 1 {
-            return Some(Section::Uniform(class_palette[0]));
+        // Fast path: all palette entries collapsed to a single Cell.
+        if cell_palette.len() == 1 {
+            return Some(Section::Uniform(cell_palette[0]));
         }
 
         let mask = (1u64 << bpe) - 1;
-        if class_palette.len() <= 16 {
+        if cell_palette.len() <= 16 {
             let mut data = Box::new([0u8; 2048]);
             let mut block_idx = 0usize;
-            for chunk in long_bytes.chunks_exact(8) {
-                let mut word = u64::from_be_bytes(chunk.try_into().ok()?);
+            for chunk in long_bytes.as_chunks::<8>().0 {
+                let mut word = u64::from_be_bytes(*chunk);
                 for _ in 0..entries_per_long {
                     if block_idx >= 4096 {
                         break;
@@ -1052,19 +1237,19 @@ fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -
                     if wire_idx >= palette_len {
                         return None;
                     }
-                    write_nibble(&mut data, block_idx, wire_to_class[wire_idx]);
+                    write_nibble(&mut data, block_idx, wire_to_cell[wire_idx]);
                     block_idx += 1;
                 }
             }
             Some(Section::Packed4 {
-                palette: class_palette,
+                palette: cell_palette,
                 data,
             })
         } else {
             let mut data = Box::new([0u8; 4096]);
             let mut block_idx = 0usize;
-            for chunk in long_bytes.chunks_exact(8) {
-                let mut word = u64::from_be_bytes(chunk.try_into().ok()?);
+            for chunk in long_bytes.as_chunks::<8>().0 {
+                let mut word = u64::from_be_bytes(*chunk);
                 for _ in 0..entries_per_long {
                     if block_idx >= 4096 {
                         break;
@@ -1074,12 +1259,12 @@ fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -
                     if wire_idx >= palette_len {
                         return None;
                     }
-                    data[block_idx] = wire_to_class[wire_idx];
+                    data[block_idx] = wire_to_cell[wire_idx];
                     block_idx += 1;
                 }
             }
             Some(Section::Packed8 {
-                palette: class_palette,
+                palette: cell_palette,
                 data,
             })
         }
@@ -1090,23 +1275,26 @@ fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -
         let long_bytes = read_paletted_longs(sr, protocol, expected_longs)?;
 
         let mask = (1u64 << bpe) - 1;
-        let mut class_palette: Vec<BlockClass> = Vec::with_capacity(16);
+        let mut cell_palette: Vec<Cell> = Vec::with_capacity(16);
         let mut indices = [0u8; 4096];
         let mut block_idx = 0usize;
-        for chunk in long_bytes.chunks_exact(8) {
-            let mut word = u64::from_be_bytes(chunk.try_into().ok()?);
+        for chunk in long_bytes.as_chunks::<8>().0 {
+            let mut word = u64::from_be_bytes(*chunk);
             for _ in 0..entries_per_long {
                 if block_idx >= 4096 {
                     break;
                 }
                 let sid = (word & mask) as u32;
                 word >>= bpe;
-                let cls = table.lookup(sid);
-                let ci = if let Some(pos) = class_palette.iter().position(|&c| c == cls) {
+                let cell = Cell {
+                    class: table.lookup(sid),
+                    hardness_idx: hardness_table.map_or(UNKNOWN_PROFILE, |ht| ht.lookup_index(sid)),
+                };
+                let ci = if let Some(pos) = cell_palette.iter().position(|&c| c == cell) {
                     pos as u8
-                } else if class_palette.len() < 256 {
-                    let pos = class_palette.len() as u8;
-                    class_palette.push(cls);
+                } else if cell_palette.len() < 256 {
+                    let pos = cell_palette.len() as u8;
+                    cell_palette.push(cell);
                     pos
                 } else {
                     0
@@ -1116,20 +1304,20 @@ fn parse_block_section(sr: &mut Reader<'_>, protocol: i32, table: &BlockTable) -
             }
         }
 
-        if class_palette.len() == 1 {
-            Some(Section::Uniform(class_palette[0]))
-        } else if class_palette.len() <= 16 {
+        if cell_palette.len() == 1 {
+            Some(Section::Uniform(cell_palette[0]))
+        } else if cell_palette.len() <= 16 {
             let mut data = Box::new([0u8; 2048]);
             for i in 0..2048 {
                 data[i] = (indices[i * 2] & 0x0F) | ((indices[i * 2 + 1] & 0x0F) << 4);
             }
             Some(Section::Packed4 {
-                palette: class_palette,
+                palette: cell_palette,
                 data,
             })
         } else {
             Some(Section::Packed8 {
-                palette: class_palette,
+                palette: cell_palette,
                 data: Box::new(indices),
             })
         }

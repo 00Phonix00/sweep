@@ -187,13 +187,16 @@ async fn plugin_hot_reload_load_order_failure_recovery_and_permissions() {
     assert!(contains(&refreshed_tree.data, "fst"));
 
     // File-name order puts 01_first.wasm before 02_second.wasm so `first` wins `choose_server`.
-    let choose = proxy.plugins().dispatch(
-        &crate::plugins::Event::ChooseServer {
-            player: serde_json::json!({"name": "Tester"}),
-            server: "a".into(),
-        },
-        proxy.as_ref(),
-    );
+    let choose = proxy
+        .plugins()
+        .dispatch(
+            &crate::plugins::Event::ChooseServer {
+                player: serde_json::json!({"name": "Tester"}),
+                server: "a".into(),
+            },
+            proxy.clone(),
+        )
+        .await;
     assert_eq!(choose.server.as_deref(), Some("from_first"));
 
     // `plugin list` shows name, version, file, enabled/disabled, events.
@@ -339,13 +342,17 @@ async fn plugin_hot_reload_load_order_failure_recovery_and_permissions() {
     std::fs::write(proxy.plugins_dir().join("03_broken.wasm"), &bad_event_wasm).unwrap();
     console::execute(&proxy, "plugin load 03_broken.wasm").await;
     for _ in 0..5 {
-        proxy.plugins().dispatch(
-            &crate::plugins::Event::Disconnect {
-                player: serde_json::json!({"name": "Tester"}),
-            },
-            proxy.as_ref(),
-        );
+        proxy
+            .plugins()
+            .dispatch(
+                &crate::plugins::Event::Disconnect {
+                    player: serde_json::json!({"name": "Tester"}),
+                },
+                proxy.clone(),
+            )
+            .await;
     }
+    proxy.plugins().flush().await;
     let Outcome::Lines(list_with_disabled) = console::execute(&proxy, "plugin list").await else {
         panic!("expected lines");
     };
@@ -642,6 +649,7 @@ async fn plugins_auto_reload_picks_up_changed_and_new_files() {
     let (_addr, proxy, _dir) = start_proxy_with(
         ProxyOpts {
             plugins_auto_reload: true,
+            plugins: Default::default(),
             ..Default::default()
         },
         &[("a", a)],
@@ -657,6 +665,7 @@ async fn plugins_auto_reload_picks_up_changed_and_new_files() {
     );
     std::fs::write(proxy.plugins_dir().join("02_auto.wasm"), &v1).unwrap();
     proxy.check_plugins_auto_reload_once().await;
+    proxy.plugins().flush().await;
 
     let info = proxy.plugins().info();
     assert_eq!(info.len(), 1);
@@ -670,6 +679,7 @@ async fn plugins_auto_reload_picks_up_changed_and_new_files() {
     );
     std::fs::write(proxy.plugins_dir().join("02_auto.wasm"), &v2).unwrap();
     proxy.check_plugins_auto_reload_once().await;
+    proxy.plugins().flush().await;
 
     let info = proxy.plugins().info();
     assert_eq!(info.len(), 1);
@@ -701,7 +711,8 @@ async fn plugins_auto_reload_picks_up_changed_and_new_files() {
     assert_eq!(
         proxy
             .plugins()
-            .dispatch(&ev, proxy.as_ref())
+            .dispatch(&ev, proxy.clone())
+            .await
             .server
             .as_deref(),
         Some("srv_early")
@@ -1195,6 +1206,7 @@ async fn plugin_enable_event_startup_load_reload_and_subscription() {
     let (_addr, proxy, _dir) = start_proxy_with(
         ProxyOpts {
             plugins_auto_reload: true,
+            plugins: Default::default(),
             ..Default::default()
         },
         &[("a", a)],
@@ -1219,12 +1231,13 @@ async fn plugin_enable_event_startup_load_reload_and_subscription() {
     std::fs::write(proxy.plugins_dir().join("01_sub.wasm"), &sub_v1).unwrap();
     std::fs::write(proxy.plugins_dir().join("02_unsub.wasm"), &unsub_wasm).unwrap();
 
-    let loaded = Plugins::load_dir(&proxy.plugins_dir(), proxy.as_ref()).unwrap();
+    let loaded = Plugins::load_dir(&proxy.plugins_dir(), proxy.clone()).unwrap();
     proxy.set_plugins(loaded);
 
     // Calling dispatch_startup_enable twice delivers "startup" only once.
     proxy.dispatch_startup_enable();
     proxy.dispatch_startup_enable();
+    proxy.plugins().flush().await;
 
     assert_eq!(
         proxy.call(
@@ -1266,6 +1279,7 @@ async fn plugin_enable_event_startup_load_reload_and_subscription() {
         load_out[0].contains("Loaded plugin dyn 1.0.0"),
         "{load_out:?}"
     );
+    proxy.plugins().flush().await;
     assert_eq!(
         proxy.call(
             "dyn",
@@ -1299,6 +1313,7 @@ async fn plugin_enable_event_startup_load_reload_and_subscription() {
         rel_out[0].contains("Reloaded plugin sub 2.0.0"),
         "{rel_out:?}"
     );
+    proxy.plugins().flush().await;
     assert_eq!(
         proxy.call(
             "sub",
@@ -1341,6 +1356,7 @@ async fn plugin_enable_event_startup_load_reload_and_subscription() {
         panic!("expected lines");
     };
     assert_eq!(rel_all.len(), 3, "{rel_all:?}");
+    proxy.plugins().flush().await;
     assert_eq!(
         proxy.call(
             "sub",
@@ -1380,6 +1396,7 @@ async fn plugin_enable_event_startup_load_reload_and_subscription() {
     std::fs::write(proxy.plugins_dir().join("01_sub.wasm"), &sub_v4).unwrap();
     std::fs::write(proxy.plugins_dir().join("04_autonew.wasm"), &autonew).unwrap();
     proxy.check_plugins_auto_reload_once().await;
+    proxy.plugins().flush().await;
 
     assert_eq!(
         proxy.call(
@@ -1426,6 +1443,7 @@ async fn plugin_trap_increments_proxy_plugin_failure_metric() {
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
+        plugins: Default::default(),
         control_socket: None,
         read_timeout_secs: 30,
         bungee_plugin_channel: true,
@@ -1476,16 +1494,19 @@ async fn plugin_trap_increments_proxy_plugin_failure_metric() {
     let wasm = wat::parse_str(&src).unwrap();
     let mut plugins = crate::plugins::Plugins::none();
     plugins
-        .load_bytes("boom.wasm", &wasm, proxy.as_ref())
+        .load_bytes("boom.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
-    let _ = proxy.plugins().dispatch(
-        &crate::plugins::Event::Login {
-            player: serde_json::json!({"name": "Steve"}),
-        },
-        proxy.as_ref(),
-    );
+    let _ = proxy
+        .plugins()
+        .dispatch(
+            &crate::plugins::Event::Login {
+                player: serde_json::json!({"name": "Steve"}),
+            },
+            proxy.clone(),
+        )
+        .await;
 
     let rendered = proxy.metrics.render(proxy.as_ref());
     assert!(
@@ -1548,7 +1569,7 @@ async fn plugins_1_8_disable_lifecycle_events() {
         "life",
         &serde_json::json!({"op": "data_set", "key": "last_event", "value": null}),
     );
-    proxy.dispatch_shutdown_disable();
+    proxy.dispatch_shutdown_disable().await;
     let shutdown_ev = proxy
         .call(
             "life",
@@ -1567,7 +1588,7 @@ async fn plugins_1_8_disable_lifecycle_events() {
         "life",
         &serde_json::json!({"op": "data_set", "key": "last_event", "value": null}),
     );
-    proxy.dispatch_shutdown_disable();
+    proxy.dispatch_shutdown_disable().await;
     assert_eq!(
         proxy.call(
             "life",
@@ -1589,12 +1610,13 @@ async fn plugins_1_8_server_status_transitions() {
     let mut plugins = Plugins::none();
     let wasm = wat_event_recorder_with_response("watcher", &["server_status"], None);
     plugins
-        .load_bytes("watcher.wasm", &wasm, proxy.as_ref())
+        .load_bytes("watcher.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
     // Initial ping establishes baseline online state -> no transition event yet.
     ping::ping_all(&proxy).await;
+    proxy.plugins().flush().await;
     assert_eq!(
         proxy.call(
             "watcher",
@@ -1606,6 +1628,7 @@ async fn plugins_1_8_server_status_transitions() {
     // Transition online -> offline.
     a_online.send(false).unwrap();
     ping::ping_all(&proxy).await;
+    proxy.plugins().flush().await;
     let down_ev = proxy
         .call(
             "watcher",
@@ -1620,6 +1643,7 @@ async fn plugins_1_8_server_status_transitions() {
     // Transition offline -> online.
     a_online.send(true).unwrap();
     ping::ping_all(&proxy).await;
+    proxy.plugins().flush().await;
     let up_ev = proxy
         .call(
             "watcher",
@@ -1889,7 +1913,7 @@ async fn plugins_1_8_player_command_cancellable() {
         .load_bytes(
             "cmdguard.wasm",
             &wat::parse_str(&src).unwrap(),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);
@@ -1944,7 +1968,7 @@ async fn plugins_1_8_command_aliases() {
     let wasm = wat_static_plugin(manifest, Some(resp), None);
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("hubplug.wasm", &wasm, proxy.as_ref())
+        .load_bytes("hubplug.wasm", &wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
@@ -2003,7 +2027,7 @@ async fn plugins_1_8_permissions_mutation_host_ops() {
         .load_bytes(
             "denied.wasm",
             &wat_static_plugin(r#"{"abi":1,"name":"denied","version":"1.0"}"#, None, None),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     plugins
@@ -2014,7 +2038,7 @@ async fn plugins_1_8_permissions_mutation_host_ops() {
                 None,
                 None,
             ),
-            proxy.as_ref(),
+            proxy.clone(),
         )
         .unwrap();
     proxy.set_plugins(plugins);

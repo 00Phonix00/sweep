@@ -147,10 +147,17 @@ fn cmd_plugin_list(proxy: &Proxy, rest: &[&str]) -> Vec<String> {
         } else {
             p.version
         };
-        lines.push(format!(
+        let mut line = format!(
             "  {} {} ({}) [{}] events: {}",
             p.name, version, p.file, state, events
-        ));
+        );
+        if !p.exports.is_empty() {
+            line.push_str(&format!(" exports: {}", p.exports.join(", ")));
+        }
+        if !p.depends.is_empty() {
+            line.push_str(&format!(" depends: {}", p.depends.join(", ")));
+        }
+        lines.push(line);
     }
     lines
 }
@@ -194,7 +201,17 @@ async fn cmd_plugin_unload(proxy: &Proxy, rest: &[&str]) -> Vec<String> {
         return err("usage: plugin unload <name>");
     }
     match proxy.unload_plugin(rest[0]).await {
-        Ok(()) => vec![format!("Unloaded plugin {}.", rest[0])],
+        Ok(dependents) => {
+            let mut lines = vec![format!("Unloaded plugin {}.", rest[0])];
+            if !dependents.is_empty() {
+                lines.push(format!(
+                    "Warning: loaded plugin(s) depend on {}: {} (inter-plugin calls to it will fail).",
+                    rest[0],
+                    dependents.join(", ")
+                ));
+            }
+            lines
+        }
         Err(e) => err(format!("{e:#}")),
     }
 }

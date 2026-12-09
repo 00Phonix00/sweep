@@ -294,7 +294,7 @@ async fn anticheat_plugin_flag_cancel_and_host_ops() {
     );
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("ac_cancel.wasm", &cancel_wasm, proxy.as_ref())
+        .load_bytes("ac_cancel.wasm", &cancel_wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
@@ -386,7 +386,7 @@ async fn anticheat_plugin_cancel_rolls_back_vl_and_slow_plugin_hits_fuel_limit()
     );
     let mut plugins = Plugins::none();
     plugins
-        .load_bytes("ac_cancel_rb.wasm", &cancel_wasm, proxy.as_ref())
+        .load_bytes("ac_cancel_rb.wasm", &cancel_wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins);
 
@@ -449,7 +449,7 @@ async fn anticheat_plugin_cancel_rolls_back_vl_and_slow_plugin_hits_fuel_limit()
     let slow_wasm = wat::parse_str(&slow_wat).unwrap();
     let mut plugins2 = Plugins::none();
     plugins2
-        .load_bytes("ac_slow.wasm", &slow_wasm, proxy.as_ref())
+        .load_bytes("ac_slow.wasm", &slow_wasm, proxy.clone())
         .unwrap();
     proxy.set_plugins(plugins2);
 

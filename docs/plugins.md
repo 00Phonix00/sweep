@@ -12,8 +12,8 @@ For TypeScript (via [AssemblyScript](https://www.assemblyscript.org/)), there is
 plugin kit, `@sweep/pdk` (in `pdk-ts/`), providing typed events, responses, and host
 helpers for this ABI.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.10**).
-All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6**, **1.7**, **1.8**, **1.9** or **1.10** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.11**).
+All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6**, **1.7**, **1.8**, **1.9**, **1.10** or **1.11** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -76,6 +76,14 @@ All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6*
 - `permissions` *(added in 1.8)*: optional boolean (`false` by default). Must be `true`
   for the plugin to call permission mutation operations (`perm_user_set`, `perm_user_unset`,
   `perm_user_group_add`, `perm_user_group_remove`).
+- `exports` *(added in 1.11)*: optional array of function names this plugin exposes to
+  other plugins via the `call` operation (for example `["balance", "withdraw"]`). Calls to
+  names not listed here fail with `{"ok": false, "error": "not_exported"}`.
+- `depends` *(added in 1.11)*: optional array of plugin names that must be loaded before
+  this plugin. Missing hard dependencies or dependency cycles prevent the affected plugins
+  from loading (logged as errors).
+- `soft_depends` *(added in 1.11)*: optional array of plugin names that, when present, are
+  loaded before this plugin; missing soft dependencies are ignored.
 
 Do not call `schedule` or `data_*` inside `sweep_init`: the plugin's manifest `name` is
 not registered until `sweep_init` returns.
@@ -131,33 +139,47 @@ Wherever a player appears it is this object:
 ## Events (`sweep_event` input)
 
 Every event has an `"event"` field. Responses are optional; a field that does not apply is
-ignored. When several plugins respond, plugins are asked in alphabetical order of their
-file names and the **first** one that sets a field wins.
+ignored. When several plugins respond, plugins are asked in load order (topological order
+by `depends` / `soft_depends`, with alphabetical file-name tie-breaking) and the **first**
+one that sets a field wins.
 
-| Event | Fields | Response |
-| --- | --- | --- |
-| `login` | `player` (with `server: null`) | `{"deny": "message"}` refuses the login with that message. `{"hold": ms}` *(added in 1.3)* pauses the login until the plugin calls `login_decision` (see below). |
-| `choose_server` | `player`, `server`: where Sweep would send them first | `{"server": "name"}` sends them there instead (must exist; accepts the limbo name while active *(added in 1.7)*). |
-| `switch` | `player`, `from`, `to`: before a `/server` or `send` switch | `{"cancel": "message"}` stops it and tells the player why (`{"cancel": true}` *(added in 1.5)* cancels silently). |
-| `kicked` | `player`, `server`, `reason` (plain text), `fallback`: where Sweep would move them, or `null` | `{"fallback": "name"}` moves them there instead (accepts the limbo name while active *(added in 1.7)*); `{"disconnect": "message"}` disconnects them. |
-| `connected` | `player`, `server`, `previous` (`null` on join) | none |
-| `disconnect` | `player` | none |
-| `command` | `player` (`null` from the console), `command`, `args` (array of strings) | `{"reply": "text"}` is shown to the player (or printed on the console). |
-| `tab_complete` | `player`, `command`, `args` (the last one is being typed, maybe `""`) | `{"suggestions": ["a", "b"]}` |
-| `chat` *(added in 1.1; response added in 1.5)* | `player`, `message` (plain text) | `{"cancel": true}` or `{"cancel": "message"}` *(added in 1.5)* stops forwarding to the backend (a string is shown to the sender as a system message). See [Chat](#chat-added-in-15). |
-| `plugin_message` *(added in 1.1)* | `player`, `channel`, `data` (base64 string), `from` (`"server"` or `"client"`) | none |
-| `timer` *(added in 1.1)* | `id` | none |
-| `http_response` *(added in 1.3)* | `id`, `status` (number, `0` on error), `body` (string), `error` (string or `null`) | none |
-| `gui_click` *(added in 1.4)* | `player`, `id`, `slot`, `click` (`"left"`, `"right"`, `"shift_left"`, `"shift_right"`, `"middle"`, `"number_key"`, `"offhand_swap"`, `"double"`, `"drop"`, `"drop_all"`), `key` (`0`–`8`, present only for `"number_key"`) | none |
-| `gui_close` *(added in 1.4)* | `player`, `id`, `reason` (`"player"`, `"replaced"`, or `"switch"`) | none |
-| `server_list` *(added in 1.5)* | `address`, `protocol`, `host` (lowercased virtual host without port) | `{"motd": "...", "online": N, "max": N, "players": [...], "version_name": "...", "version_protocol": -1, "favicon": "data:image/png;base64,..."}` (all fields optional). See [Server list](#server-list-added-in-15). |
-| `npc_click` *(added in 1.6)* | `player`, `id`, `click` (`"left"` or `"right"`), `sneaking` (boolean) | none |
-| `enable` *(added in 1.7)* | `reason`: `"startup"`, `"load"` or `"reload"` | none |
-| `disable` *(added in 1.8)* | `reason`: `"unload"`, `"reload"` or `"shutdown"` | none |
-| `server_status` *(added in 1.8)* | `server`, `online` (boolean), `players` (number) | none |
-| `player_command` *(added in 1.8)* | `player`, `command` (lowercased, without leading `/`), `args` (array of strings) | `{"cancel": true}` or `{"cancel": "message"}` stops forwarding the command to the backend. |
-| `anticheat_flag` *(added in 1.9)* | `player`, `check` (string), `vl` (number, per-check VL), `detail` (string), `server` (string) | `{"cancel": true}` suppresses the staff alert, punishment, and action for this flag. |
-| `vanish` *(added in 1.10)* | `player`, `vanished` (boolean) | none |
+Events are classified into two delivery modes *(introduced in 1.11)*:
+
+- **Awaited**: the response can cancel or modify proxy behaviour. Sweep dispatches the event
+  on each subscribed plugin's dedicated worker thread and awaits the result asynchronously
+  up to `[plugins].event_timeout_ms` (default `500` ms). On timeout, Sweep logs once per
+  plugin per minute, increments `sweep_plugin_timeouts_total`, treats the plugin as having
+  returned no response, and keeps traffic flowing.
+- **Fire-and-forget**: pure notifications whose response is ignored. Sweep enqueues the
+  event onto each subscribed plugin's bounded queue and returns immediately without waiting.
+  Per-plugin FIFO ordering is preserved.
+
+| Event | Delivery | Fields | Response |
+| --- | --- | --- | --- |
+| `login` | Awaited | `player` (with `server: null`) | `{"deny": "message"}` refuses the login with that message. `{"hold": ms}` *(added in 1.3)* pauses the login until the plugin calls `login_decision` (see below). |
+| `choose_server` | Awaited | `player`, `server`: where Sweep would send them first | `{"server": "name"}` sends them there instead (must exist; accepts the limbo name while active *(added in 1.7)*). |
+| `switch` | Awaited | `player`, `from`, `to`: before a `/server` or `send` switch | `{"cancel": "message"}` stops it and tells the player why (`{"cancel": true}` *(added in 1.5)* cancels silently). |
+| `kicked` | Awaited | `player`, `server`, `reason` (plain text), `fallback`: where Sweep would move them, or `null` | `{"fallback": "name"}` moves them there instead (accepts the limbo name while active *(added in 1.7)*); `{"disconnect": "message"}` disconnects them. |
+| `connected` | Fire-and-forget | `player`, `server`, `previous` (`null` on join) | none |
+| `disconnect` | Fire-and-forget | `player` | none |
+| `command` | Awaited | `player` (`null` from the console), `command`, `args` (array of strings) | `{"reply": "text"}` is shown to the player (or printed on the console). |
+| `tab_complete` | Awaited | `player`, `command`, `args` (the last one is being typed, maybe `""`) | `{"suggestions": ["a", "b"]}` |
+| `chat` *(added in 1.1; response added in 1.5)* | Awaited | `player`, `message` (plain text) | `{"cancel": true}` or `{"cancel": "message"}` *(added in 1.5)* stops forwarding to the backend (a string is shown to the sender as a system message). See [Chat](#chat-added-in-15). |
+| `plugin_message` *(added in 1.1)* | Fire-and-forget | `player`, `channel`, `data` (base64 string), `from` (`"server"` or `"client"`) | none |
+| `timer` *(added in 1.1)* | Fire-and-forget | `id` | none |
+| `http_response` *(added in 1.3)* | Fire-and-forget | `id`, `status` (number, `0` on error), `body` (string), `error` (string or `null`) | none |
+| `gui_click` *(added in 1.4)* | Fire-and-forget | `player`, `id`, `slot`, `click` (`"left"`, `"right"`, `"shift_left"`, `"shift_right"`, `"middle"`, `"number_key"`, `"offhand_swap"`, `"double"`, `"drop"`, `"drop_all"`), `key` (`0`–`8`, present only for `"number_key"`) | none |
+| `gui_close` *(added in 1.4)* | Fire-and-forget | `player`, `id`, `reason` (`"player"`, `"replaced"`, or `"switch"`) | none |
+| `server_list` *(added in 1.5)* | Awaited | `address`, `protocol`, `host` (lowercased virtual host without port) | `{"motd": "...", "online": N, "max": N, "players": [...], "version_name": "...", "version_protocol": -1, "favicon": "data:image/png;base64,..."}` (all fields optional). See [Server list](#server-list-added-in-15). |
+| `npc_click` *(added in 1.6)* | Fire-and-forget | `player`, `id`, `click` (`"left"` or `"right"`), `sneaking` (boolean) | none |
+| `enable` *(added in 1.7)* | Fire-and-forget | `reason`: `"startup"`, `"load"` or `"reload"` | none |
+| `disable` *(added in 1.8)* | Fire-and-forget (drained on unload/reload/shutdown) | `reason`: `"unload"`, `"reload"` or `"shutdown"` | none |
+| `server_status` *(added in 1.8)* | Fire-and-forget | `server`, `online` (boolean), `players` (number) | none |
+| `player_command` *(added in 1.8)* | Awaited | `player`, `command` (lowercased, without leading `/`), `args` (array of strings) | `{"cancel": true}` or `{"cancel": "message"}` stops forwarding the command to the backend. |
+| `anticheat_flag` *(added in 1.9)* | Awaited | `player`, `check` (string), `vl` (number, per-check VL), `detail` (string), `server` (string) | `{"cancel": true}` suppresses the staff alert, punishment, and action for this flag. |
+| `vanish` *(added in 1.10)* | Fire-and-forget | `player`, `vanished` (boolean) | none |
+| `call` *(added in 1.11)* | Awaited | `from` (calling plugin name), `fn` (exported function name), `args` (arbitrary JSON) | `{"result": <json>}` returned to the caller as `{"ok": true, "result": <json>}`. See [Inter-plugin calls](#inter-plugin-calls-dependencies-and-event-bus-added-in-111). |
+| `custom` *(added in 1.11)* | Fire-and-forget | `from` (emitting plugin name), `channel` (string), `data` (arbitrary JSON) | none (delivered to plugins listing `"custom:<channel>"` or `"custom:*"` in `events`). |
 
 Notes on events:
 
@@ -257,6 +279,8 @@ Every request has an `"op"` field.
 | `{"op": "anticheat_reset", "player": "Notch", "check": "speed"}` *(added in 1.9)* | `{"ok": true}` (`false` if offline). `check` is optional; omit to reset all checks. |
 | `{"op": "vanish", "player": "Notch", "vanished": true}` *(added in 1.10)* | `{"ok": true}` (`false` if offline). Sets the player's vanish state across the proxy. See [Vanish](#vanish-added-in-110). |
 | `{"op": "is_vanished", "player": "Notch"}` *(added in 1.10)* | `true` / `false`. Queries whether the player (name or UUID) is vanished. |
+| `{"op": "call", "plugin": "economy", "fn": "balance", "args": <json>}` *(added in 1.11)* | `{"ok": true, "result": <json>}` or `{"ok": false, "error": "not_loaded\|not_exported\|timeout\|cycle"}`. Calls an exported function on another loaded plugin. |
+| `{"op": "emit", "channel": "shop:purchase", "data": <json>}` *(added in 1.11)* | `{"ok": true, "delivered": N}`. Broadcasts a fire-and-forget `custom` event to plugins subscribed to `"custom:<channel>"` or `"custom:*"`. |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -758,8 +782,28 @@ Plugins can inspect and toggle Sweep's proxy-level `/vanish` state:
 - **`vanish` op:** `{"op": "vanish", "player": "Notch", "vanished": true}` sets an online player's vanish state (updating viewers' tab lists, entities, HUD counts, and `vanish.json` persistence) and returns `{"ok": true}` (or `{"ok": false}` if the player is offline).
 - **`is_vanished` op:** `{"op": "is_vanished", "player": "Notch"}` (name or UUID) returns `true` or `false`.
 
-## Limits
+## Inter-plugin calls, dependencies and event bus *(added in 1.11)*
 
+Plugins can expose functions to each other, declare load-order dependencies, and broadcast custom events:
+
+- **Dependencies and load order:**
+  - `"depends": ["economy"]`: hard dependencies that must be loaded before this plugin. During startup (`plugins_dir`) or `plugin load` / `plugin reload`, any plugin with a missing hard dependency or participating in a hard-dependency cycle is refused with an error log (unrelated plugins still load).
+  - `"soft_depends": ["logger"]`: optional dependencies loaded before this plugin when present and ignored when absent.
+  - Topological sorting orders dependencies before dependents, using alphabetical file-name order to break ties (so plugins without dependencies preserve the exact alphabetical order of API 1.0–1.10).
+  - Reloading a plugin with dependents keeps dependents loaded (inter-plugin calls fail with `"not_loaded"` while the old instance swaps out and resume once the new instance is active). Unloading a plugin with loaded dependents succeeds and logs/prints a warning listing the affected dependents.
+- **Synchronous RPC (`call`):**
+  - The callee declares `"exports": ["balance", "withdraw"]` in its manifest (listing `"call"` in `events` is not required).
+  - The caller invokes `{"op": "call", "plugin": "economy", "fn": "balance", "args": {"player": "Notch"}}`.
+  - Sweep delivers `{"event": "call", "from": "shop", "fn": "balance", "args": {"player": "Notch"}}` on the target plugin's worker thread. The target returns `{"result": <json>}`, which Sweep returns to the caller as `{"ok": true, "result": <json>}`.
+  - Failures return `{"ok": false, "error": "..."}` with one of: `"not_loaded"` (plugin missing, disabled, or shutting down), `"not_exported"` (`fn` not in target's `exports`), `"timeout"` (exceeded `[plugins].event_timeout_ms` or target queue full), or `"cycle"` (calling self or re-entering any plugin already on the active call chain).
+- **Custom event bus (`emit`):**
+  - Any plugin can broadcast `{"op": "emit", "channel": "shop:purchase", "data": {...}}` and immediately receives `{"ok": true, "delivered": N}`.
+  - Plugins subscribing to `"custom:shop:purchase"` or `"custom:*"` in their manifest `events` receive `{"event": "custom", "from": "shop", "channel": "shop:purchase", "data": {...}}` fire-and-forget.
+
+## Limits and isolation
+
+- **Dedicated worker threads:** Every loaded plugin runs on its own OS thread (`sweep-plugin-<name>`). WebAssembly never executes on Tokio network worker threads, so a slow plugin cannot stall packet forwarding for unrelated players or other plugins.
+- **Bounded queues and timeouts:** Each plugin has a bounded event queue (`[plugins].queue_capacity`, default `4096`). When full, notifications are dropped and awaited events return no response, incrementing `sweep_plugin_events_dropped_total{plugin}`. Awaited events and inter-plugin calls are bounded by `[plugins].event_timeout_ms` (default `500` ms); timeouts log at most once per plugin per minute and increment `sweep_plugin_timeouts_total{plugin}`. Live queue depth and execution latency are exposed as `sweep_plugin_queue_depth{plugin}` and `sweep_plugin_event_duration_seconds{plugin}`.
 - Each `sweep_init` / `sweep_event` call may use 50 million units of fuel (roughly that
   many instructions); a plugin that runs out is stopped for that call.
 - Memory is capped at 64 MiB per plugin.
@@ -768,7 +812,7 @@ Plugins can inspect and toggle Sweep's proxy-level `/vanish` state:
   starts a fresh instance of it (calling `sweep_init` again; its in-memory state is lost,
   its timers and `data_*` values are kept). After 5 failures in a row the plugin is disabled
   until reloaded with `plugin reload <name>` or Sweep restarts.
-- Plugins are loaded at startup. `reload` does not reload plugins; use `plugin reload <name>`
+- Plugins are loaded at startup. `reload` does not reload plugins (though `[plugins].event_timeout_ms` updates live); use `plugin reload <name>`
   (or `plugins_auto_reload = true` during development). A reload creates a new instance (in-memory
-  state is lost) and releases the old instance's timers, HTTP requests, held logins, open menus
+  state is lost), cancels any queued backlog on the old instance, runs its `disable` event, and releases the old instance's timers, HTTP requests, held logins, open menus
   and NPCs; `data_*` values and the plugin's config file are kept. See the commands page of the book.

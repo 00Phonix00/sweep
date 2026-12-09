@@ -104,6 +104,9 @@ pub struct Config {
     /// Watch `plugins_dir` every 2 seconds and hot-reload changed or newly added `.wasm` files.
     #[serde(default)]
     pub plugins_auto_reload: bool,
+    /// Plugin runtime execution settings (`[plugins]`).
+    #[serde(default)]
+    pub plugins: crate::plugins::PluginsConfig,
     /// Optional Unix domain socket path for headless local control (`sweep ctl`).
     #[serde(default)]
     pub control_socket: Option<String>,
@@ -384,6 +387,11 @@ storage_file = "vanish.json"
 [diagnostics]
 crash_dir = "crash-reports"
 include_player_names = false
+
+# WebAssembly plugin runtime isolation and queue settings.
+[plugins]
+event_timeout_ms = 500
+queue_capacity = 4096
 "#
     )
 }
@@ -612,6 +620,12 @@ impl Config {
             bail!("diagnostics.crash_dir must not be empty");
         }
         self.anticheat.validate()?;
+        if self.plugins.event_timeout_ms == 0 {
+            bail!("plugins.event_timeout_ms must be greater than 0");
+        }
+        if self.plugins.queue_capacity == 0 {
+            bail!("plugins.queue_capacity must be greater than 0");
+        }
         Ok(())
     }
 

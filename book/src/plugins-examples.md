@@ -87,6 +87,113 @@ Spawns proxy-side NPCs with dynamic holograms, player-tracking heads, click acti
 - Registers `/npc create`, `/npc remove`, `/npc list`, `/npc skin`, and `/npc reload` (permission `npcs.admin`).
 - See [NPCs Plugin](./plugins-npcs.md) for configuration, action, and command details.
 
+## Inter-Plugin Example: Economy + Shop (API 1.11)
+
+Two plugins can cooperate cleanly using `exports`, `depends`, `call`, and `emit` without sharing memory or files:
+
+### `economy` plugin (exports `balance` and `withdraw`)
+
+```rust
+use sweep_pdk::{serde_json::json, Command, Event, EventKind, Manifest, Plugin, Response};
+
+struct EconomyPlugin;
+
+impl Plugin for EconomyPlugin {
+    fn manifest() -> Manifest {
+        Manifest::new("economy", "1.0.0")
+            .exports(["balance", "withdraw"])
+            .event(EventKind::Command)
+            .command(Command::new("balance").description("Check your balance"))
+    }
+
+    fn on_event(event: Event) -> Option<Response> {
+        match event {
+            Event::Call { func, args, .. } => {
+                let player = args["player"].as_str()?;
+                let key = format!("bal:{player}");
+                let current: i64 = sweep_pdk::data_get(&key).ok().flatten().unwrap_or(100);
+                match func.as_str() {
+                    "balance" => Some(Response::result(json!(current))),
+                    "withdraw" => {
+                        let amount = args["amount"].as_i64().unwrap_or(0);
+                        if amount <= 0 || current < amount {
+                            return Some(Response::result(json!({ "ok": false, "balance": current })));
+                        }
+                        let next = current - amount;
+                        let _ = sweep_pdk::data_set(&key, next);
+                        Some(Response::result(json!({ "ok": true, "balance": next })))
+                    }
+                    _ => None,
+                }
+            }
+            Event::Command { player: Some(p), .. } => {
+                let bal: i64 = sweep_pdk::data_get(&format!("bal:{}", p.name))
+                    .ok()
+                    .flatten()
+                    .unwrap_or(100);
+                Some(Response::reply(format!("&aBalance: &f${bal}")))
+            }
+            _ => None,
+        }
+    }
+}
+
+sweep_pdk::plugin!(EconomyPlugin);
+```
+
+### `shop` plugin (depends on `economy`, calls `withdraw`, emits `shop:purchase`)
+
+```rust
+use sweep_pdk::{serde_json::{json, Value}, Command, Event, EventKind, Manifest, Plugin, Response};
+
+struct ShopPlugin;
+
+impl Plugin for ShopPlugin {
+    fn manifest() -> Manifest {
+        Manifest::new("shop", "1.0.0")
+            .depend("economy")
+            .event(EventKind::Command)
+            .command(Command::new("buy").description("Buy an item from the proxy shop"))
+    }
+
+    fn on_event(event: Event) -> Option<Response> {
+        let Event::Command { player: Some(player), args, .. } = event else {
+            return None;
+        };
+        let item = args.first().map(String::as_str).unwrap_or("rank");
+        let price = 25i64;
+
+        match sweep_pdk::call::<_, Value>(
+            "economy",
+            "withdraw",
+            &json!({ "player": player.name, "amount": price }),
+        ) {
+            Ok(res) if res["ok"].as_bool() == Some(true) => {
+                let _ = sweep_pdk::emit(
+                    "shop:purchase",
+                    &json!({ "player": player.name, "item": item, "price": price }),
+                );
+                let remaining = res["balance"].as_i64().unwrap_or(0);
+                Some(Response::reply(format!(
+                    "&aPurchased &f{item} &afor ${price}! Remaining balance: &f${remaining}"
+                )))
+            }
+            Ok(res) => {
+                let bal = res["balance"].as_i64().unwrap_or(0);
+                Some(Response::reply(format!(
+                    "&cNot enough funds (need ${price}, have ${bal})."
+                )))
+            }
+            Err(err) => Some(Response::reply(format!("&cEconomy unavailable: {err}"))),
+        }
+    }
+}
+
+sweep_pdk::plugin!(ShopPlugin);
+```
+
+Any analytics or logging plugin can subscribe with `.custom_event("shop:purchase")` (or `.all_custom_events()`) to receive `Event::Custom` broadcasts whenever a purchase succeeds.
+
 ## Building the Examples
 
 From inside an example directory (for instance `plugin-examples/welcome`):

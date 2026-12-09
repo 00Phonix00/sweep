@@ -1,27 +1,63 @@
-//! WebAssembly plugins, run with the wasmi interpreter.
-//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.10).
+//! WebAssembly plugins, run with the wasmi interpreter on dedicated worker threads.
+//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.11).
 //!
 //! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] (or
-//! [`Plugins::dispatch_to`] for plugin-owned events such as timers) with an event and
-//! gets the merged response, and plugins reach the proxy only through the [`Host`]
-//! passed to each call.
+//! [`Plugins::dispatch_to`] for plugin-owned events such as timers, or [`Plugins::notify`]
+//! for fire-and-forget notifications) with an event and gets the merged response, while
+//! plugins reach the proxy only through the [`Host`] handle passed to each call.
 
+mod deps;
 mod runtime;
 
 /// Plugin API version implemented by this host (ABI version 1).
-pub const API_VERSION: &str = "1.10";
+pub const API_VERSION: &str = "1.11";
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasmi::{Engine, Linker};
 
-use self::runtime::{LoadedPlugin, PluginState, build_engine, build_linker};
+use self::deps::DepNode;
+#[cfg(test)]
+use self::runtime::SyncInvokeError;
+use self::runtime::{
+    EnqueueError, InvokeOutcome, LoadedPlugin, PluginRegistry, PluginState, build_engine,
+    build_linker,
+};
+
+/// `[plugins]` runtime configuration in `sweep.toml`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginsConfig {
+    /// Wall-clock timeout in milliseconds for awaited plugin events and inter-plugin calls.
+    pub event_timeout_ms: u64,
+    /// Maximum number of queued events per plugin worker thread.
+    pub queue_capacity: usize,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            event_timeout_ms: 500,
+            queue_capacity: 4096,
+        }
+    }
+}
+
+/// Delivery semantics of a plugin event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventDelivery {
+    /// Response can cancel or modify proxy behaviour; awaited with a wall-clock timeout.
+    Awaited,
+    /// Pure notification whose response is ignored; enqueued fire-and-forget.
+    FireAndForget,
+}
 
 /// What plugins can ask the proxy to do: one `host_call` request (JSON with an "op"
 /// field, see docs/plugins.md) in, its JSON result out. Implemented by the proxy.
@@ -31,6 +67,15 @@ pub trait Host: Send + Sync {
 
     /// Called when a plugin traps, exhausts fuel, or fails an invocation.
     fn on_plugin_failure(&self, _plugin: &str) {}
+
+    /// Called when an event is dropped because the plugin's bounded queue is full.
+    fn on_plugin_event_dropped(&self, _plugin: &str) {}
+
+    /// Called when an awaited event or inter-plugin call exceeds `event_timeout_ms`.
+    fn on_plugin_timeout(&self, _plugin: &str) {}
+
+    /// Called after each plugin event invocation with its execution duration.
+    fn on_plugin_event_duration(&self, _plugin: &str, _duration: Duration) {}
 }
 
 /// A command a plugin registered in its manifest.
@@ -128,7 +173,7 @@ pub enum Event {
         command: String,
         args: Vec<String>,
     },
-    /// Observe-only player chat message (added in 1.1).
+    /// Player chat message (added in 1.1; cancellable since 1.5).
     Chat {
         player: Value,
         message: String,
@@ -142,12 +187,12 @@ pub enum Event {
         from: MessageSide,
     },
     /// Scheduled timer tick owned by a single plugin (added in 1.1).
-    /// Route with [`Plugins::dispatch_to`].
+    /// Route with [`Plugins::dispatch_to`] / [`Plugins::notify_to`].
     Timer {
         id: String,
     },
     /// Async HTTP response owned by a single plugin (added in 1.3).
-    /// Route with [`Plugins::dispatch_to`].
+    /// Route with [`Plugins::dispatch_to`] / [`Plugins::notify_to`].
     HttpResponse {
         id: u64,
         status: u16,
@@ -155,7 +200,7 @@ pub enum Event {
         error: Option<String>,
     },
     /// Click inside a plugin-owned GUI menu (added in 1.4).
-    /// Route with [`Plugins::dispatch_to`].
+    /// Route with [`Plugins::dispatch_to`] / [`Plugins::notify_to`].
     GuiClick {
         player: Value,
         id: String,
@@ -165,7 +210,7 @@ pub enum Event {
         key: Option<u8>,
     },
     /// Plugin-owned GUI menu closed (added in 1.4).
-    /// Route with [`Plugins::dispatch_to`].
+    /// Route with [`Plugins::dispatch_to`] / [`Plugins::notify_to`].
     GuiClose {
         player: Value,
         id: String,
@@ -178,7 +223,7 @@ pub enum Event {
         host: String,
     },
     /// Click on a proxy-side NPC (added in 1.6).
-    /// Route with [`Plugins::dispatch_to`].
+    /// Route with [`Plugins::dispatch_to`] / [`Plugins::notify_to`].
     NpcClick {
         player: Value,
         id: String,
@@ -219,9 +264,55 @@ pub enum Event {
         player: Value,
         vanished: bool,
     },
+    /// Inter-plugin RPC call routed to a single target plugin (added in 1.11).
+    Call {
+        from: String,
+        #[serde(rename = "fn")]
+        func: String,
+        args: Value,
+    },
+    /// Event-bus broadcast emitted by a plugin via `{"op":"emit"}` (added in 1.11).
+    Custom {
+        from: String,
+        channel: String,
+        data: Value,
+    },
 }
 
-/// Cancellation result for `switch` and `chat` events (boolean or message string).
+impl Event {
+    /// Classifies whether Sweep waits for a plugin response (`Awaited`) or dispatches
+    /// this event without blocking the caller (`FireAndForget`).
+    pub const fn delivery(&self) -> EventDelivery {
+        match self {
+            Self::Login { .. }
+            | Self::ChooseServer { .. }
+            | Self::Switch { .. }
+            | Self::Kicked { .. }
+            | Self::Command { .. }
+            | Self::TabComplete { .. }
+            | Self::Chat { .. }
+            | Self::ServerList { .. }
+            | Self::PlayerCommand { .. }
+            | Self::AnticheatFlag { .. }
+            | Self::Call { .. } => EventDelivery::Awaited,
+            Self::Connected { .. }
+            | Self::Disconnect { .. }
+            | Self::PluginMessage { .. }
+            | Self::Timer { .. }
+            | Self::HttpResponse { .. }
+            | Self::GuiClick { .. }
+            | Self::GuiClose { .. }
+            | Self::NpcClick { .. }
+            | Self::Enable { .. }
+            | Self::Disable { .. }
+            | Self::ServerStatus { .. }
+            | Self::Vanish { .. }
+            | Self::Custom { .. } => EventDelivery::FireAndForget,
+        }
+    }
+}
+
+/// Cancellation result for `switch`, `chat`, `player_command`, and `anticheat_flag` events.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum Cancel {
@@ -261,6 +352,8 @@ pub struct Response {
     pub version_name: Option<String>,
     pub version_protocol: Option<i32>,
     pub favicon: Option<String>,
+    /// Return value for inter-plugin `call` events (added in 1.11).
+    pub result: Option<Value>,
 }
 
 /// Metadata describing a loaded plugin (for `plugin list` and management ops).
@@ -271,6 +364,9 @@ pub struct PluginInfo {
     pub file: String,
     pub enabled: bool,
     pub events: Vec<String>,
+    pub exports: Vec<String>,
+    pub depends: Vec<String>,
+    pub soft_depends: Vec<String>,
 }
 
 /// An instantiated, initialized plugin ready to be swapped into [`Plugins`].
@@ -288,25 +384,56 @@ pub struct Plugins {
     engine: Engine,
     linker: Linker<PluginState>,
     plugins: Vec<Arc<LoadedPlugin>>,
+    config: PluginsConfig,
+    call_graph: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Plugins {
-    /// No plugins (also what tests use).
+    /// No plugins with default runtime configuration (also what tests use).
     pub fn none() -> Self {
+        Self::with_config(PluginsConfig::default())
+    }
+
+    /// No plugins with explicit runtime configuration (`event_timeout_ms`, `queue_capacity`).
+    pub fn with_config(config: PluginsConfig) -> Self {
         let engine = build_engine();
         let linker = build_linker(&engine).expect("valid host function signatures");
         Self {
             engine,
             linker,
             plugins: Vec::new(),
+            config,
+            call_graph: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Loads every `*.wasm` in `dir`, in alphabetical order, calling `sweep_init` with
-    /// `host`. A plugin that fails to load is skipped with an error log; a missing `dir`
-    /// means no plugins. Logs "loaded plugin <name> <version>" for each one.
-    pub fn load_dir(dir: &Path, host: &dyn Host) -> Result<Self> {
-        let mut plugins = Self::none();
+    /// Current runtime configuration for this plugin snapshot.
+    pub fn config(&self) -> &PluginsConfig {
+        &self.config
+    }
+
+    /// Updates the runtime configuration (e.g. `event_timeout_ms`) on this snapshot.
+    pub fn with_updated_config(&self, config: PluginsConfig) -> Self {
+        let mut next = self.clone();
+        next.config = config;
+        next
+    }
+
+    /// Loads every `*.wasm` in `dir`, resolving `depends` and `soft_depends` into
+    /// topological load order (alphabetical tie-breaking). Missing hard dependencies and
+    /// hard dependency cycles are refused with clear error logs while unrelated plugins
+    /// still load.
+    pub fn load_dir(dir: &Path, host: Arc<dyn Host>) -> Result<Self> {
+        Self::load_dir_with_config(dir, PluginsConfig::default(), host)
+    }
+
+    /// Same as [`Plugins::load_dir`] with an explicit [`PluginsConfig`].
+    pub fn load_dir_with_config(
+        dir: &Path,
+        config: PluginsConfig,
+        host: Arc<dyn Host>,
+    ) -> Result<Self> {
+        let mut plugins = Self::with_config(config.clone());
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(plugins),
@@ -333,6 +460,8 @@ impl Plugins {
         }
         wasm_files.sort_by(|a, b| a.0.cmp(&b.0));
 
+        // Phase 1: instantiate each valid `.wasm` file to read its manifest.
+        let mut candidates: Vec<Arc<LoadedPlugin>> = Vec::new();
         for (file_name, path) in wasm_files {
             let stamp = std::fs::metadata(&path)
                 .ok()
@@ -344,32 +473,64 @@ impl Plugins {
                     continue;
                 }
             };
-            if let Err(err) = plugins.load_bytes_stamped(&file_name, &bytes, stamp, host) {
-                tracing::error!("failed to load plugin `{file_name}`: {err:#}");
+            let existing_names: Vec<&str> = candidates.iter().map(|p| p.name.as_str()).collect();
+            let existing_commands: Vec<&str> = candidates
+                .iter()
+                .flat_map(|p| p.commands.iter().flat_map(CommandInfo::all_names))
+                .collect();
+            match LoadedPlugin::load(
+                &plugins.engine,
+                &plugins.linker,
+                Self::next_instance_id(),
+                &file_name,
+                None,
+                &bytes,
+                stamp,
+                Arc::clone(&host),
+                config.clone(),
+                &existing_names,
+                &existing_commands,
+            ) {
+                Ok(loaded) => candidates.push(Arc::new(loaded)),
+                Err(err) => {
+                    tracing::error!("failed to load plugin `{file_name}`: {err:#}");
+                }
             }
+        }
+
+        // Phase 2: resolve hard/soft dependencies and topological order.
+        let nodes: Vec<DepNode<'_>> = candidates
+            .iter()
+            .map(|p| DepNode {
+                name: p.name.as_str(),
+                file_name: p.file_name.as_str(),
+                depends: &p.depends,
+                soft_depends: &p.soft_depends,
+            })
+            .collect();
+        let resolved = deps::resolve_load_order(&nodes);
+        for warning in resolved.warnings {
+            tracing::warn!("{warning}");
+        }
+        for (idx, reason) in resolved.refused {
+            tracing::error!("refusing plugin `{}`: {reason}", candidates[idx].file_name);
+            candidates[idx].shutdown_immediate();
+        }
+        for idx in resolved.order {
+            let p = Arc::clone(&candidates[idx]);
+            tracing::info!("loaded plugin {} {}", p.name, p.version);
+            plugins.plugins.push(p);
         }
 
         Ok(plugins)
     }
 
-    /// Loads one plugin from wasm bytes (used by `load_dir` and tests), keeping file-name order.
-    pub fn load_bytes(&mut self, file_name: &str, wasm: &[u8], host: &dyn Host) -> Result<()> {
-        self.load_bytes_stamped(file_name, wasm, None, host)
-    }
-
-    fn load_bytes_stamped(
-        &mut self,
-        file_name: &str,
-        wasm: &[u8],
-        file_stamp: Option<(SystemTime, u64)>,
-        host: &dyn Host,
-    ) -> Result<()> {
-        let prepared = self.prepare_load(file_name, wasm, file_stamp, host)?;
-        tracing::info!("loaded plugin {} {}", prepared.0.name, prepared.0.version);
-        let pos = self
-            .plugins
-            .partition_point(|p| p.file_name < prepared.0.file_name);
-        self.plugins.insert(pos, prepared.0);
+    /// Loads one plugin from wasm bytes (used by tests), enforcing dependencies and
+    /// topological load order.
+    pub fn load_bytes(&mut self, file_name: &str, wasm: &[u8], host: Arc<dyn Host>) -> Result<()> {
+        let prepared = self.prepare_load(file_name, wasm, None, host)?;
+        let next = self.with_loaded(prepared)?;
+        self.plugins = next.plugins;
         Ok(())
     }
 
@@ -384,7 +545,7 @@ impl Plugins {
         file_name: &str,
         wasm: &[u8],
         file_stamp: Option<(SystemTime, u64)>,
-        host: &dyn Host,
+        host: Arc<dyn Host>,
     ) -> Result<PreparedPlugin> {
         self.prepare_load_with_id(file_name, Self::next_instance_id(), wasm, file_stamp, host)
     }
@@ -397,7 +558,7 @@ impl Plugins {
         id: u64,
         wasm: &[u8],
         file_stamp: Option<(SystemTime, u64)>,
-        host: &dyn Host,
+        host: Arc<dyn Host>,
     ) -> Result<PreparedPlugin> {
         if self.plugins.iter().any(|p| p.file_name == file_name) {
             bail!("plugin file `{file_name}` is already loaded");
@@ -418,6 +579,7 @@ impl Plugins {
             wasm,
             file_stamp,
             host,
+            self.config.clone(),
             &existing_names,
             &existing_commands,
         )?;
@@ -430,7 +592,7 @@ impl Plugins {
         name: &str,
         wasm: &[u8],
         file_stamp: Option<(SystemTime, u64)>,
-        host: &dyn Host,
+        host: Arc<dyn Host>,
     ) -> Result<PreparedPlugin> {
         self.prepare_reload_with_id(name, Self::next_instance_id(), wasm, file_stamp, host)
     }
@@ -443,7 +605,7 @@ impl Plugins {
         id: u64,
         wasm: &[u8],
         file_stamp: Option<(SystemTime, u64)>,
-        host: &dyn Host,
+        host: Arc<dyn Host>,
     ) -> Result<PreparedPlugin> {
         let Some(idx) = self.plugins.iter().position(|p| p.name == name) else {
             bail!("unknown plugin `{name}`");
@@ -473,35 +635,64 @@ impl Plugins {
             wasm,
             file_stamp,
             host,
+            self.config.clone(),
             &existing_names,
             &existing_commands,
         )?;
         Ok(PreparedPlugin(Arc::new(loaded)))
     }
 
-    /// Returns a new [`Plugins`] snapshot with `prepared` inserted in file-name order.
+    /// Returns a new [`Plugins`] snapshot with `prepared` inserted in topological load order,
+    /// validating hard dependencies and checking for dependency cycles.
     pub fn with_loaded(&self, prepared: PreparedPlugin) -> Result<Self> {
         if self
             .plugins
             .iter()
             .any(|p| p.file_name == prepared.0.file_name)
         {
+            prepared.0.shutdown_immediate();
             bail!("plugin file `{}` is already loaded", prepared.0.file_name);
         }
         if self.plugins.iter().any(|p| p.name == prepared.0.name) {
+            prepared.0.shutdown_immediate();
             bail!("duplicate plugin name `{}`", prepared.0.name);
         }
         let mut next = self.clone();
-        let pos = next
+        let candidate_idx = next.plugins.len();
+        next.plugins.push(prepared.0);
+        let nodes: Vec<DepNode<'_>> = next
             .plugins
-            .partition_point(|p| p.file_name < prepared.0.file_name);
-        next.plugins.insert(pos, prepared.0);
-        Ok(next)
+            .iter()
+            .map(|p| DepNode {
+                name: p.name.as_str(),
+                file_name: p.file_name.as_str(),
+                depends: &p.depends,
+                soft_depends: &p.soft_depends,
+            })
+            .collect();
+        match deps::validate_and_sort_with_candidate(&nodes, candidate_idx) {
+            Ok((order, warnings)) => {
+                for w in warnings {
+                    tracing::warn!("{w}");
+                }
+                next.plugins = order
+                    .into_iter()
+                    .map(|i| Arc::clone(&next.plugins[i]))
+                    .collect();
+                Ok(next)
+            }
+            Err(err) => {
+                next.plugins[candidate_idx].shutdown_immediate();
+                Err(err)
+            }
+        }
     }
 
-    /// Returns a new [`Plugins`] snapshot with `old_name` replaced in-place by `prepared`.
+    /// Returns a new [`Plugins`] snapshot with `old_name` replaced by `prepared`,
+    /// validating dependencies and maintaining topological load order.
     pub fn with_reloaded(&self, old_name: &str, prepared: PreparedPlugin) -> Result<Self> {
         let Some(idx) = self.plugins.iter().position(|p| p.name == old_name) else {
+            prepared.0.shutdown_immediate();
             bail!("unknown plugin `{old_name}`");
         };
         if self
@@ -510,11 +701,37 @@ impl Plugins {
             .enumerate()
             .any(|(i, p)| i != idx && p.name == prepared.0.name)
         {
+            prepared.0.shutdown_immediate();
             bail!("duplicate plugin name `{}`", prepared.0.name);
         }
         let mut next = self.clone();
         next.plugins[idx] = prepared.0;
-        Ok(next)
+        let nodes: Vec<DepNode<'_>> = next
+            .plugins
+            .iter()
+            .map(|p| DepNode {
+                name: p.name.as_str(),
+                file_name: p.file_name.as_str(),
+                depends: &p.depends,
+                soft_depends: &p.soft_depends,
+            })
+            .collect();
+        match deps::validate_and_sort_with_candidate(&nodes, idx) {
+            Ok((order, warnings)) => {
+                for w in warnings {
+                    tracing::warn!("{w}");
+                }
+                next.plugins = order
+                    .into_iter()
+                    .map(|i| Arc::clone(&next.plugins[i]))
+                    .collect();
+                Ok(next)
+            }
+            Err(err) => {
+                next.plugins[idx].shutdown_immediate();
+                Err(err)
+            }
+        }
     }
 
     /// Returns a new [`Plugins`] snapshot with `name` removed.
@@ -525,6 +742,23 @@ impl Plugins {
         let mut next = self.clone();
         next.plugins.remove(idx);
         Ok(next)
+    }
+
+    /// Names of loaded plugins that declare a hard dependency (`depends`) on `name`.
+    pub fn dependents(&self, name: &str) -> Vec<String> {
+        self.plugins
+            .iter()
+            .filter(|p| p.depends.iter().any(|d| d == name))
+            .map(|p| p.name.clone())
+            .collect()
+    }
+
+    /// Current queued event depth per loaded plugin (for `sweep_plugin_queue_depth`).
+    pub fn queue_depths(&self) -> Vec<(String, usize)> {
+        self.plugins
+            .iter()
+            .map(|p| (p.name.clone(), p.queue_depth()))
+            .collect()
     }
 
     /// Names and versions of loaded plugins, in load order.
@@ -624,29 +858,105 @@ impl Plugins {
         self.plugins.iter().any(|p| p.is_enabled() && p.limbo)
     }
 
-    /// Sends `event` to every enabled plugin subscribed to it, in load order, and merges
-    /// their responses (first value set for each field wins). `Command` and
-    /// `TabComplete` events go only to the plugin owning that command; `PluginMessage`
-    /// goes only to plugins that declared that channel. `Timer`, `HttpResponse`, `GuiClick`,
-    /// `GuiClose`, and `NpcClick` events are plugin-owned and must be sent with [`Plugins::dispatch_to`].
-    pub fn dispatch(&self, event: &Event, host: &dyn Host) -> Response {
-        if matches!(
-            event,
-            Event::Timer { .. }
-                | Event::HttpResponse { .. }
-                | Event::GuiClick { .. }
-                | Event::GuiClose { .. }
-                | Event::NpcClick { .. }
-        ) {
+    fn registry_snapshot(&self) -> Arc<PluginRegistry> {
+        Arc::new(PluginRegistry {
+            plugins: self.plugins.clone(),
+            config: self.config.clone(),
+            call_graph: Arc::clone(&self.call_graph),
+        })
+    }
+
+    fn event_timeout(&self) -> Duration {
+        Duration::from_millis(self.config.event_timeout_ms.max(1))
+    }
+
+    /// Enqueues a fire-and-forget notification to every enabled subscribed plugin without
+    /// waiting for wasm execution. Drops silently (counting `on_plugin_event_dropped`) if a
+    /// plugin's bounded queue is full.
+    pub fn notify(&self, event: &Event, host: Arc<dyn Host>) {
+        if is_plugin_owned_event(event) {
+            tracing::warn!(
+                "plugin-owned event `{}` must be dispatched with Plugins::dispatch_to / notify_to",
+                event_meta(event).name
+            );
+            return;
+        }
+        let meta = event_meta(event);
+        let mut encoded: Option<Vec<u8>> = None;
+        let mut registry: Option<Arc<PluginRegistry>> = None;
+
+        for plugin in &self.plugins {
+            if !plugin_accepts_event(plugin, meta) {
+                continue;
+            }
+            let bytes = match encoded {
+                Some(ref bytes) => bytes,
+                None => match serde_json::to_vec(event) {
+                    Ok(bytes) => encoded.insert(bytes),
+                    Err(err) => {
+                        tracing::error!("failed to serialize plugin event `{}`: {err}", meta.name);
+                        return;
+                    }
+                },
+            };
+            let reg = registry
+                .get_or_insert_with(|| self.registry_snapshot())
+                .clone();
+            if let Err(EnqueueError::Full) =
+                plugin.enqueue_notify(bytes.clone(), Arc::clone(&host), reg)
+            {
+                host.on_plugin_event_dropped(&plugin.name);
+            }
+        }
+    }
+
+    /// Enqueues a fire-and-forget notification to a single named plugin without waiting.
+    pub fn notify_to(&self, plugin: &str, event: &Event, host: Arc<dyn Host>) {
+        let meta = event_meta(event);
+        let Some(target) = self.plugins.iter().find(|p| p.name == plugin) else {
+            return;
+        };
+        if !plugin_accepts_event(target, meta) {
+            return;
+        }
+        let bytes = match serde_json::to_vec(event) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::error!("failed to serialize plugin event `{}`: {err}", meta.name);
+                return;
+            }
+        };
+        let reg = self.registry_snapshot();
+        if let Err(EnqueueError::Full) = target.enqueue_notify(bytes, Arc::clone(&host), reg) {
+            host.on_plugin_event_dropped(&target.name);
+        }
+    }
+
+    /// Sends `event` to every enabled plugin subscribed to it, in load order.
+    ///
+    /// - Pure notifications (`EventDelivery::FireAndForget`) are enqueued without waiting
+    ///   and immediately return `Response::default()`.
+    /// - Response-bearing events (`EventDelivery::Awaited`) are executed on each plugin's
+    ///   dedicated worker thread and awaited asynchronously up to `event_timeout_ms`, merging
+    ///   responses with first-wins semantics.
+    pub async fn dispatch(&self, event: &Event, host: Arc<dyn Host>) -> Response {
+        if is_plugin_owned_event(event) {
             tracing::warn!(
                 "plugin-owned event `{}` must be dispatched with Plugins::dispatch_to",
                 event_meta(event).name
             );
             return Response::default();
         }
+        if event.delivery() == EventDelivery::FireAndForget {
+            self.notify(event, host);
+            return Response::default();
+        }
+
         let meta = event_meta(event);
         let mut encoded: Option<Vec<u8>> = None;
+        let mut registry: Option<Arc<PluginRegistry>> = None;
         let mut merged = Response::default();
+        let wait_timeout = self.event_timeout();
 
         for plugin in &self.plugins {
             if !plugin_accepts_event(plugin, meta) {
@@ -662,8 +972,26 @@ impl Plugins {
                     }
                 },
             };
-            if let Some(resp) = plugin.invoke_event(bytes, host) {
-                merge_response(&mut merged, resp);
+            let reg = registry
+                .get_or_insert_with(|| self.registry_snapshot())
+                .clone();
+            let deadline = Instant::now() + wait_timeout;
+            match plugin.enqueue_awaited(bytes.clone(), Arc::clone(&host), reg, deadline) {
+                Ok(rx) => match tokio::time::timeout(wait_timeout, rx).await {
+                    Ok(Ok(InvokeOutcome::Ok(Some(resp)))) => merge_response(&mut merged, *resp),
+                    Ok(Ok(
+                        InvokeOutcome::Ok(None) | InvokeOutcome::Failed | InvokeOutcome::Cancelled,
+                    ))
+                    | Ok(Err(_)) => {}
+                    Err(_) => {
+                        host.on_plugin_timeout(&plugin.name);
+                        plugin.log_timeout_rate_limited(meta.name);
+                    }
+                },
+                Err(EnqueueError::Full) => {
+                    host.on_plugin_event_dropped(&plugin.name);
+                }
+                Err(EnqueueError::Closed) => {}
             }
         }
 
@@ -673,18 +1001,24 @@ impl Plugins {
     /// Dispatches `login` to every enabled plugin subscribed to `"login"`, in load order,
     /// returning the merged [`Response`] (first value wins) along with `(plugin, hold_ms)`
     /// for each plugin that requested a hold without denying in the same response.
-    pub fn dispatch_login(&self, event: &Event, host: &dyn Host) -> (Response, Vec<(String, u64)>) {
+    pub async fn dispatch_login(
+        &self,
+        event: &Event,
+        host: Arc<dyn Host>,
+    ) -> (Response, Vec<(String, u64)>) {
         if !matches!(event, Event::Login { .. }) {
             tracing::warn!(
                 "dispatch_login called with non-login event `{}`",
                 event_meta(event).name
             );
-            return (self.dispatch(event, host), Vec::new());
+            return (self.dispatch(event, host).await, Vec::new());
         }
         let meta = event_meta(event);
         let mut encoded: Option<Vec<u8>> = None;
+        let mut registry: Option<Arc<PluginRegistry>> = None;
         let mut merged = Response::default();
         let mut holds = Vec::new();
+        let wait_timeout = self.event_timeout();
 
         for plugin in &self.plugins {
             if !plugin_accepts_event(plugin, meta) {
@@ -700,13 +1034,33 @@ impl Plugins {
                     }
                 },
             };
-            if let Some(resp) = plugin.invoke_event(bytes, host) {
-                if resp.deny.is_none()
-                    && let Some(ms) = resp.hold
-                {
-                    holds.push((plugin.name.clone(), ms));
+            let reg = registry
+                .get_or_insert_with(|| self.registry_snapshot())
+                .clone();
+            let deadline = Instant::now() + wait_timeout;
+            match plugin.enqueue_awaited(bytes.clone(), Arc::clone(&host), reg, deadline) {
+                Ok(rx) => match tokio::time::timeout(wait_timeout, rx).await {
+                    Ok(Ok(InvokeOutcome::Ok(Some(resp)))) => {
+                        if resp.deny.is_none()
+                            && let Some(ms) = resp.hold
+                        {
+                            holds.push((plugin.name.clone(), ms));
+                        }
+                        merge_response(&mut merged, *resp);
+                    }
+                    Ok(Ok(
+                        InvokeOutcome::Ok(None) | InvokeOutcome::Failed | InvokeOutcome::Cancelled,
+                    ))
+                    | Ok(Err(_)) => {}
+                    Err(_) => {
+                        host.on_plugin_timeout(&plugin.name);
+                        plugin.log_timeout_rate_limited(meta.name);
+                    }
+                },
+                Err(EnqueueError::Full) => {
+                    host.on_plugin_event_dropped(&plugin.name);
                 }
-                merge_response(&mut merged, resp);
+                Err(EnqueueError::Closed) => {}
             }
         }
 
@@ -715,9 +1069,11 @@ impl Plugins {
 
     /// Sends `event` only to the named `plugin` if it is loaded, enabled, and subscribed
     /// to the event (also enforcing command ownership and channel declaration).
-    ///
-    /// Used by the host for plugin-owned events such as [`Event::Timer`].
-    pub fn dispatch_to(&self, plugin: &str, event: &Event, host: &dyn Host) -> Response {
+    pub async fn dispatch_to(&self, plugin: &str, event: &Event, host: Arc<dyn Host>) -> Response {
+        if event.delivery() == EventDelivery::FireAndForget {
+            self.notify_to(plugin, event, host);
+            return Response::default();
+        }
         let meta = event_meta(event);
         let Some(target) = self.plugins.iter().find(|p| p.name == plugin) else {
             return Response::default();
@@ -732,8 +1088,255 @@ impl Plugins {
                 return Response::default();
             }
         };
-        target.invoke_event(&bytes, host).unwrap_or_default()
+        let wait_timeout = self.event_timeout();
+        let deadline = Instant::now() + wait_timeout;
+        let reg = self.registry_snapshot();
+        match target.enqueue_awaited(bytes, Arc::clone(&host), reg, deadline) {
+            Ok(rx) => match tokio::time::timeout(wait_timeout, rx).await {
+                Ok(Ok(InvokeOutcome::Ok(Some(resp)))) => *resp,
+                Ok(Ok(
+                    InvokeOutcome::Ok(None) | InvokeOutcome::Failed | InvokeOutcome::Cancelled,
+                ))
+                | Ok(Err(_)) => Response::default(),
+                Err(_) => {
+                    host.on_plugin_timeout(&target.name);
+                    target.log_timeout_rate_limited(meta.name);
+                    Response::default()
+                }
+            },
+            Err(EnqueueError::Full) => {
+                host.on_plugin_event_dropped(&target.name);
+                Response::default()
+            }
+            Err(EnqueueError::Closed) => Response::default(),
+        }
     }
+
+    /// Stops accepting new events on `plugin`, cancels any queued backlog, delivers
+    /// `Event::Disable { reason }` (if subscribed), waits up to `event_timeout_ms`, and
+    /// shuts down the plugin's worker thread cleanly.
+    pub async fn dispatch_disable_and_shutdown(
+        &self,
+        plugin: &str,
+        reason: DisableReason,
+        host: Arc<dyn Host>,
+    ) {
+        let Some(target) = self.plugins.iter().find(|p| p.name == plugin) else {
+            return;
+        };
+        let event_bytes = if target.is_enabled() && target.subscribes_to("disable") {
+            serde_json::to_vec(&Event::Disable { reason }).ok()
+        } else {
+            None
+        };
+        let done_rx = target.shutdown_with_disable(event_bytes, host, self.registry_snapshot());
+        let wait_timeout = self.event_timeout();
+        if tokio::time::timeout(wait_timeout, done_rx).await.is_err() {
+            tracing::warn!(
+                "[plugin {plugin}] timed out waiting for shutdown/disable after {}ms",
+                wait_timeout.as_millis()
+            );
+        }
+    }
+
+    /// Delivers `Event::Disable { reason: DisableReason::Shutdown }` to all loaded plugins
+    /// and shuts down their worker threads cleanly, bounding total wait to `event_timeout_ms`.
+    pub async fn dispatch_shutdown_all(&self, host: Arc<dyn Host>) {
+        if self.plugins.is_empty() {
+            return;
+        }
+        let disable_bytes = serde_json::to_vec(&Event::Disable {
+            reason: DisableReason::Shutdown,
+        })
+        .ok();
+        let reg = self.registry_snapshot();
+        let mut waiters = Vec::with_capacity(self.plugins.len());
+        for plugin in &self.plugins {
+            let bytes = if plugin.is_enabled() && plugin.subscribes_to("disable") {
+                disable_bytes.clone()
+            } else {
+                None
+            };
+            let rx = plugin.shutdown_with_disable(bytes, Arc::clone(&host), Arc::clone(&reg));
+            waiters.push((plugin.name.clone(), rx));
+        }
+        let deadline = tokio::time::Instant::now() + self.event_timeout();
+        for (name, rx) in waiters {
+            if tokio::time::timeout_at(deadline, rx).await.is_err() {
+                tracing::warn!("[plugin {name}] timed out during shutdown disable");
+            }
+        }
+    }
+
+    /// Waits until every currently queued event across all loaded plugins has finished
+    /// executing on its worker thread. Useful in tests to synchronize after fire-and-forget
+    /// notifications.
+    pub async fn flush(&self) {
+        let receivers: Vec<_> = self
+            .plugins
+            .iter()
+            .filter_map(|p| p.flush_async())
+            .collect();
+        for rx in receivers {
+            let _ = rx.await;
+        }
+    }
+
+    /// Blocking test helper: waits until all currently queued events finish on worker threads.
+    #[cfg(test)]
+    pub fn flush_blocking(&self) {
+        for plugin in &self.plugins {
+            plugin.flush_sync();
+        }
+    }
+
+    /// Blocking test helper exercising the real worker threads synchronously for unit tests.
+    #[cfg(test)]
+    pub fn dispatch_blocking(&self, event: &Event, host: Arc<dyn Host>) -> Response {
+        if is_plugin_owned_event(event) {
+            tracing::warn!(
+                "plugin-owned event `{}` must be dispatched with Plugins::dispatch_to",
+                event_meta(event).name
+            );
+            return Response::default();
+        }
+        let meta = event_meta(event);
+        let mut encoded: Option<Vec<u8>> = None;
+        let mut registry: Option<Arc<PluginRegistry>> = None;
+        let mut merged = Response::default();
+        let wait_timeout = self.event_timeout();
+
+        for plugin in &self.plugins {
+            if !plugin_accepts_event(plugin, meta) {
+                continue;
+            }
+            let bytes = match encoded {
+                Some(ref bytes) => bytes,
+                None => match serde_json::to_vec(event) {
+                    Ok(bytes) => encoded.insert(bytes),
+                    Err(err) => {
+                        tracing::error!("failed to serialize plugin event `{}`: {err}", meta.name);
+                        return merged;
+                    }
+                },
+            };
+            let reg = registry
+                .get_or_insert_with(|| self.registry_snapshot())
+                .clone();
+            match plugin.invoke_sync(
+                bytes.clone(),
+                Arc::clone(&host),
+                reg,
+                vec![plugin.name.clone()],
+                wait_timeout,
+            ) {
+                Ok(InvokeOutcome::Ok(Some(resp))) => merge_response(&mut merged, *resp),
+                Ok(InvokeOutcome::Ok(None) | InvokeOutcome::Failed | InvokeOutcome::Cancelled)
+                | Err(SyncInvokeError::Closed) => {}
+                Err(SyncInvokeError::Full) => host.on_plugin_event_dropped(&plugin.name),
+                Err(SyncInvokeError::Timeout) => {
+                    host.on_plugin_timeout(&plugin.name);
+                    plugin.log_timeout_rate_limited(meta.name);
+                }
+            }
+        }
+        merged
+    }
+
+    /// Blocking test helper for `dispatch_login`.
+    #[cfg(test)]
+    pub fn dispatch_login_blocking(
+        &self,
+        event: &Event,
+        host: Arc<dyn Host>,
+    ) -> (Response, Vec<(String, u64)>) {
+        if !matches!(event, Event::Login { .. }) {
+            return (self.dispatch_blocking(event, host), Vec::new());
+        }
+        let meta = event_meta(event);
+        let mut encoded: Option<Vec<u8>> = None;
+        let mut registry: Option<Arc<PluginRegistry>> = None;
+        let mut merged = Response::default();
+        let mut holds = Vec::new();
+        let wait_timeout = self.event_timeout();
+
+        for plugin in &self.plugins {
+            if !plugin_accepts_event(plugin, meta) {
+                continue;
+            }
+            let bytes = match encoded {
+                Some(ref bytes) => bytes,
+                None => match serde_json::to_vec(event) {
+                    Ok(bytes) => encoded.insert(bytes),
+                    Err(err) => {
+                        tracing::error!("failed to serialize plugin event `{}`: {err}", meta.name);
+                        return (merged, holds);
+                    }
+                },
+            };
+            let reg = registry
+                .get_or_insert_with(|| self.registry_snapshot())
+                .clone();
+            if let Ok(InvokeOutcome::Ok(Some(resp))) = plugin.invoke_sync(
+                bytes.clone(),
+                Arc::clone(&host),
+                reg,
+                vec![plugin.name.clone()],
+                wait_timeout,
+            ) {
+                if resp.deny.is_none()
+                    && let Some(ms) = resp.hold
+                {
+                    holds.push((plugin.name.clone(), ms));
+                }
+                merge_response(&mut merged, *resp);
+            }
+        }
+        (merged, holds)
+    }
+
+    /// Blocking test helper for `dispatch_to`.
+    #[cfg(test)]
+    pub fn dispatch_to_blocking(
+        &self,
+        plugin: &str,
+        event: &Event,
+        host: Arc<dyn Host>,
+    ) -> Response {
+        let meta = event_meta(event);
+        let Some(target) = self.plugins.iter().find(|p| p.name == plugin) else {
+            return Response::default();
+        };
+        if !plugin_accepts_event(target, meta) {
+            return Response::default();
+        }
+        let Ok(bytes) = serde_json::to_vec(event) else {
+            return Response::default();
+        };
+        let wait_timeout = self.event_timeout();
+        match target.invoke_sync(
+            bytes,
+            host,
+            self.registry_snapshot(),
+            vec![target.name.clone()],
+            wait_timeout,
+        ) {
+            Ok(InvokeOutcome::Ok(Some(resp))) => *resp,
+            _ => Response::default(),
+        }
+    }
+}
+
+fn is_plugin_owned_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Timer { .. }
+            | Event::HttpResponse { .. }
+            | Event::GuiClick { .. }
+            | Event::GuiClose { .. }
+            | Event::NpcClick { .. }
+            | Event::Call { .. }
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -741,6 +1344,8 @@ struct EventMeta<'a> {
     name: &'static str,
     command: Option<&'a str>,
     channel: Option<&'a str>,
+    custom_channel: Option<&'a str>,
+    call_fn: Option<&'a str>,
 }
 
 fn event_meta(event: &Event) -> EventMeta<'_> {
@@ -749,117 +1354,184 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
             name: "login",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::ChooseServer { .. } => EventMeta {
             name: "choose_server",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Switch { .. } => EventMeta {
             name: "switch",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Kicked { .. } => EventMeta {
             name: "kicked",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Connected { .. } => EventMeta {
             name: "connected",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Disconnect { .. } => EventMeta {
             name: "disconnect",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Command { command, .. } => EventMeta {
             name: "command",
             command: Some(command.as_str()),
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::TabComplete { command, .. } => EventMeta {
             name: "tab_complete",
             command: Some(command.as_str()),
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Chat { .. } => EventMeta {
             name: "chat",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::PluginMessage { channel, .. } => EventMeta {
             name: "plugin_message",
             command: None,
             channel: Some(channel.as_str()),
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Timer { .. } => EventMeta {
             name: "timer",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::HttpResponse { .. } => EventMeta {
             name: "http_response",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::GuiClick { .. } => EventMeta {
             name: "gui_click",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::GuiClose { .. } => EventMeta {
             name: "gui_close",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::ServerList { .. } => EventMeta {
             name: "server_list",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::NpcClick { .. } => EventMeta {
             name: "npc_click",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Enable { .. } => EventMeta {
             name: "enable",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Disable { .. } => EventMeta {
             name: "disable",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::ServerStatus { .. } => EventMeta {
             name: "server_status",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::PlayerCommand { .. } => EventMeta {
             name: "player_command",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::AnticheatFlag { .. } => EventMeta {
             name: "anticheat_flag",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
         },
         Event::Vanish { .. } => EventMeta {
             name: "vanish",
             command: None,
             channel: None,
+            custom_channel: None,
+            call_fn: None,
+        },
+        Event::Call { func, .. } => EventMeta {
+            name: "call",
+            command: None,
+            channel: None,
+            custom_channel: None,
+            call_fn: Some(func.as_str()),
+        },
+        Event::Custom { channel, .. } => EventMeta {
+            name: "custom",
+            command: None,
+            channel: None,
+            custom_channel: Some(channel.as_str()),
+            call_fn: None,
         },
     }
 }
 
 fn plugin_accepts_event(plugin: &LoadedPlugin, meta: EventMeta<'_>) -> bool {
-    if !plugin.is_enabled() || !plugin.subscribes_to(meta.name) {
+    if !plugin.is_enabled() {
+        return false;
+    }
+    if let Some(func) = meta.call_fn {
+        return plugin.exports_fn(func);
+    }
+    if let Some(custom_ch) = meta.custom_channel {
+        return plugin.subscribes_to_custom(custom_ch);
+    }
+    if !plugin.subscribes_to(meta.name) {
         return false;
     }
     if let Some(cmd) = meta.command
@@ -922,6 +1594,9 @@ fn merge_response(acc: &mut Response, next: Response) {
     }
     if acc.favicon.is_none() {
         acc.favicon = next.favicon;
+    }
+    if acc.result.is_none() {
+        acc.result = next.result;
     }
 }
 
@@ -1063,11 +1738,13 @@ mod tests {
 
     #[test]
     fn loads_minimal_plugin_reads_manifest_list_and_commands() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let manifest = r#"{"abi":1,"name":"welcome","version":"1.2.3","events":["connected","command"],"commands":[{"name":"hello","description":"Say hello","permission":"welcome.hello"}]}"#;
         let wasm = simple_plugin_wat(manifest, None);
-        plugins.load_bytes("welcome.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("welcome.wasm", &wasm, host.clone())
+            .unwrap();
 
         assert_eq!(
             plugins.list(),
@@ -1087,7 +1764,7 @@ mod tests {
 
     #[test]
     fn dispatch_delivers_exact_event_json_and_merges_first_wins() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         // Plugin 1: echoes event JSON to host_call, sets deny & server
@@ -1136,8 +1813,12 @@ mod tests {
         let r2 = r#"{"deny":"second deny","cancel":"beta cancel"}"#;
         let p2 = simple_plugin_wat(m2, Some(r2));
 
-        plugins.load_bytes("01_alpha.wasm", &p1, &host).unwrap();
-        plugins.load_bytes("02_beta.wasm", &p2, &host).unwrap();
+        plugins
+            .load_bytes("01_alpha.wasm", &p1, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("02_beta.wasm", &p2, host.clone())
+            .unwrap();
 
         let player = json!({
             "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5",
@@ -1146,11 +1827,11 @@ mod tests {
             "server": null,
             "protocol": 774
         });
-        let resp = plugins.dispatch(
+        let resp = plugins.dispatch_blocking(
             &Event::Login {
                 player: player.clone(),
             },
-            &host,
+            host.clone(),
         );
 
         assert_eq!(resp.deny.as_deref(), Some("first deny"));
@@ -1336,7 +2017,7 @@ mod tests {
 
     #[test]
     fn host_call_round_trip_returns_host_json_to_plugin() {
-        let host = FakeHost::with_reply(json!({"reply": "from host"}));
+        let host = Arc::new(FakeHost::with_reply(json!({"reply": "from host"})));
         let mut plugins = Plugins::none();
 
         // Plugin sends {"op":"players"} to host_call and returns whatever host_call wrote back!
@@ -1378,13 +2059,13 @@ mod tests {
             req.len()
         );
         let wasm = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("hc.wasm", &wasm, &host).unwrap();
+        plugins.load_bytes("hc.wasm", &wasm, host.clone()).unwrap();
 
-        let resp = plugins.dispatch(
+        let resp = plugins.dispatch_blocking(
             &Event::Disconnect {
                 player: json!({"name": "Notch"}),
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(resp.reply.as_deref(), Some("from host"));
         assert_eq!(
@@ -1394,18 +2075,18 @@ mod tests {
 
         // Host returning null -> host_call returns 0 -> sweep_event returns 0 -> no response
         *host.reply.lock().unwrap() = Value::Null;
-        let resp_null = plugins.dispatch(
+        let resp_null = plugins.dispatch_blocking(
             &Event::Disconnect {
                 player: json!({"name": "Notch"}),
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(resp_null, Response::default());
     }
 
     #[test]
     fn host_call_invalid_json_returns_error_object() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let m = r#"{"abi":1,"name":"badjson","version":"1.0","events":["disconnect"]}"#;
         let bad = "not json{";
@@ -1454,9 +2135,11 @@ mod tests {
             bad.len()
         );
         let wasm = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("badjson.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("badjson.wasm", &wasm, host.clone())
+            .unwrap();
 
-        let _ = plugins.dispatch(&Event::Disconnect { player: json!({}) }, &host);
+        let _ = plugins.dispatch_blocking(&Event::Disconnect { player: json!({}) }, host.clone());
         let recorded = host.recorded();
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].1.get("error").is_some());
@@ -1464,8 +2147,11 @@ mod tests {
 
     #[test]
     fn infinite_loop_runs_out_of_fuel_and_disables_after_five_failures() {
-        let host = FakeHost::default();
-        let mut plugins = Plugins::none();
+        let host = Arc::new(FakeHost::default());
+        let mut plugins = Plugins::with_config(PluginsConfig {
+            event_timeout_ms: 300_000,
+            ..Default::default()
+        });
         let m = r#"{"abi":1,"name":"looper","version":"1.0","events":["login"],"commands":[{"name":"loopcmd"}]}"#;
         // Burn multiple fuel units per branch so debug-mode tests finish quickly.
         let loop_body = r#"(local $x i32)
@@ -1483,25 +2169,33 @@ mod tests {
                 (br $l)
             )"#;
         let wasm = build_wat(m, None, loop_body);
-        plugins.load_bytes("looper.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("looper.wasm", &wasm, host.clone())
+            .unwrap();
         assert_eq!(plugins.commands().len(), 1);
 
         let ev = Event::Login {
             player: json!({"name": "Notch"}),
         };
         for _ in 0..4 {
-            assert_eq!(plugins.dispatch(&ev, &host), Response::default());
+            assert_eq!(
+                plugins.dispatch_blocking(&ev, host.clone()),
+                Response::default()
+            );
             assert_eq!(plugins.commands().len(), 1);
         }
         // 5th consecutive failure disables the plugin
-        assert_eq!(plugins.dispatch(&ev, &host), Response::default());
+        assert_eq!(
+            plugins.dispatch_blocking(&ev, host.clone()),
+            Response::default()
+        );
         assert!(plugins.commands().is_empty());
         assert!(!plugins.plugins[0].is_enabled());
     }
 
     #[test]
     fn memory_limit_and_log_and_failure_reset() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         // > 64 MiB initial memory (1025 * 64 KiB) must fail to instantiate
@@ -1514,7 +2208,11 @@ mod tests {
             )"#,
         )
         .unwrap();
-        assert!(plugins.load_bytes("big.wasm", &too_big, &host).is_err());
+        assert!(
+            plugins
+                .load_bytes("big.wasm", &too_big, host.clone())
+                .is_err()
+        );
 
         // Plugin that traps when input length > 0? No: traps on Login, succeeds on Disconnect
         let m = r#"{"abi":1,"name":"flaky","version":"1.0","events":["login","disconnect"]}"#;
@@ -1559,27 +2257,44 @@ mod tests {
             r_ok.len()
         );
         let flaky = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("flaky.wasm", &flaky, &host).unwrap();
+        plugins
+            .load_bytes("flaky.wasm", &flaky, host.clone())
+            .unwrap();
 
         let login = Event::Login { player: json!({}) };
         let disc = Event::Disconnect { player: json!({}) };
         // 4 failures, then 1 success resets counter, then 4 more failures keeps plugin enabled
         for _ in 0..4 {
-            assert_eq!(plugins.dispatch(&login, &host), Response::default());
+            assert_eq!(
+                plugins.dispatch_blocking(&login, host.clone()),
+                Response::default()
+            );
         }
-        assert_eq!(plugins.dispatch(&disc, &host).reply.as_deref(), Some("ok"));
+        assert_eq!(
+            plugins
+                .dispatch_blocking(&disc, host.clone())
+                .reply
+                .as_deref(),
+            Some("ok")
+        );
         for _ in 0..4 {
-            assert_eq!(plugins.dispatch(&login, &host), Response::default());
+            assert_eq!(
+                plugins.dispatch_blocking(&login, host.clone()),
+                Response::default()
+            );
         }
         assert!(plugins.plugins[0].is_enabled());
         // One more failure (5th in a row) disables it
-        assert_eq!(plugins.dispatch(&login, &host), Response::default());
+        assert_eq!(
+            plugins.dispatch_blocking(&login, host.clone()),
+            Response::default()
+        );
         assert!(!plugins.plugins[0].is_enabled());
     }
 
     #[test]
     fn command_routing_and_validation_rules() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
 
         // Unknown import fails
         let bad_import = wat::parse_str(
@@ -1595,22 +2310,32 @@ mod tests {
         let mut plugins = Plugins::none();
         assert!(
             plugins
-                .load_bytes("bad_import.wasm", &bad_import, &host)
+                .load_bytes("bad_import.wasm", &bad_import, host.clone())
                 .is_err()
         );
 
         // ABI != 1 fails
         let bad_abi = simple_plugin_wat(r#"{"abi":2,"name":"v2","version":"1.0"}"#, None);
-        assert!(plugins.load_bytes("v2.wasm", &bad_abi, &host).is_err());
+        assert!(
+            plugins
+                .load_bytes("v2.wasm", &bad_abi, host.clone())
+                .is_err()
+        );
 
         // Duplicate name fails
         let p_one = simple_plugin_wat(
             r#"{"abi":1,"name":"dup","version":"1.0","events":["command"],"commands":[{"name":"server"},{"name":"ping"}]}"#,
             Some(r#"{"reply":"pong"}"#),
         );
-        plugins.load_bytes("one.wasm", &p_one, &host).unwrap();
+        plugins
+            .load_bytes("one.wasm", &p_one, host.clone())
+            .unwrap();
         let p_dup = simple_plugin_wat(r#"{"abi":1,"name":"dup","version":"1.0"}"#, None);
-        assert!(plugins.load_bytes("two.wasm", &p_dup, &host).is_err());
+        assert!(
+            plugins
+                .load_bytes("two.wasm", &p_dup, host.clone())
+                .is_err()
+        );
 
         // Reserved command "server" skipped, "ping" kept
         let cmds = plugins.commands();
@@ -1623,38 +2348,40 @@ mod tests {
             r#"{"abi":1,"name":"otherp","version":"1.0","events":["command"],"commands":[{"name":"ping"},{"name":"hello"}]}"#,
             Some(r#"{"reply":"hi"}"#),
         );
-        plugins.load_bytes("three.wasm", &p_two, &host).unwrap();
+        plugins
+            .load_bytes("three.wasm", &p_two, host.clone())
+            .unwrap();
         let cmd_names: Vec<_> = plugins.commands().into_iter().map(|c| c.name).collect();
         assert_eq!(cmd_names, vec!["ping", "hello"]);
 
         // Command dispatch goes only to owning plugin
-        let r_ping = plugins.dispatch(
+        let r_ping = plugins.dispatch_blocking(
             &Event::Command {
                 player: None,
                 command: "ping".into(),
                 args: vec![],
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(r_ping.reply.as_deref(), Some("pong"));
 
-        let r_hello = plugins.dispatch(
+        let r_hello = plugins.dispatch_blocking(
             &Event::Command {
                 player: None,
                 command: "hello".into(),
                 args: vec![],
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(r_hello.reply.as_deref(), Some("hi"));
 
-        let r_none = plugins.dispatch(
+        let r_none = plugins.dispatch_blocking(
             &Event::Command {
                 player: None,
                 command: "unknown".into(),
                 args: vec![],
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(r_none.reply, None);
 
@@ -1663,33 +2390,35 @@ mod tests {
             r#"{"abi":1,"name":"tabp","version":"1.0","events":["tab_complete"],"commands":[{"name":"tabcmd"}]}"#,
             Some(r#"{"suggestions":["one","two"]}"#),
         );
-        plugins.load_bytes("four.wasm", &p_tab, &host).unwrap();
-        let tab_ok = plugins.dispatch(
+        plugins
+            .load_bytes("four.wasm", &p_tab, host.clone())
+            .unwrap();
+        let tab_ok = plugins.dispatch_blocking(
             &Event::TabComplete {
                 player: json!({"name": "Notch"}),
                 command: "tabcmd".into(),
                 args: vec!["".into()],
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(
             tab_ok.suggestions,
             Some(vec!["one".to_string(), "two".to_string()])
         );
-        let tab_wrong = plugins.dispatch(
+        let tab_wrong = plugins.dispatch_blocking(
             &Event::TabComplete {
                 player: json!({"name": "Notch"}),
                 command: "ping".into(),
                 args: vec!["".into()],
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(tab_wrong.suggestions, None);
     }
 
     #[test]
     fn sweep_free_called_on_init_and_event_buffers() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let m = r#"{"abi":1,"name":"freecheck","version":"1.0","events":["disconnect"]}"#;
         let r = r#"{"reply":"done"}"#;
@@ -1737,11 +2466,25 @@ mod tests {
             r.len()
         );
         let wasm = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("free.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("free.wasm", &wasm, host.clone())
+            .unwrap();
 
         let ev = Event::Disconnect { player: json!({}) };
-        assert_eq!(plugins.dispatch(&ev, &host).reply.as_deref(), Some("done"));
-        assert_eq!(plugins.dispatch(&ev, &host).reply.as_deref(), Some("done"));
+        assert_eq!(
+            plugins
+                .dispatch_blocking(&ev, host.clone())
+                .reply
+                .as_deref(),
+            Some("done")
+        );
+        assert_eq!(
+            plugins
+                .dispatch_blocking(&ev, host.clone())
+                .reply
+                .as_deref(),
+            Some("done")
+        );
 
         let calls = host.recorded();
         assert_eq!(calls.len(), 2);
@@ -1753,11 +2496,11 @@ mod tests {
 
     #[test]
     fn load_dir_missing_and_alphabetical_order() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("nope");
         assert!(
-            Plugins::load_dir(&missing, &host)
+            Plugins::load_dir(&missing, host.clone())
                 .unwrap()
                 .list()
                 .is_empty()
@@ -1769,7 +2512,7 @@ mod tests {
         std::fs::write(dir.path().join("a.wasm"), a).unwrap();
         std::fs::write(dir.path().join("ignore.txt"), b"not wasm").unwrap();
 
-        let loaded = Plugins::load_dir(dir.path(), &host).unwrap();
+        let loaded = Plugins::load_dir(dir.path(), host.clone()).unwrap();
         assert_eq!(
             loaded.list(),
             vec![
@@ -1819,30 +2562,30 @@ mod tests {
 
     #[test]
     fn dispatch_to_routes_timer_only_to_owning_subscribed_plugin() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         let p_a = echo_event_wat(r#"{"abi":1,"name":"alpha","version":"1.0","events":["timer"]}"#);
         let p_b = echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.0","events":["timer"]}"#);
         let p_c = echo_event_wat(r#"{"abi":1,"name":"gamma","version":"1.0","events":[]}"#);
 
-        plugins.load_bytes("a.wasm", &p_a, &host).unwrap();
-        plugins.load_bytes("b.wasm", &p_b, &host).unwrap();
-        plugins.load_bytes("c.wasm", &p_c, &host).unwrap();
+        plugins.load_bytes("a.wasm", &p_a, host.clone()).unwrap();
+        plugins.load_bytes("b.wasm", &p_b, host.clone()).unwrap();
+        plugins.load_bytes("c.wasm", &p_c, host.clone()).unwrap();
 
         let ev = Event::Timer {
             id: "tick".to_string(),
         };
 
         // dispatch() must never broadcast Event::Timer.
-        let _ = plugins.dispatch(&ev, &host);
+        let _ = plugins.dispatch_blocking(&ev, host.clone());
         assert!(host.recorded().is_empty());
 
         // dispatch_to("beta", ...) delivers only to beta.
-        let _ = plugins.dispatch_to("beta", &ev, &host);
+        let _ = plugins.dispatch_to_blocking("beta", &ev, host.clone());
         // Unknown or unsubscribed plugins receive nothing.
-        let _ = plugins.dispatch_to("gamma", &ev, &host);
-        let _ = plugins.dispatch_to("missing", &ev, &host);
+        let _ = plugins.dispatch_to_blocking("gamma", &ev, host.clone());
+        let _ = plugins.dispatch_to_blocking("missing", &ev, host.clone());
 
         let recorded = host.recorded();
         assert_eq!(recorded.len(), 1);
@@ -1852,23 +2595,27 @@ mod tests {
 
     #[test]
     fn chat_subscription_routes_only_to_subscribed_plugins() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         let sub = echo_event_wat(r#"{"abi":1,"name":"logger","version":"1.0","events":["chat"]}"#);
         let nosub =
             echo_event_wat(r#"{"abi":1,"name":"other","version":"1.0","events":["connected"]}"#);
 
-        plugins.load_bytes("01_logger.wasm", &sub, &host).unwrap();
-        plugins.load_bytes("02_other.wasm", &nosub, &host).unwrap();
+        plugins
+            .load_bytes("01_logger.wasm", &sub, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("02_other.wasm", &nosub, host.clone())
+            .unwrap();
 
         let player = json!({"name": "Notch"});
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::Chat {
                 player: player.clone(),
                 message: "hi everyone".to_string(),
             },
-            &host,
+            host.clone(),
         );
 
         let recorded = host.recorded();
@@ -1882,7 +2629,7 @@ mod tests {
 
     #[test]
     fn channels_validation_listing_routing_and_console_flag() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         for bad in [
@@ -1898,7 +2645,7 @@ mod tests {
                 format!(r#"{{"abi":1,"name":"badch","version":"1.0","channels":["{bad}"]}}"#);
             let wasm = simple_plugin_wat(&manifest, None);
             assert!(
-                plugins.load_bytes("bad.wasm", &wasm, &host).is_err(),
+                plugins.load_bytes("bad.wasm", &wasm, host.clone()).is_err(),
                 "expected invalid channel `{bad}` to fail"
             );
         }
@@ -1914,10 +2661,14 @@ mod tests {
             r#"{"abi":1,"name":"three","version":"1.0","events":[],"channels":["myplugin:main"]}"#,
         );
 
-        plugins.load_bytes("01_one.wasm", &p_one, &host).unwrap();
-        plugins.load_bytes("02_two.wasm", &p_two, &host).unwrap();
         plugins
-            .load_bytes("03_three.wasm", &p_unsub, &host)
+            .load_bytes("01_one.wasm", &p_one, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("02_two.wasm", &p_two, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("03_three.wasm", &p_unsub, host.clone())
             .unwrap();
 
         assert_eq!(
@@ -1934,14 +2685,14 @@ mod tests {
         assert!(!plugins.console_allowed("missing"));
 
         let player = json!({"name": "Notch"});
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::PluginMessage {
                 player: player.clone(),
                 channel: "myplugin:main".to_string(),
                 data: "aGVsbG8=".to_string(),
                 from: MessageSide::Server,
             },
-            &host,
+            host.clone(),
         );
 
         let recorded = host.recorded();
@@ -1961,8 +2712,11 @@ mod tests {
 
     #[test]
     fn trap_recovery_resets_memory_recalls_init_and_disables_after_five_traps() {
-        let host = FakeHost::default();
-        let mut plugins = Plugins::none();
+        let host = Arc::new(FakeHost::default());
+        let mut plugins = Plugins::with_config(PluginsConfig {
+            event_timeout_ms: 300_000,
+            ..Default::default()
+        });
 
         let manifest = r#"{"abi":1,"name":"counter","version":"1.0","events":["connected","disconnect","timer","login"],"commands":[{"name":"cntcmd"}],"channels":["counter:main"],"console":true}"#;
         let reply_ok = r#"{"reply":"ok"}"#;
@@ -2045,7 +2799,9 @@ mod tests {
             count_len = count_req.len(),
         );
         let wasm = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("counter.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("counter.wasm", &wasm, host.clone())
+            .unwrap();
 
         let count_ops = |op: &str| {
             host.recorded()
@@ -2073,11 +2829,17 @@ mod tests {
 
         // Two normal events increment counter in linear memory: 1, then 2.
         assert_eq!(
-            plugins.dispatch(&connected, &host).reply.as_deref(),
+            plugins
+                .dispatch_blocking(&connected, host.clone())
+                .reply
+                .as_deref(),
             Some("ok")
         );
         assert_eq!(
-            plugins.dispatch(&connected, &host).reply.as_deref(),
+            plugins
+                .dispatch_blocking(&connected, host.clone())
+                .reply
+                .as_deref(),
             Some("ok")
         );
         let counts: Vec<_> = count_ops("count")
@@ -2087,7 +2849,10 @@ mod tests {
         assert_eq!(counts, vec![1, 2]);
 
         // Unreachable trap: failure 1/5 -> re-instantiates and calls sweep_init again.
-        assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
+        assert_eq!(
+            plugins.dispatch_blocking(&disconnect, host.clone()),
+            Response::default()
+        );
         assert_eq!(count_ops("init").len(), 2);
         assert_eq!(plugins.commands().len(), 1);
         assert_eq!(plugins.channels().len(), 1);
@@ -2095,7 +2860,10 @@ mod tests {
 
         // Next event works with fresh memory (counter starts at 1 again) and resets failures.
         assert_eq!(
-            plugins.dispatch(&connected, &host).reply.as_deref(),
+            plugins
+                .dispatch_blocking(&connected, host.clone())
+                .reply
+                .as_deref(),
             Some("ok")
         );
         let last_count = count_ops("count").last().unwrap().1["n"].as_i64().unwrap();
@@ -2103,22 +2871,31 @@ mod tests {
 
         // Out-of-fuel trap via dispatch_to(Timer): re-instantiates and calls sweep_init again.
         assert_eq!(
-            plugins.dispatch_to("counter", &timer, &host),
+            plugins.dispatch_to_blocking("counter", &timer, host.clone()),
             Response::default()
         );
         assert_eq!(count_ops("init").len(), 3);
         assert_eq!(
-            plugins.dispatch(&connected, &host).reply.as_deref(),
+            plugins
+                .dispatch_blocking(&connected, host.clone())
+                .reply
+                .as_deref(),
             Some("ok")
         );
         let last_count = count_ops("count").last().unwrap().1["n"].as_i64().unwrap();
         assert_eq!(last_count, 1);
 
         // Memory out-of-bounds trap: re-instantiates and calls sweep_init again.
-        assert_eq!(plugins.dispatch(&login, &host), Response::default());
+        assert_eq!(
+            plugins.dispatch_blocking(&login, host.clone()),
+            Response::default()
+        );
         assert_eq!(count_ops("init").len(), 4);
         assert_eq!(
-            plugins.dispatch(&connected, &host).reply.as_deref(),
+            plugins
+                .dispatch_blocking(&connected, host.clone())
+                .reply
+                .as_deref(),
             Some("ok")
         );
         let last_count = count_ops("count").last().unwrap().1["n"].as_i64().unwrap();
@@ -2126,12 +2903,15 @@ mod tests {
 
         // Five consecutive traps disable the plugin (4 via dispatch, 5th via dispatch_to).
         for i in 0..4 {
-            assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
+            assert_eq!(
+                plugins.dispatch_blocking(&disconnect, host.clone()),
+                Response::default()
+            );
             assert!(plugins.plugins[0].is_enabled());
             assert_eq!(count_ops("init").len(), 5 + i);
         }
         assert_eq!(
-            plugins.dispatch_to("counter", &timer, &host),
+            plugins.dispatch_to_blocking("counter", &timer, host.clone()),
             Response::default()
         );
         assert!(!plugins.plugins[0].is_enabled());
@@ -2142,13 +2922,16 @@ mod tests {
         assert_eq!(count_ops("init").len(), 8);
 
         let before_ignored = count_ops("count").len();
-        assert_eq!(plugins.dispatch(&connected, &host), Response::default());
+        assert_eq!(
+            plugins.dispatch_blocking(&connected, host.clone()),
+            Response::default()
+        );
         assert_eq!(count_ops("count").len(), before_ignored);
     }
 
     #[test]
     fn non_trap_failure_does_not_reinstantiate() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         let manifest =
@@ -2209,7 +2992,9 @@ mod tests {
             count_len = count_req.len(),
         );
         let wasm = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("badresp.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("badresp.wasm", &wasm, host.clone())
+            .unwrap();
 
         let connected = Event::Connected {
             player: json!({"name": "Notch"}),
@@ -2221,12 +3006,21 @@ mod tests {
         };
 
         assert_eq!(
-            plugins.dispatch(&connected, &host).reply.as_deref(),
+            plugins
+                .dispatch_blocking(&connected, host.clone())
+                .reply
+                .as_deref(),
             Some("ok")
         );
-        assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
         assert_eq!(
-            plugins.dispatch(&connected, &host).reply.as_deref(),
+            plugins.dispatch_blocking(&disconnect, host.clone()),
+            Response::default()
+        );
+        assert_eq!(
+            plugins
+                .dispatch_blocking(&connected, host.clone())
+                .reply
+                .as_deref(),
             Some("ok")
         );
 
@@ -2246,7 +3040,10 @@ mod tests {
 
         // Five consecutive invalid JSON failures still disable the plugin without re-instantiating.
         for _ in 0..5 {
-            assert_eq!(plugins.dispatch(&disconnect, &host), Response::default());
+            assert_eq!(
+                plugins.dispatch_blocking(&disconnect, host.clone()),
+                Response::default()
+            );
         }
         assert!(!plugins.plugins[0].is_enabled());
         let init_calls_after = host
@@ -2259,12 +3056,12 @@ mod tests {
 
     #[test]
     fn trap_recovery_disables_plugin_when_reinit_changes_name() {
-        let host = FakeHost::with_reply(json!({
+        let host = Arc::new(FakeHost::with_reply(json!({
             "abi": 1,
             "name": "stable",
             "version": "1.0",
             "events": ["disconnect"]
-        }));
+        })));
         let mut plugins = Plugins::none();
 
         let req = r#"{"op":"manifest"}"#;
@@ -2293,7 +3090,9 @@ mod tests {
             req_len = req.len(),
         );
         let wasm = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("mutable.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("mutable.wasm", &wasm, host.clone())
+            .unwrap();
         assert!(plugins.plugins[0].is_enabled());
 
         // Change manifest name returned on re-init after trap.
@@ -2304,18 +3103,18 @@ mod tests {
             "events": ["disconnect"]
         });
 
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::Disconnect {
                 player: json!({"name": "Notch"}),
             },
-            &host,
+            host.clone(),
         );
         assert!(!plugins.plugins[0].is_enabled());
     }
 
     #[test]
     fn http_manifest_allowlist_and_event_dispatch_to() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         for bad in [
@@ -2329,7 +3128,7 @@ mod tests {
                 format!(r#"{{"abi":1,"name":"badhttp","version":"1.0","http":["{bad}"]}}"#);
             let wasm = simple_plugin_wat(&manifest, None);
             assert!(
-                plugins.load_bytes("bad.wasm", &wasm, &host).is_err(),
+                plugins.load_bytes("bad.wasm", &wasm, host.clone()).is_err(),
                 "expected invalid http host `{bad}` to fail"
             );
         }
@@ -2339,8 +3138,12 @@ mod tests {
         );
         let p_b =
             echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.0","events":["http_response"]}"#);
-        plugins.load_bytes("01_alpha.wasm", &p_a, &host).unwrap();
-        plugins.load_bytes("02_beta.wasm", &p_b, &host).unwrap();
+        plugins
+            .load_bytes("01_alpha.wasm", &p_a, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("02_beta.wasm", &p_b, host.clone())
+            .unwrap();
 
         assert!(plugins.http_allowed("alpha", "example.com"));
         assert!(plugins.http_allowed("alpha", "EXAMPLE.COM"));
@@ -2367,11 +3170,11 @@ mod tests {
         );
 
         // dispatch() must never broadcast HttpResponse.
-        let _ = plugins.dispatch(&ev, &host);
+        let _ = plugins.dispatch_blocking(&ev, host.clone());
         assert!(host.recorded().is_empty());
 
         // dispatch_to delivers only to the named plugin.
-        let _ = plugins.dispatch_to("alpha", &ev, &host);
+        let _ = plugins.dispatch_to_blocking("alpha", &ev, host.clone());
         let recorded = host.recorded();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, "alpha");
@@ -2380,7 +3183,7 @@ mod tests {
 
     #[test]
     fn dispatch_login_collects_holds_and_ignores_hold_when_denied() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         let p1 = simple_plugin_wat(
@@ -2395,14 +3198,14 @@ mod tests {
             r#"{"abi":1,"name":"third","version":"1.0","events":["login"]}"#,
             Some(r#"{"deny":"nope","hold":999}"#),
         );
-        plugins.load_bytes("01.wasm", &p1, &host).unwrap();
-        plugins.load_bytes("02.wasm", &p2, &host).unwrap();
-        plugins.load_bytes("03.wasm", &p3, &host).unwrap();
+        plugins.load_bytes("01.wasm", &p1, host.clone()).unwrap();
+        plugins.load_bytes("02.wasm", &p2, host.clone()).unwrap();
+        plugins.load_bytes("03.wasm", &p3, host.clone()).unwrap();
 
         let ev = Event::Login {
             player: json!({"name": "Notch"}),
         };
-        let (resp, holds) = plugins.dispatch_login(&ev, &host);
+        let (resp, holds) = plugins.dispatch_login_blocking(&ev, host.clone());
         assert_eq!(resp.deny.as_deref(), Some("nope"));
         assert_eq!(
             holds,
@@ -2412,7 +3215,7 @@ mod tests {
 
     #[test]
     fn dispatch_to_routes_gui_events_only_to_owning_plugin() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let p_a = echo_event_wat(
             r#"{"abi":1,"name":"alpha","version":"1.4","events":["gui_click","gui_close"]}"#,
@@ -2420,8 +3223,12 @@ mod tests {
         let p_b = echo_event_wat(
             r#"{"abi":1,"name":"beta","version":"1.4","events":["gui_click","gui_close"]}"#,
         );
-        plugins.load_bytes("01_alpha.wasm", &p_a, &host).unwrap();
-        plugins.load_bytes("02_beta.wasm", &p_b, &host).unwrap();
+        plugins
+            .load_bytes("01_alpha.wasm", &p_a, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("02_beta.wasm", &p_b, host.clone())
+            .unwrap();
 
         let click_ev = Event::GuiClick {
             player: json!({"name": "Steve"}),
@@ -2437,12 +3244,12 @@ mod tests {
         };
 
         // dispatch() must never broadcast GuiClick or GuiClose.
-        let _ = plugins.dispatch(&click_ev, &host);
-        let _ = plugins.dispatch(&close_ev, &host);
+        let _ = plugins.dispatch_blocking(&click_ev, host.clone());
+        let _ = plugins.dispatch_blocking(&close_ev, host.clone());
         assert!(host.recorded().is_empty());
 
-        let _ = plugins.dispatch_to("alpha", &click_ev, &host);
-        let _ = plugins.dispatch_to("alpha", &close_ev, &host);
+        let _ = plugins.dispatch_to_blocking("alpha", &click_ev, host.clone());
+        let _ = plugins.dispatch_to_blocking("alpha", &close_ev, host.clone());
         let recorded = host.recorded();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0].0, "alpha");
@@ -2453,14 +3260,18 @@ mod tests {
 
     #[test]
     fn npc_click_event_routes_only_to_owner_and_never_broadcasts() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let p_a =
             echo_event_wat(r#"{"abi":1,"name":"alpha","version":"1.6","events":["npc_click"]}"#);
         let p_b =
             echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.6","events":["npc_click"]}"#);
-        plugins.load_bytes("01_alpha.wasm", &p_a, &host).unwrap();
-        plugins.load_bytes("02_beta.wasm", &p_b, &host).unwrap();
+        plugins
+            .load_bytes("01_alpha.wasm", &p_a, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("02_beta.wasm", &p_b, host.clone())
+            .unwrap();
 
         let click_ev = Event::NpcClick {
             player: json!({"name": "Steve"}),
@@ -2470,10 +3281,10 @@ mod tests {
         };
 
         // dispatch() must never broadcast NpcClick.
-        let _ = plugins.dispatch(&click_ev, &host);
+        let _ = plugins.dispatch_blocking(&click_ev, host.clone());
         assert!(host.recorded().is_empty());
 
-        let _ = plugins.dispatch_to("alpha", &click_ev, &host);
+        let _ = plugins.dispatch_to_blocking("alpha", &click_ev, host.clone());
         let recorded = host.recorded();
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, "alpha");
@@ -2482,7 +3293,7 @@ mod tests {
 
     #[test]
     fn snapshot_load_reload_unload_preserves_order_and_unchanged_instances() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         let p_c = simple_plugin_wat(
@@ -2499,10 +3310,10 @@ mod tests {
         );
 
         // Load out of alphabetical order -> still sorted by file_name.
-        plugins.load_bytes("03_c.wasm", &p_c, &host).unwrap();
-        plugins.load_bytes("01_a.wasm", &p_a, &host).unwrap();
+        plugins.load_bytes("03_c.wasm", &p_c, host.clone()).unwrap();
+        plugins.load_bytes("01_a.wasm", &p_a, host.clone()).unwrap();
         let prep_b = plugins
-            .prepare_load("02_b.wasm", &p_b, None, &host)
+            .prepare_load("02_b.wasm", &p_b, None, host.clone())
             .unwrap();
         let plugins = plugins.with_loaded(prep_b).unwrap();
 
@@ -2524,7 +3335,10 @@ mod tests {
             server: "lobby".into(),
         };
         assert_eq!(
-            plugins.dispatch(&ev, &host).server.as_deref(),
+            plugins
+                .dispatch_blocking(&ev, host.clone())
+                .server
+                .as_deref(),
             Some("a_srv")
         );
 
@@ -2533,14 +3347,19 @@ mod tests {
             r#"{"abi":1,"name":"alpha","version":"2.0","events":["choose_server"],"commands":[{"name":"cmda"}]}"#,
             Some(r#"{"server":"a2_srv"}"#),
         );
-        let prep_a2 = plugins.prepare_reload("alpha", &p_a2, None, &host).unwrap();
+        let prep_a2 = plugins
+            .prepare_reload("alpha", &p_a2, None, host.clone())
+            .unwrap();
         let old_id_a = plugins.instance_id("alpha").unwrap();
         let old_id_b = plugins.instance_id("beta").unwrap();
         let reloaded = plugins.with_reloaded("alpha", prep_a2).unwrap();
         assert_ne!(reloaded.instance_id("alpha").unwrap(), old_id_a);
         assert_eq!(reloaded.instance_id("beta").unwrap(), old_id_b);
         assert_eq!(
-            reloaded.dispatch(&ev, &host).server.as_deref(),
+            reloaded
+                .dispatch_blocking(&ev, host.clone())
+                .server
+                .as_deref(),
             Some("a2_srv")
         );
 
@@ -2551,14 +3370,17 @@ mod tests {
         );
         assert!(
             reloaded
-                .prepare_reload("alpha", &p_clash, None, &host)
+                .prepare_reload("alpha", &p_clash, None, host.clone())
                 .is_err()
         );
 
         // Unload alpha -> beta (02_b.wasm) is now first.
         let unloaded = reloaded.without_plugin("alpha").unwrap();
         assert_eq!(
-            unloaded.dispatch(&ev, &host).server.as_deref(),
+            unloaded
+                .dispatch_blocking(&ev, host.clone())
+                .server
+                .as_deref(),
             Some("b_srv")
         );
         assert!(unloaded.without_plugin("alpha").is_err());
@@ -2566,7 +3388,7 @@ mod tests {
 
     #[test]
     fn enable_event_dispatches_in_order_and_respects_subscription() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         let p_b = echo_event_wat(r#"{"abi":1,"name":"beta","version":"1.0","events":["enable"]}"#);
@@ -2574,15 +3396,15 @@ mod tests {
         let p_c =
             echo_event_wat(r#"{"abi":1,"name":"gamma","version":"1.0","events":["connected"]}"#);
 
-        plugins.load_bytes("02_b.wasm", &p_b, &host).unwrap();
-        plugins.load_bytes("01_a.wasm", &p_a, &host).unwrap();
-        plugins.load_bytes("03_c.wasm", &p_c, &host).unwrap();
+        plugins.load_bytes("02_b.wasm", &p_b, host.clone()).unwrap();
+        plugins.load_bytes("01_a.wasm", &p_a, host.clone()).unwrap();
+        plugins.load_bytes("03_c.wasm", &p_c, host.clone()).unwrap();
 
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::Enable {
                 reason: EnableReason::Startup,
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(
             host.recorded(),
@@ -2599,19 +3421,19 @@ mod tests {
         );
 
         host.calls.lock().unwrap().clear();
-        let _ = plugins.dispatch_to(
+        let _ = plugins.dispatch_to_blocking(
             "beta",
             &Event::Enable {
                 reason: EnableReason::Reload,
             },
-            &host,
+            host.clone(),
         );
-        let _ = plugins.dispatch_to(
+        let _ = plugins.dispatch_to_blocking(
             "gamma",
             &Event::Enable {
                 reason: EnableReason::Load,
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(
             host.recorded(),
@@ -2624,11 +3446,11 @@ mod tests {
 
     #[test]
     fn restart_command_is_reserved() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let manifest = r#"{"abi":1,"name":"res","version":"1.0","events":["command"],"commands":[{"name":"restart","description":"override"},{"name":"mycmd","description":"ok"}]}"#;
         let wasm = simple_plugin_wat(manifest, None);
-        plugins.load_bytes("res.wasm", &wasm, &host).unwrap();
+        plugins.load_bytes("res.wasm", &wasm, host.clone()).unwrap();
         let names: Vec<String> = plugins.commands().into_iter().map(|c| c.name).collect();
         assert_eq!(names, vec!["mycmd"]);
     }
@@ -2647,9 +3469,9 @@ mod tests {
             }
         }
 
-        let host = CountingHost {
+        let host = Arc::new(CountingHost {
             failures: std::sync::Mutex::new(Vec::new()),
-        };
+        });
         let mut plugins = Plugins::none();
         let manifest = r#"{"abi":1,"name":"crasher","version":"1.0","events":["login"]}"#;
         let m_len = manifest.len();
@@ -2682,58 +3504,60 @@ mod tests {
             "#
         );
         let wasm = wat::parse_str(&src).unwrap();
-        plugins.load_bytes("crasher.wasm", &wasm, &host).unwrap();
+        plugins
+            .load_bytes("crasher.wasm", &wasm, host.clone())
+            .unwrap();
 
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::Login {
                 player: json!({"name": "Steve"}),
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(host.failures.lock().unwrap().as_slice(), ["crasher"]);
     }
 
     #[test]
     fn api_1_8_events_serialize_and_dispatch() {
-        assert_eq!(API_VERSION, "1.10");
-        let host = FakeHost::default();
+        assert_eq!(API_VERSION, "1.11");
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let sub = echo_event_wat(
             r#"{"abi":1,"name":"sub","version":"1.0","events":["disable","server_status","player_command"]}"#,
         );
         let unsub =
             echo_event_wat(r#"{"abi":1,"name":"unsub","version":"1.0","events":["login"]}"#);
-        plugins.load_bytes("a.wasm", &sub, &host).unwrap();
-        plugins.load_bytes("b.wasm", &unsub, &host).unwrap();
+        plugins.load_bytes("a.wasm", &sub, host.clone()).unwrap();
+        plugins.load_bytes("b.wasm", &unsub, host.clone()).unwrap();
 
-        let _ = plugins.dispatch_to(
+        let _ = plugins.dispatch_to_blocking(
             "sub",
             &Event::Disable {
                 reason: DisableReason::Unload,
             },
-            &host,
+            host.clone(),
         );
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::Disable {
                 reason: DisableReason::Shutdown,
             },
-            &host,
+            host.clone(),
         );
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::ServerStatus {
                 server: "survival".into(),
                 online: false,
                 players: 0,
             },
-            &host,
+            host.clone(),
         );
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::PlayerCommand {
                 player: json!({"name": "Alex"}),
                 command: "gamemode".into(),
                 args: vec!["creative".into()],
             },
-            &host,
+            host.clone(),
         );
 
         assert_eq!(
@@ -2761,16 +3585,16 @@ mod tests {
 
     #[test]
     fn api_1_10_vanish_event_serializes_and_dispatches() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let sub = echo_event_wat(r#"{"abi":1,"name":"vsub","version":"1.0","events":["vanish"]}"#);
-        plugins.load_bytes("v.wasm", &sub, &host).unwrap();
-        let _ = plugins.dispatch(
+        plugins.load_bytes("v.wasm", &sub, host.clone()).unwrap();
+        let _ = plugins.dispatch_blocking(
             &Event::Vanish {
                 player: json!({"name": "Notch", "vanished": true}),
                 vanished: true,
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(
             host.recorded(),
@@ -2783,7 +3607,7 @@ mod tests {
 
     #[test]
     fn api_1_8_command_aliases_collision_and_reserved_checks() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
 
         let p1 = simple_plugin_wat(
@@ -2794,8 +3618,8 @@ mod tests {
             r#"{"abi":1,"name":"two","version":"1.0","events":["command"],"commands":[{"name":"lobby","description":"clashes with p1 alias"},{"name":"spawn","description":"ok","aliases":["h","s"]}]}"#,
             Some(r#"{"reply":"ok2"}"#),
         );
-        plugins.load_bytes("a.wasm", &p1, &host).unwrap();
-        plugins.load_bytes("b.wasm", &p2, &host).unwrap();
+        plugins.load_bytes("a.wasm", &p1, host.clone()).unwrap();
+        plugins.load_bytes("b.wasm", &p2, host.clone()).unwrap();
 
         let cmds = plugins.commands();
         assert_eq!(cmds.len(), 2);
@@ -2812,15 +3636,19 @@ mod tests {
 
     #[test]
     fn api_1_8_permissions_capability_defaults_false() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let with_perm = simple_plugin_wat(
             r#"{"abi":1,"name":"p_yes","version":"1.0","permissions":true}"#,
             None,
         );
         let without_perm = simple_plugin_wat(r#"{"abi":1,"name":"p_no","version":"1.0"}"#, None);
-        plugins.load_bytes("a.wasm", &with_perm, &host).unwrap();
-        plugins.load_bytes("b.wasm", &without_perm, &host).unwrap();
+        plugins
+            .load_bytes("a.wasm", &with_perm, host.clone())
+            .unwrap();
+        plugins
+            .load_bytes("b.wasm", &without_perm, host.clone())
+            .unwrap();
 
         assert!(plugins.permissions_allowed("p_yes"));
         assert!(!plugins.permissions_allowed("p_no"));
@@ -2829,18 +3657,18 @@ mod tests {
 
     #[test]
     fn api_1_9_anticheat_flag_event_and_reserved_commands() {
-        let host = FakeHost::default();
+        let host = Arc::new(FakeHost::default());
         let mut plugins = Plugins::none();
         let sub = echo_event_wat(
             r#"{"abi":1,"name":"ac_sub","version":"1.0","events":["anticheat_flag"],"commands":[{"name":"ac","description":"clashes"},{"name":"anticheat","description":"clashes"},{"name":"myac","description":"ok"}]}"#,
         );
-        plugins.load_bytes("a.wasm", &sub, &host).unwrap();
+        plugins.load_bytes("a.wasm", &sub, host.clone()).unwrap();
 
         let cmds = plugins.commands();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].name, "myac");
 
-        let _ = plugins.dispatch(
+        let _ = plugins.dispatch_blocking(
             &Event::AnticheatFlag {
                 player: json!({"name": "Cheater"}),
                 check: "speed".into(),
@@ -2848,7 +3676,7 @@ mod tests {
                 detail: "horiz=1.5".into(),
                 server: "lobby".into(),
             },
-            &host,
+            host.clone(),
         );
         assert_eq!(
             host.recorded(),

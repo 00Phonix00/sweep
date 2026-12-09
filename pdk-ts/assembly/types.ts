@@ -139,6 +139,8 @@ export enum EventKind {
   PlayerCommand = 19,
   AnticheatFlag = 20,
   Vanish = 21,
+  Call = 22,
+  Custom = 23,
   Unknown = 255,
 }
 
@@ -188,6 +190,10 @@ export function eventKindToString(kind: EventKind): string {
       return "anticheat_flag";
     case EventKind.Vanish:
       return "vanish";
+    case EventKind.Call:
+      return "call";
+    case EventKind.Custom:
+      return "custom:*";
     default:
       return "unknown";
   }
@@ -216,6 +222,8 @@ export function parseEventKind(name: string): EventKind {
   if (name == "player_command") return EventKind.PlayerCommand;
   if (name == "anticheat_flag") return EventKind.AnticheatFlag;
   if (name == "vanish") return EventKind.Vanish;
+  if (name == "call") return EventKind.Call;
+  if (name == "custom") return EventKind.Custom;
   return EventKind.Unknown;
 }
 
@@ -282,6 +290,9 @@ export class Manifest {
   private _http: Array<string> = [];
   private _limbo: bool = false;
   private _permissions: bool = false;
+  private _exports: Array<string> = [];
+  private _depends: Array<string> = [];
+  private _softDepends: Array<string> = [];
 
   constructor(name: string, version: string) {
     this.name = name;
@@ -358,6 +369,60 @@ export class Manifest {
     return this;
   }
 
+  /** Declares a single exported RPC function callable by other plugins (added in 1.11). */
+  exportFn(name: string): Manifest {
+    this._exports.push(name);
+    return this;
+  }
+
+  /** Declares multiple exported RPC functions callable by other plugins (added in 1.11). */
+  exports(names: Array<string>): Manifest {
+    for (let i = 0; i < names.length; i++) {
+      this._exports.push(names[i]);
+    }
+    return this;
+  }
+
+  /** Adds a hard dependency that must be loaded before this plugin (added in 1.11). */
+  depend(plugin: string): Manifest {
+    this._depends.push(plugin);
+    return this;
+  }
+
+  /** Adds multiple hard dependencies (added in 1.11). */
+  depends(plugins: Array<string>): Manifest {
+    for (let i = 0; i < plugins.length; i++) {
+      this._depends.push(plugins[i]);
+    }
+    return this;
+  }
+
+  /** Adds an optional soft dependency loaded before this plugin when present (added in 1.11). */
+  softDepend(plugin: string): Manifest {
+    this._softDepends.push(plugin);
+    return this;
+  }
+
+  /** Adds multiple optional soft dependencies (added in 1.11). */
+  softDepends(plugins: Array<string>): Manifest {
+    for (let i = 0; i < plugins.length; i++) {
+      this._softDepends.push(plugins[i]);
+    }
+    return this;
+  }
+
+  /** Subscribes to custom event-bus broadcasts on `channel` (`"custom:<channel>"`; added in 1.11). */
+  customEvent(channel: string): Manifest {
+    this._events.push("custom:" + channel);
+    return this;
+  }
+
+  /** Subscribes to all custom event-bus broadcasts (`"custom:*"`; added in 1.11). */
+  allCustomEvents(): Manifest {
+    this._events.push("custom:*");
+    return this;
+  }
+
   toJson(): JsonValue {
     const cmdArr = JsonValue.array();
     for (let i = 0; i < this._commands.length; i++) {
@@ -383,6 +448,15 @@ export class Manifest {
     }
     if (this._permissions) {
       obj.setBool("permissions", true);
+    }
+    if (this._exports.length > 0) {
+      obj.set("exports", JsonValue.stringArray(this._exports));
+    }
+    if (this._depends.length > 0) {
+      obj.set("depends", JsonValue.stringArray(this._depends));
+    }
+    if (this._softDepends.length > 0) {
+      obj.set("soft_depends", JsonValue.stringArray(this._softDepends));
     }
     return obj;
   }
@@ -508,6 +582,12 @@ export class Event {
   detail: string = "";
   /** New vanish state for `vanish` events (added in 1.10). */
   vanished: bool = false;
+  /** Exported function name for `call` events (added in 1.11). */
+  callFn: string = "";
+  /** JSON arguments payload for `call` events (added in 1.11). */
+  callArgs: JsonValue = JsonValue.nullValue();
+  /** JSON data payload for `custom` event-bus broadcasts (added in 1.11). */
+  customData: JsonValue = JsonValue.nullValue();
 
   private constructor(kind: EventKind, eventName: string, raw: JsonValue) {
     this.kind = kind;
@@ -620,6 +700,20 @@ export class Event {
       case EventKind.Vanish:
         ev.vanished = val.getBool("vanished", false);
         break;
+      case EventKind.Call: {
+        ev.from = val.getStringOr("from", "");
+        ev.callFn = val.getStringOr("fn", "");
+        const a = val.get("args");
+        ev.callArgs = a !== null ? a : JsonValue.nullValue();
+        break;
+      }
+      case EventKind.Custom: {
+        ev.from = val.getStringOr("from", "");
+        ev.channel = val.getStringOr("channel", "");
+        const d = val.get("data");
+        ev.customData = d !== null ? d : JsonValue.nullValue();
+        break;
+      }
       default:
         break;
     }
@@ -762,6 +856,11 @@ export class Response {
     return new Response().withServerList(sl);
   }
 
+  /** Returns `val` as the `"result"` of an inter-plugin `call` event (added in 1.11). */
+  static result(val: JsonValue): Response {
+    return new Response().withResult(val);
+  }
+
   withDeny(message: string): Response {
     this._json.setString("deny", message);
     return this;
@@ -844,6 +943,12 @@ export class Response {
 
   withFavicon(favicon: string): Response {
     this._json.setString("favicon", favicon);
+    return this;
+  }
+
+  /** Sets the `"result"` field for an inter-plugin `call` event (added in 1.11). */
+  withResult(val: JsonValue): Response {
+    this._json.set("result", val);
     return this;
   }
 

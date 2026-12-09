@@ -155,9 +155,8 @@ pub async fn ping_all(proxy: &Proxy) {
         }
     }
     if !status_events.is_empty() {
-        let plugins = proxy.plugins();
         for ev in &status_events {
-            plugins.dispatch(ev, proxy);
+            proxy.notify_plugin(ev);
         }
     }
     if !came_online.is_empty() && proxy.limbo_active() {

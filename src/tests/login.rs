@@ -51,6 +51,7 @@ async fn full_session() {
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
+        plugins: Default::default(),
         control_socket: None,
         read_timeout_secs: 30,
         bungee_plugin_channel: true,
@@ -678,7 +679,7 @@ async fn floodgate_online_mode_login_and_java_fallback() {
     let plugins_dir = dir.path().join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     std::fs::write(plugins_dir.join("fgtest.wasm"), &wasm).unwrap();
-    let loaded = Plugins::load_dir(&plugins_dir, proxy.as_ref()).unwrap();
+    let loaded = Plugins::load_dir(&plugins_dir, proxy.clone()).unwrap();
     proxy.set_plugins(loaded);
 
     // 1) Online-mode proxy + Floodgate handshake -> skips encryption, logs in under derived name/UUID.
@@ -1062,7 +1063,7 @@ async fn floodgate_java_player_gets_bedrock_null() {
     let plugins_dir = dir.path().join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     std::fs::write(plugins_dir.join("javacheck.wasm"), &wasm).unwrap();
-    let loaded = Plugins::load_dir(&plugins_dir, proxy.as_ref()).unwrap();
+    let loaded = Plugins::load_dir(&plugins_dir, proxy.clone()).unwrap();
     proxy.set_plugins(loaded);
 
     let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());

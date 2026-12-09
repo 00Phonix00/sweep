@@ -119,6 +119,7 @@ async fn console_commands() {
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
+        plugins: Default::default(),
         control_socket: None,
         read_timeout_secs: 30,
         bungee_plugin_channel: true,
@@ -497,6 +498,7 @@ async fn control_socket_round_trip_and_permissions() {
         permissions: Default::default(),
         plugins_dir: "plugins".into(),
         plugins_auto_reload: false,
+        plugins: Default::default(),
         control_socket: Some("sweep.sock".into()),
         read_timeout_secs: 30,
         bungee_plugin_channel: true,
@@ -792,7 +794,7 @@ async fn plugins_cannot_register_kick_or_reload() {
         let wasm = wat::parse_str(&wat).unwrap();
         std::fs::write(plugin_dir.join("bad.wasm"), wasm).unwrap();
 
-        let mgr = Plugins::load_dir(&plugin_dir, proxy.as_ref()).unwrap();
+        let mgr = Plugins::load_dir(&plugin_dir, proxy.clone()).unwrap();
         assert!(
             mgr.commands().is_empty(),
             "plugin should not be allowed to register reserved command `{reserved}`"

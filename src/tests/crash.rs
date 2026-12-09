@@ -487,7 +487,7 @@ async fn console_control_and_ingame_report_commands_write_sanitized_bundles() {
     let plugins_dir = proxy.plugins_dir();
     std::fs::create_dir_all(&plugins_dir).unwrap();
     std::fs::write(plugins_dir.join("diag_demo.wasm"), &wasm).unwrap();
-    let loaded = Plugins::load_dir(&plugins_dir, proxy.as_ref()).unwrap();
+    let loaded = Plugins::load_dir(&plugins_dir, proxy.clone()).unwrap();
     assert_eq!(loaded.list(), vec![("diag-demo".into(), "2.3.4".into())]);
     proxy.set_plugins(loaded);
 
@@ -697,6 +697,7 @@ fn diagnostics_config_parses_defaults_and_rejects_empty_crash_dir() {
         control_socket: None,
         read_timeout_secs: 30,
         timeouts: Default::default(),
+        plugins: Default::default(),
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits: Default::default(),

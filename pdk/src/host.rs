@@ -1078,6 +1078,86 @@ pub fn is_vanished(player: &str) -> Result<bool, Error> {
         .ok_or(Error::UnexpectedResponse("boolean vanish result"))
 }
 
+// ---------------------------------------------------------------- added in 1.11
+
+fn call_request<A: Serialize>(plugin: &str, func: &str, args: &A) -> Result<Value, Error> {
+    Ok(json!({
+        "op": "call",
+        "plugin": plugin,
+        "fn": func,
+        "args": serde_json::to_value(args)?,
+    }))
+}
+
+fn emit_request<T: Serialize>(channel: &str, data: &T) -> Result<Value, Error> {
+    Ok(json!({
+        "op": "emit",
+        "channel": channel,
+        "data": serde_json::to_value(data)?,
+    }))
+}
+
+fn parse_call_result(val: Value) -> Result<Value, Error> {
+    let ok = val
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or(Error::UnexpectedResponse("object with boolean `ok` field"))?;
+    if !ok {
+        let msg = val
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("call failed");
+        return Err(Error::Host(msg.to_owned()));
+    }
+    Ok(val.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn parse_emit_delivered(val: Value) -> Result<usize, Error> {
+    check_host_error(&val)?;
+    let ok = val
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or(Error::UnexpectedResponse("object with boolean `ok` field"))?;
+    if !ok {
+        return Err(Error::UnexpectedResponse("`ok: true`"));
+    }
+    val.get("delivered")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .ok_or(Error::UnexpectedResponse("integer `delivered` count"))
+}
+
+/// Calls an exported function `func` on another loaded plugin `plugin` and returns the raw
+/// JSON result (added in 1.11).
+///
+/// Errors include `"not_loaded"`, `"not_exported"`, `"timeout"`, and `"cycle"`.
+pub fn call_raw<A: Serialize>(plugin: &str, func: &str, args: &A) -> Result<Value, Error> {
+    let req = call_request(plugin, func, args)?;
+    parse_call_result(host_call(&req)?)
+}
+
+/// Calls an exported function `func` on another loaded plugin `plugin` and deserializes its
+/// JSON `result` into `R` (added in 1.11).
+///
+/// Errors include `"not_loaded"`, `"not_exported"`, `"timeout"`, and `"cycle"`.
+pub fn call<A: Serialize, R: DeserializeOwned>(
+    plugin: &str,
+    func: &str,
+    args: &A,
+) -> Result<R, Error> {
+    let raw = call_raw(plugin, func, args)?;
+    Ok(serde_json::from_value(raw)?)
+}
+
+/// Broadcasts a fire-and-forget custom event on `channel` to all plugins subscribed to
+/// `"custom:<channel>"` or `"custom:*"` (added in 1.11).
+///
+/// Returns the number of subscribed plugins whose queues accepted the event.
+pub fn emit<T: Serialize>(channel: &str, data: &T) -> Result<usize, Error> {
+    let req = emit_request(channel, data)?;
+    parse_emit_delivered(host_call(&req)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1541,6 +1621,48 @@ mod tests {
                 "op": "is_vanished",
                 "player": "Notch"
             })
+        );
+    }
+
+    #[test]
+    fn v1_11_call_and_emit_requests_and_parsers_match_abi_shape() {
+        assert_eq!(
+            call_request("economy", "balance", &json!({"player": "Notch"})).unwrap(),
+            json!({
+                "op": "call",
+                "plugin": "economy",
+                "fn": "balance",
+                "args": { "player": "Notch" }
+            })
+        );
+        assert_eq!(
+            parse_call_result(json!({ "ok": true, "result": 250 })).unwrap(),
+            json!(250)
+        );
+        assert_eq!(
+            parse_call_result(json!({ "ok": true })).unwrap(),
+            Value::Null
+        );
+        assert!(matches!(
+            parse_call_result(json!({ "ok": false, "error": "not_exported" })),
+            Err(Error::Host(msg)) if msg == "not_exported"
+        ));
+        assert!(matches!(
+            parse_call_result(json!({ "ok": false, "error": "cycle" })),
+            Err(Error::Host(msg)) if msg == "cycle"
+        ));
+
+        assert_eq!(
+            emit_request("shop:purchase", &json!({"item": "diamond", "price": 50})).unwrap(),
+            json!({
+                "op": "emit",
+                "channel": "shop:purchase",
+                "data": { "item": "diamond", "price": 50 }
+            })
+        );
+        assert_eq!(
+            parse_emit_delivered(json!({ "ok": true, "delivered": 2 })).unwrap(),
+            2
         );
     }
 }

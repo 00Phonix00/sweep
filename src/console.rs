@@ -93,14 +93,13 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
                 .find(|c| c.matches(cmd_raw))
             {
                 let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-                let resp = proxy.plugins().dispatch(
-                    &Event::Command {
+                let resp = proxy
+                    .dispatch_plugin(&Event::Command {
                         player: None,
                         command: cmd.name,
                         args,
-                    },
-                    proxy,
-                );
+                    })
+                    .await;
                 let lines = match resp.reply {
                     Some(reply) => messages::strip_legacy(&reply)
                         .lines()
@@ -360,7 +359,7 @@ pub async fn run(proxy: Arc<Proxy>) {
 /// Kicks everyone and exits after a brief pause so disconnect packets flush.
 pub async fn shutdown(proxy: &Proxy) {
     tracing::info!("shutting down");
-    proxy.dispatch_shutdown_disable();
+    proxy.dispatch_shutdown_disable().await;
     proxy.cleanup_control_socket();
     proxy.broadcast(|| Control::Kick(messages::shutdown()));
     tokio::time::sleep(Duration::from_millis(500)).await;

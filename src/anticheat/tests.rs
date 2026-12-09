@@ -659,20 +659,194 @@ fn flags_sustained_speed_clicktp_and_blink() {
     );
 }
 
+/// A synthetic client for the `timer` check: sends one movement packet per (possibly
+/// skewed) tick, answers proxy clock pings in stream order, and lets a test delay delivery.
+struct TimerClient {
+    ac: AntiCheatState,
+    cfg: AntiCheatConfig,
+    /// Packets produced by the client but not yet delivered to the proxy (in order).
+    in_flight: Vec<TimerPkt>,
+}
+
+enum TimerPkt {
+    Move,
+    Pong(i32),
+}
+
+impl TimerClient {
+    fn new(base: Instant) -> Self {
+        let mut cfg = enabled_cfg();
+        cfg.blink = false;
+        Self {
+            ac: AntiCheatState::new(base),
+            cfg,
+            in_flight: Vec::new(),
+        }
+    }
+
+    /// Delivers everything in flight at proxy time `t` (in order); the proxy may queue a
+    /// clock ping on each movement packet, which the client sees `rtt_to_client` later.
+    /// Returns the first violation.
+    fn deliver(&mut self, t: Instant, pings: &mut Vec<i32>) -> Option<Violation> {
+        let mut first = None;
+        for pkt in std::mem::take(&mut self.in_flight) {
+            match pkt {
+                TimerPkt::Pong(id) => {
+                    let _ = self.ac.on_transaction_pong(&self.cfg, id, t);
+                }
+                TimerPkt::Move => {
+                    if let Some(id) = self.ac.maybe_clock_ping(&self.cfg, t) {
+                        pings.push(id);
+                    }
+                    let v = self.ac.check_move(
+                        &self.cfg,
+                        MovePacket {
+                            pos: None,
+                            rot: None,
+                            on_ground: true,
+                        },
+                        &MoveEnv::unknown(),
+                        t,
+                    );
+                    if first.is_none() {
+                        first = v;
+                    }
+                }
+            }
+        }
+        first
+    }
+}
+
+/// Runs a client for `ticks` client ticks of `tick_ms`, with a one-way latency of `lat_ms` and
+/// an optional network freeze: packets produced in `[freeze_from, freeze_from + freeze_ms)`
+/// are held and delivered together when it ends. Pongs answer pings in stream order.
+/// `answer_pongs_during_freeze` models a blink cheat that releases pongs but holds movement.
+fn run_timer_client(
+    tick_ms: u64,
+    ticks: u32,
+    lat_ms: u64,
+    freeze: Option<(u64, u64)>,
+    answer_pongs_during_freeze: bool,
+) -> Option<Violation> {
+    let base = Instant::now();
+    let start = after_join(base);
+    let mut c = TimerClient::new(base);
+    // Pings the proxy sent, with the client-side time they arrive.
+    let mut ping_arrivals: Vec<(u64, i32)> = Vec::new();
+    for i in 0..ticks {
+        let client_t = u64::from(i) * tick_ms;
+        let frozen = freeze.is_some_and(|(from, len)| client_t >= from && client_t < from + len);
+        // Server traffic flows every tick: the proxy may attach a clock ping to it. During a
+        // real network freeze it reaches the client only when the network comes back.
+        let proxy_ms = client_t + lat_ms;
+        if let Some(id) =
+            c.ac.maybe_clock_ping(&c.cfg, start + Duration::from_millis(proxy_ms))
+        {
+            let mut arrive = proxy_ms + lat_ms;
+            if !answer_pongs_during_freeze
+                && let Some((from, len)) = freeze
+                && arrive >= from
+                && arrive < from + len
+            {
+                arrive = from + len;
+            }
+            ping_arrivals.push((arrive, id));
+        }
+        // Client processes pings that reached it before this tick, answering in order.
+        let mut answered = Vec::new();
+        ping_arrivals.retain(|&(arrive, id)| {
+            if arrive <= client_t {
+                answered.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        if frozen && answer_pongs_during_freeze {
+            // Blink: pongs go out immediately, ahead of the held movement packets.
+            let held = std::mem::take(&mut c.in_flight);
+            c.in_flight.extend(answered.into_iter().map(TimerPkt::Pong));
+            let mut pings = Vec::new();
+            let t = start + Duration::from_millis(client_t + lat_ms);
+            if let Some(v) = c.deliver(t, &mut pings) {
+                return Some(v);
+            }
+            c.in_flight = held;
+        } else {
+            c.in_flight.extend(answered.into_iter().map(TimerPkt::Pong));
+        }
+        c.in_flight.push(TimerPkt::Move);
+        if frozen {
+            continue;
+        }
+        let t = start + Duration::from_millis(client_t + lat_ms);
+        let mut pings = Vec::new();
+        let v = c.deliver(t, &mut pings);
+        let proxy_ms = client_t + lat_ms;
+        ping_arrivals.extend(pings.into_iter().map(|id| (proxy_ms + lat_ms, id)));
+        if v.is_some() {
+            return v;
+        }
+    }
+    None
+}
+
 #[test]
-fn grim_timer_balance_catches_115x_and_blink_flush_allows_jitter() {
+fn timer_tolerates_network_freezes_and_catches_speedups_and_blink() {
+    // Legit 20 tps clients never flag, whatever the latency or freeze length: packets (and
+    // pongs) delayed by the network arrive in order and carry their own timing.
+    for lat in [0, 30, 150, 400] {
+        assert!(
+            run_timer_client(50, 400, lat, None, false).is_none(),
+            "steady, lat={lat}"
+        );
+        for freeze in [300, 800, 2000, 5000] {
+            let v = run_timer_client(50, 400, lat, Some((3000, freeze)), false);
+            assert!(
+                v.is_none(),
+                "network freeze {freeze}ms at lat={lat}ms flagged: {v:?}"
+            );
+        }
+    }
+    // A slightly slow client (19 tps) never flags either.
+    assert!(run_timer_client(53, 400, 50, Some((4000, 1500)), false).is_none());
+
+    // Timer speed-ups flag within a few seconds.
+    for (tick, max_ticks) in [(43u64, 200u32), (40, 120), (25, 60)] {
+        let v = run_timer_client(tick, max_ticks, 50, None, false);
+        assert_eq!(
+            v.map(|v| v.check),
+            Some("timer"),
+            "{tick}ms ticks should flag timer"
+        );
+    }
+
+    // Blink: holding movement for 1.5 s while still answering pings, then flushing it, flags.
+    let v = run_timer_client(50, 200, 50, Some((3000, 1500)), true);
+    assert_eq!(
+        v.map(|v| v.check),
+        Some("timer"),
+        "blink flush should flag timer"
+    );
+}
+
+#[test]
+fn timer_jitter_without_transactions_never_flags() {
+    // Before the first pong (or in fallback mode) the clock floor sits a second behind real
+    // time, so ordinary jitter and short bursts cannot flag.
     let mut cfg = enabled_cfg();
     cfg.blink = false;
     let base = Instant::now();
     let mut ac = AntiCheatState::new(base);
     let mut t = after_join(base);
-
-    // 1. Brief symmetric network jitter (90ms then 10ms) and steady 50ms never flag.
-    let jitter_pattern = [50, 90, 10, 50, 75, 25, 50, 110, 5, 50, 50, 50];
-    for &dt in &jitter_pattern {
-        t += Duration::from_millis(dt);
-        assert!(
-            ac.check_move(
+    let pattern = [
+        50, 90, 10, 50, 75, 25, 50, 110, 5, 50, 50, 50, 400, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    for _ in 0..20 {
+        for &dt in &pattern {
+            t += Duration::from_millis(dt);
+            let v = ac.check_move(
                 &cfg,
                 MovePacket {
                     pos: None,
@@ -681,68 +855,10 @@ fn grim_timer_balance_catches_115x_and_blink_flush_allows_jitter() {
                 },
                 &MoveEnv::unknown(),
                 t,
-            )
-            .is_none(),
-            "brief jitter dt={dt}ms should not flag timer"
-        );
-    }
-
-    // 2. 1.15x timer hack (~43ms per tick) flags timer cleanly.
-    let mut ac_fast = AntiCheatState::new(base);
-    let mut tf = after_join(base);
-    let mut fast_flagged = false;
-    for _ in 0..30 {
-        tf += Duration::from_millis(43);
-        if let Some(v) = ac_fast.check_move(
-            &cfg,
-            MovePacket {
-                pos: None,
-                rot: None,
-                on_ground: true,
-            },
-            &MoveEnv::unknown(),
-            tf,
-        ) {
-            assert_eq!(v.check, "timer");
-            fast_flagged = true;
-            break;
+            );
+            assert!(v.is_none(), "jitter dt={dt}ms flagged: {v:?}");
         }
     }
-    assert!(fast_flagged, "1.15x timer (43ms/tick) should flag timer");
-
-    // 3. Blink packet flush after 2s silence is caught by TimerLimit (-120ms clamp).
-    let mut ac_blink = AntiCheatState::new(base);
-    let mut tb = after_join(base);
-    assert!(
-        ac_blink
-            .check_move(
-                &cfg,
-                pos_move(0.0, 64.0, 0.0, true),
-                &MoveEnv::unknown(),
-                tb
-            )
-            .is_none()
-    );
-    // 2-second lag/blink pause -> balance clamped to -120ms, NOT -1950ms.
-    tb += Duration::from_secs(2);
-    let mut flush_flagged = false;
-    for i in 0..10 {
-        tb += Duration::from_millis(5);
-        if let Some(v) = ac_blink.check_move(
-            &cfg,
-            pos_move(i as f64 * 0.2, 64.0, 0.0, true),
-            &MoveEnv::unknown(),
-            tb,
-        ) {
-            assert_eq!(v.check, "timer");
-            flush_flagged = true;
-            break;
-        }
-    }
-    assert!(
-        flush_flagged,
-        "Blink packet flush should be caught by TimerLimit balance clock"
-    );
 }
 
 #[test]
@@ -4895,16 +5011,24 @@ fn tx_timeout_flags_once_falls_back_and_recovers_on_pong() {
         .expect("tx id");
     assert!(!ac.is_transaction_fallback());
 
-    // Advance past 5-second transaction timeout without replying pong.
+    // Past the 5-second timeout without a pong: fall back to time-based graces, no flag yet
+    // (a client frozen for a few seconds by chunk loading is not cheating).
     t += Duration::from_secs(6);
+    assert!(
+        ac.check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &MoveEnv::unknown(), t)
+            .is_none(),
+        "5-30s without a pong must not flag"
+    );
+    assert!(ac.is_transaction_fallback());
+    assert_eq!(ac.pending_transactions(), 0);
+    // Still silent 30 s after the unanswered ping: flag bad_packets once.
+    t += Duration::from_secs(25);
     let v = ac
         .check_move(&cfg, pos_move(0.0, 64.0, 0.0, true), &MoveEnv::unknown(), t)
-        .expect("unanswered transaction after 5s must flag bad_packets once");
+        .expect("unanswered transaction after 30s must flag bad_packets once");
     assert_eq!(v.check, "bad_packets");
     assert_eq!(v.vl, 1);
     assert!(v.detail.contains("no transaction reply"));
-    assert!(ac.is_transaction_fallback());
-    assert_eq!(ac.pending_transactions(), 0);
 
     // Subsequent transactions return None (no extra pings) and apply via fallback time grace.
     assert!(

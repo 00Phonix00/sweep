@@ -324,7 +324,7 @@ async fn anticheat_plugin_flag_cancel_and_host_ops() {
 
     // Staff received no alert and player was NOT kicked (still connected).
     assert_no_packet(&mut staff).await;
-    assert_no_packet(&mut player).await;
+    assert_no_packet_except_ac_pings(&mut player, ids.play_cb_ping).await;
 
     // Test API 1.9 host ops directly via Host::call.
     assert_eq!(

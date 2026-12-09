@@ -20,6 +20,10 @@ pub const TX_ID_MAX: i32 = i32::MIN + 0x0100_0FFF;
 pub const MAX_PENDING_TRANSACTIONS: usize = 256;
 /// Timeout after which an unanswered transaction falls back to time-based grace and flags once.
 pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a client may leave proxy transactions unanswered before `bad_packets` flags it.
+/// Much longer than [`TRANSACTION_TIMEOUT`]: vanilla answers pings on its main thread, so a
+/// client frozen by chunk loading or a GC pause legitimately stops answering for a few seconds.
+pub const TRANSACTION_FLAG_AFTER: Duration = Duration::from_secs(30);
 
 /// Returns `true` if `id` belongs to Sweep's proxy-reserved transaction ID range.
 #[inline]
@@ -76,6 +80,9 @@ pub enum TransactionEvent {
         y: f64,
         z: f64,
     },
+    /// Periodic clock-sync ping with no physics change: its reply anchors the timer check's
+    /// client clock (see [`TransactionTracker::acked_sent_at`]).
+    Clock,
 }
 
 /// One in-flight proxy transaction awaiting its matching client `pong`.
@@ -152,6 +159,17 @@ pub(crate) struct TransactionTracker {
     /// True once at least one transaction has been queued in this session (distinguishes live
     /// transaction sessions from legacy direct-call unit tests).
     ever_used: bool,
+    /// Proxy send time of the most recently acknowledged transaction: the client had not yet
+    /// processed that ping before this instant, so every later movement packet was produced
+    /// after it. Anchors the timer check's client clock independently of network jitter.
+    last_acked_sent_at: Option<Instant>,
+    /// Proxy send time of the most recently queued transaction (rate-limits clock pings).
+    last_queued_at: Option<Instant>,
+    /// Send time of the oldest unanswered transaction when fallback mode began.
+    fallback_since: Option<Instant>,
+    /// IDs and send times of transactions dropped by the 5-second timeout: a late pong for one
+    /// still anchors the timer clock (a network freeze delivers them late, in order).
+    expired: VecDeque<(i32, Instant)>,
 }
 
 impl TransactionTracker {
@@ -163,6 +181,10 @@ impl TransactionTracker {
             fallback_mode: false,
             timeout_flagged: false,
             ever_used: false,
+            last_acked_sent_at: None,
+            last_queued_at: None,
+            fallback_since: None,
+            expired: VecDeque::new(),
         }
     }
 
@@ -174,6 +196,26 @@ impl TransactionTracker {
         self.pending.clear();
         self.fallback_mode = false;
         self.timeout_flagged = false;
+        self.last_acked_sent_at = None;
+        self.last_queued_at = None;
+        self.fallback_since = None;
+        self.expired.clear();
+    }
+
+    /// Proxy send time of the most recently acknowledged transaction (`None` before the first
+    /// reply in this session or since the last configuration phase).
+    pub(crate) fn acked_sent_at(&self) -> Option<Instant> {
+        self.last_acked_sent_at
+    }
+
+    /// Whether a periodic clock-sync ping should be queued now: transaction mode is usable,
+    /// few transactions are in flight, and none was queued in the last `interval`.
+    pub(crate) fn wants_clock_ping(&self, now: Instant, interval: Duration) -> bool {
+        !self.fallback_mode
+            && self.pending.len() < MAX_PENDING_TRANSACTIONS / 8
+            && self
+                .last_queued_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= interval)
     }
 
     /// Returns the most recently measured transaction round-trip time, if available.
@@ -226,6 +268,7 @@ impl TransactionTracker {
             return None;
         }
         let id = self.alloc_id();
+        self.last_queued_at = Some(now);
         self.pending.push_back(PendingTransaction {
             id,
             sent_at: now,
@@ -241,11 +284,22 @@ impl TransactionTracker {
     pub(crate) fn on_pong(&mut self, tx_id: i32, now: Instant) -> Vec<TransactionEvent> {
         // Any valid proxy pong proves the client is replying again.
         self.fallback_mode = false;
+        self.fallback_since = None;
         let Some(pos) = self.pending.iter().position(|tx| tx.id == tx_id) else {
+            // A late reply to a transaction that already timed out: it carries no events any
+            // more, but still proves where the client's clock is.
+            if let Some(epos) = self.expired.iter().position(|&(id, _)| id == tx_id) {
+                let sent_at = self.expired[epos].1;
+                self.expired.drain(..=epos);
+                self.last_acked_sent_at =
+                    Some(self.last_acked_sent_at.map_or(sent_at, |t| t.max(sent_at)));
+            }
             return Vec::new();
         };
-        let rtt = now.saturating_duration_since(self.pending[pos].sent_at);
+        let sent_at = self.pending[pos].sent_at;
+        let rtt = now.saturating_duration_since(sent_at);
         self.last_rtt = Some(rtt);
+        self.last_acked_sent_at = Some(self.last_acked_sent_at.map_or(sent_at, |t| t.max(sent_at)));
         let mut confirmed = Vec::with_capacity(pos + 1);
         for _ in 0..=pos {
             if let Some(tx) = self.pending.pop_front() {
@@ -260,15 +314,32 @@ impl TransactionTracker {
     /// If timed out, drains all pending events for fallback application, switches into
     /// fallback mode, and returns `(events, should_flag_once)`.
     pub(crate) fn check_timeout(&mut self, now: Instant) -> Option<(Vec<TransactionEvent>, bool)> {
+        if self.fallback_mode {
+            // Already on time-based graces: flag once if the client stays silent for long.
+            let since = self.fallback_since?;
+            if !self.timeout_flagged
+                && now.saturating_duration_since(since) >= TRANSACTION_FLAG_AFTER
+            {
+                self.timeout_flagged = true;
+                return Some((Vec::new(), true));
+            }
+            return None;
+        }
         let front = self.pending.front()?;
         if now.saturating_duration_since(front.sent_at) < TRANSACTION_TIMEOUT {
             return None;
         }
         self.fallback_mode = true;
-        let should_flag = !self.timeout_flagged;
-        self.timeout_flagged = true;
-        let events = self.pending.drain(..).map(|tx| tx.event).collect();
-        Some((events, should_flag))
+        self.fallback_since = Some(front.sent_at);
+        let mut events = Vec::with_capacity(self.pending.len());
+        for tx in self.pending.drain(..) {
+            if self.expired.len() >= MAX_PENDING_TRANSACTIONS {
+                self.expired.pop_front();
+            }
+            self.expired.push_back((tx.id, tx.sent_at));
+            events.push(tx.event);
+        }
+        Some((events, false))
     }
 
     /// Returns `true` if any pending `SetPassengers` mounts `self_id` onto `vehicle_id`.
@@ -317,6 +388,7 @@ impl TransactionTracker {
         }
         for tx in &self.pending {
             match &tx.event {
+                TransactionEvent::Clock => {}
                 TransactionEvent::Velocity { .. }
                 | TransactionEvent::VelocityUntyped
                 | TransactionEvent::Explosion { .. }

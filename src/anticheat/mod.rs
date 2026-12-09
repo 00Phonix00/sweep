@@ -44,9 +44,21 @@ const RIPTIDE_GRACE: Duration = Duration::from_secs(2);
 const VERTICAL_EFFECT_GRACE: Duration = Duration::from_secs(1);
 const VELOCITY_PENDING_TIMEOUT: Duration = Duration::from_secs(2);
 const VELOCITY_MISS_WINDOW: Duration = Duration::from_secs(60);
-const TIMER_TICK_MS: f64 = 50.0;
-const TIMER_DRIFT_MS: f64 = 120.0;
+/// One client tick: each movement packet advances the client's clock by this much.
+const TIMER_TICK: Duration = Duration::from_millis(50);
+/// How far below the last acknowledged transaction's send time the client clock may fall
+/// (client tick-scheduling jitter).
+const TIMER_DRIFT: Duration = Duration::from_millis(120);
+/// How far ahead of real time the client clock may run before `timer` flags.
 const TIMER_THRESHOLD_MS: f64 = 120.0;
+/// Clock floor slack (behind real time) before the first transaction reply anchors the clock.
+const TIMER_UNSYNCED_SLACK: Duration = Duration::from_millis(1000);
+/// The client clock never lags real time by more than this, even if the last acknowledged
+/// transaction is older: a client that stops answering pings cannot bank time for a burst.
+/// Legit bursts after network freezes longer than this may flag once.
+const TIMER_MAX_BANK: Duration = Duration::from_secs(5);
+/// Minimum spacing of periodic clock-sync pings sent while the player moves.
+pub(crate) const TIMER_CLOCK_PING_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_PENDING_SETBACKS: usize = 32;
 const MAX_PENDING_TELEPORTS: usize = 32;
 const MAX_EXPIRED_TELEPORTS: usize = 16;
@@ -737,8 +749,9 @@ pub struct AntiCheatState {
     bubble_grace_until: Option<Instant>,
     bounce_grace_until: Option<Instant>,
     ice_grace_until: Option<Instant>,
-    timer_balance_ms: f64,
-    timer_last_at: Option<Instant>,
+    /// The client's logical clock for the `timer` check (advances one tick per movement
+    /// packet, floored by the last acknowledged transaction).
+    timer_clock: Option<Instant>,
     last_move_at: Option<Instant>,
     blink_burst_start: Option<Instant>,
     blink_burst_packets: u32,
@@ -838,8 +851,7 @@ impl AntiCheatState {
             bubble_grace_until: None,
             bounce_grace_until: None,
             ice_grace_until: None,
-            timer_balance_ms: 0.0,
-            timer_last_at: None,
+            timer_clock: None,
             last_move_at: None,
             blink_burst_start: None,
             blink_burst_packets: 0,
@@ -1077,8 +1089,7 @@ impl AntiCheatState {
         self.bubble_grace_until = None;
         self.bounce_grace_until = None;
         self.ice_grace_until = None;
-        self.timer_balance_ms = 0.0;
-        self.timer_last_at = None;
+        self.timer_clock = None;
         self.last_move_at = None;
         self.blink_burst_start = None;
         self.blink_burst_packets = 0;
@@ -1232,6 +1243,20 @@ impl AntiCheatState {
         None
     }
 
+    /// Queues a periodic clock-sync transaction while the player moves (at most every
+    /// [`TIMER_CLOCK_PING_INTERVAL`]), returning its ID to send as `play_cb_ping`. Its reply
+    /// anchors the `timer` check's client clock.
+    pub fn maybe_clock_ping(&mut self, cfg: &AntiCheatConfig, now: Instant) -> Option<i32> {
+        if !cfg.timer
+            || !self
+                .latency
+                .wants_clock_ping(now, TIMER_CLOCK_PING_INTERVAL)
+        {
+            return None;
+        }
+        self.latency.queue(latency::TransactionEvent::Clock, now)
+    }
+
     /// Handles a client `play_sb_pong` matching a proxy-reserved transaction ID.
     ///
     /// Applies every confirmed state change up through `tx_id` in FIFO order and updates the
@@ -1264,7 +1289,7 @@ impl AntiCheatState {
             self.apply_transaction_event_fallback(ev, now);
         }
         if should_flag && cfg.bad_packets {
-            return Some(self.flag(cfg, "bad_packets", "no transaction reply (>5s)".into(), 1));
+            return Some(self.flag(cfg, "bad_packets", "no transaction reply (>30s)".into(), 1));
         }
         None
     }
@@ -1303,6 +1328,7 @@ impl AntiCheatState {
     /// avoiding blind time-based grace windows.
     fn apply_transaction_event_exact(&mut self, event: latency::TransactionEvent, now: Instant) {
         match event {
+            latency::TransactionEvent::Clock => {}
             latency::TransactionEvent::Velocity { vx, vy, vz } => {
                 self.reset_transient_air_state();
                 if self.elytra_gliding {
@@ -1474,8 +1500,7 @@ impl AntiCheatState {
                 self.bubble_grace_until = None;
                 self.bounce_grace_until = None;
                 self.ice_grace_until = None;
-                self.timer_balance_ms = 0.0;
-                self.timer_last_at = None;
+                self.timer_clock = None;
                 self.last_move_at = None;
                 self.pending_teleports.clear();
                 self.expired_teleport_ids.clear();
@@ -1549,6 +1574,7 @@ impl AntiCheatState {
     /// fallback or when `MAX_PENDING_TRANSACTIONS` is exceeded).
     fn apply_transaction_event_fallback(&mut self, event: latency::TransactionEvent, now: Instant) {
         match event {
+            latency::TransactionEvent::Clock => {}
             latency::TransactionEvent::Velocity { vx, vy, vz } => {
                 self.on_velocity_vec(vx, vy, vz, now);
             }

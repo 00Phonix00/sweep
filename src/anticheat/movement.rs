@@ -286,8 +286,7 @@ impl AntiCheatState {
 
         // Skip movement checks while riding a vehicle or awaiting post-dismount position sync.
         if in_vehicle {
-            self.timer_balance_ms = 0.0;
-            self.timer_last_at = Some(now);
+            self.timer_clock = None;
             self.last_move_at = Some(now);
             if let Some(pos) = mv.pos {
                 self.last_pos = Some(pos);
@@ -315,21 +314,31 @@ impl AntiCheatState {
             return None;
         }
 
-        // 2. Grim-style TimerBalance (TimerA + TimerLimit 50ms balance clock).
+        // 2. Timer: the client's logical clock (one tick per movement packet) must not run
+        // ahead of real time. The clock is floored at the send time of the last transaction the
+        // client acknowledged: pongs travel in the same ordered stream as movement packets, so a
+        // burst of packets delayed by the network (or a client catching up after a freeze)
+        // carries its own timing and never looks like a speed-up.
         if cfg.timer {
             if in_grace {
-                self.timer_balance_ms = 0.0;
-                self.timer_last_at = Some(now);
+                self.timer_clock = None;
             } else {
-                if let Some(prev_at) = self.timer_last_at {
-                    let dt_ms = now.saturating_duration_since(prev_at).as_secs_f64() * 1000.0;
-                    self.timer_balance_ms =
-                        (self.timer_balance_ms + (TIMER_TICK_MS - dt_ms)).max(-TIMER_DRIFT_MS);
-                }
-                self.timer_last_at = Some(now);
-                if self.timer_balance_ms > TIMER_THRESHOLD_MS {
-                    let balance = self.timer_balance_ms;
-                    self.timer_balance_ms = 0.0;
+                let floor = match self.latency.acked_sent_at() {
+                    Some(t) => {
+                        let anchored = t.checked_sub(TIMER_DRIFT).unwrap_or(t);
+                        match now.checked_sub(TIMER_MAX_BANK) {
+                            Some(min) => anchored.max(min),
+                            None => anchored,
+                        }
+                    }
+                    None => now.checked_sub(TIMER_UNSYNCED_SLACK).unwrap_or(now),
+                };
+                let clock = self
+                    .timer_clock
+                    .map_or(floor, |c| (c + TIMER_TICK).max(floor));
+                let ahead_ms = clock.saturating_duration_since(now).as_secs_f64() * 1000.0;
+                if ahead_ms > TIMER_THRESHOLD_MS {
+                    self.timer_clock = Some(now);
                     if !cfg.setback {
                         if let Some(pos) = mv.pos {
                             self.last_pos = Some(pos);
@@ -339,10 +348,11 @@ impl AntiCheatState {
                     return Some(self.flag_movement(
                         cfg,
                         "timer",
-                        format!("balance={balance:.1}ms max={TIMER_THRESHOLD_MS:.0}ms"),
+                        format!("ahead={ahead_ms:.1}ms max={TIMER_THRESHOLD_MS:.0}ms"),
                         2,
                     ));
                 }
+                self.timer_clock = Some(clock);
             }
         }
 

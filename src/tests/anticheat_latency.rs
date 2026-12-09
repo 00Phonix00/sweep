@@ -280,11 +280,15 @@ async fn anticheat_e2e_transaction_ping_pong_swallow_and_backend_ping_passthroug
         let p = player.read().await.unwrap();
         if p.id == ids.play_cb_entity_velocity {
             saw_vel = true;
-        } else if p.id == ids.play_cb_ping {
-            assert!(
-                saw_vel,
-                "proxy ping must arrive strictly AFTER entity_velocity"
-            );
+        } else if p.id == ids.play_cb_ping && !saw_vel && proxy_ping_id.is_none() {
+            // A periodic timer clock-sync ping before the velocity: answer it like a client.
+            let pid = anticheat::parse_sb_pong(&p.data).expect("valid ping id");
+            assert!(anticheat::latency::is_proxy_transaction_id(pid));
+            player
+                .send(&Packet::new(ids.play_sb_pong, p.data.clone()))
+                .await
+                .unwrap();
+        } else if p.id == ids.play_cb_ping && proxy_ping_id.is_none() {
             let pid = anticheat::parse_sb_pong(&p.data).expect("valid ping id");
             assert!(
                 anticheat::latency::is_proxy_transaction_id(pid),
@@ -312,6 +316,14 @@ async fn anticheat_e2e_transaction_ping_pong_swallow_and_backend_ping_passthroug
         let p = player.read().await.unwrap();
         if p.id == ids.play_cb_ping {
             let pid = anticheat::parse_sb_pong(&p.data).expect("valid ping id");
+            if anticheat::latency::is_proxy_transaction_id(pid) {
+                // Periodic timer clock-sync ping: answer it like a vanilla client.
+                player
+                    .send(&Packet::new(ids.play_sb_pong, p.data.clone()))
+                    .await
+                    .unwrap();
+                continue;
+            }
             assert_eq!(pid, 12345);
             saw_backend_ping = true;
             player

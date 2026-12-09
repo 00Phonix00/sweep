@@ -1091,6 +1091,25 @@ pub(super) fn wat_event_recorder_with_response(
     wat::parse_str(&src).expect("valid event recorder wat")
 }
 
+/// Like [`assert_no_packet`], but skips anticheat clock-sync pings (`play_cb_ping` with a
+/// proxy-reserved transaction id), which the proxy sends to moving players.
+pub(super) async fn assert_no_packet_except_ac_pings(c: &mut Conn, ping_id: i32) {
+    loop {
+        match tokio::time::timeout(Duration::from_millis(40), c.read()).await {
+            Err(_) => return,
+            Ok(Ok(p))
+                if p.id == ping_id
+                    && p.reader()
+                        .i32()
+                        .is_ok_and(crate::anticheat::latency::is_proxy_transaction_id) => {}
+            Ok(other) => panic!(
+                "expected no packet on client, got {:?}",
+                other.map(|p| p.id)
+            ),
+        }
+    }
+}
+
 pub(super) async fn assert_no_packet(c: &mut Conn) {
     assert!(
         tokio::time::timeout(Duration::from_millis(40), c.read())

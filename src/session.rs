@@ -9327,6 +9327,11 @@ impl Session<'_> {
         let Some(mv) = mv else {
             return Ok(AntiCheatAction::Allow);
         };
+        let cfg = self.proxy.cfg();
+        if let Some(tx_id) = self.anticheat.maybe_clock_ping(&cfg.anticheat, now) {
+            let ping = anticheat::encode_cb_ping(self.ids.play_cb_ping, tx_id);
+            self.send_client(&ping).await?;
+        }
         let track_world = self.ac_world_tracking_active();
         if let Some((x, _, z)) = mv.pos
             && track_world
@@ -9334,7 +9339,6 @@ impl Session<'_> {
             self.ac_world.on_player_pos(x, z);
         }
         self.anticheat.on_move_rotation(mv.rot);
-        let cfg = self.proxy.cfg();
         let env = if track_world {
             let old_pos = self.anticheat.last_pos();
             if let Some(new_pos) = mv.pos.or(old_pos) {
@@ -10308,6 +10312,14 @@ impl Session<'_> {
                 }
                 if self.anticheat_active() {
                     pending_ac_ping = self.observe_backend_anticheat(&p);
+                    // Periodic clock-sync ping riding on server traffic (which flows every tick
+                    // even while the client holds its own packets): anchors the timer check.
+                    if pending_ac_ping.is_none() && !self.awaiting_login {
+                        let cfg = self.proxy.cfg();
+                        pending_ac_ping = self
+                            .anticheat
+                            .maybe_clock_ping(&cfg.anticheat, Instant::now());
+                    }
                 }
                 match self.play_packet_from_backend(&mut p).await? {
                     BackendPlay::Swapped => {

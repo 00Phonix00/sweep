@@ -126,6 +126,18 @@ pub(crate) struct PendingPhysicsUnion {
     pub max_attr_water_efficiency: Option<f64>,
     /// Highest pending `EntityInteractionRange` attribute.
     pub max_attr_interaction_range: Option<f64>,
+    /// Highest pending `BlockInteractionRange` attribute.
+    pub max_attr_block_interaction_range: Option<f64>,
+    /// Highest pending `BlockBreakSpeed` attribute.
+    pub max_attr_block_break_speed: Option<f64>,
+    /// Highest pending `MiningEfficiency` attribute.
+    pub max_attr_mining_efficiency: Option<f64>,
+    /// Highest pending `HASTE` effect level (1-based).
+    pub max_haste_lvl: u32,
+    /// Pending creative gamemode (`1`) change.
+    pub pending_creative: bool,
+    /// Pending spectator gamemode (`3`) change.
+    pub pending_spectator: bool,
 }
 
 /// Per-session transaction latency tracker.
@@ -183,6 +195,10 @@ impl TransactionTracker {
     /// Whether the tracker is currently in time-based fallback mode due to unanswered pings.
     pub(crate) fn is_fallback(&self) -> bool {
         self.fallback_mode
+    }
+
+    pub(crate) fn ever_used(&self) -> bool {
+        self.ever_used
     }
 
     /// Whether transaction mode is active (used and not currently in fallback mode).
@@ -314,8 +330,12 @@ impl TransactionTracker {
                     }
                 }
                 TransactionEvent::Gamemode { gamemode } => {
-                    if matches!(gamemode, 1 | 3) {
+                    if *gamemode == 1 {
                         u.flying_allowed = true;
+                        u.pending_creative = true;
+                    } else if *gamemode == 3 {
+                        u.flying_allowed = true;
+                        u.pending_spectator = true;
                     }
                 }
                 TransactionEvent::EntityEffect {
@@ -327,6 +347,7 @@ impl TransactionTracker {
                         let lvl = u32::from(*amplifier) + 1;
                         match *eid {
                             effect_id::SPEED => u.max_speed_lvl = u.max_speed_lvl.max(lvl),
+                            effect_id::HASTE => u.max_haste_lvl = u.max_haste_lvl.max(lvl),
                             effect_id::JUMP_BOOST => u.max_jump_lvl = u.max_jump_lvl.max(lvl),
                             effect_id::DOLPHINS_GRACE => u.dolphins_grace = true,
                             effect_id::LEVITATION | effect_id::SLOW_FALLING => {
@@ -377,11 +398,29 @@ impl TransactionTracker {
                                         .map_or(clamped, |prev| prev.max(clamped)),
                                 );
                             }
-                            AttributeKind::SafeFallDistance
-                            | AttributeKind::MovementEfficiency
-                            | AttributeKind::BlockInteractionRange
-                            | AttributeKind::BlockBreakSpeed
-                            | AttributeKind::MiningEfficiency => {}
+                            AttributeKind::BlockInteractionRange => {
+                                let clamped = v.clamp(0.0, 64.0);
+                                u.max_attr_block_interaction_range = Some(
+                                    u.max_attr_block_interaction_range
+                                        .map_or(clamped, |prev| prev.max(clamped)),
+                                );
+                            }
+                            AttributeKind::BlockBreakSpeed => {
+                                let clamped = v.clamp(0.0, 1024.0);
+                                u.max_attr_block_break_speed = Some(
+                                    u.max_attr_block_break_speed
+                                        .map_or(clamped, |prev| prev.max(clamped)),
+                                );
+                            }
+                            AttributeKind::MiningEfficiency => {
+                                let clamped = v.clamp(0.0, 1024.0);
+                                u.max_attr_mining_efficiency = Some(
+                                    u.max_attr_mining_efficiency
+                                        .map_or(clamped, |prev| prev.max(clamped)),
+                                );
+                            }
+                            AttributeKind::SafeFallDistance | AttributeKind::MovementEfficiency => {
+                            }
                         }
                     }
                 }

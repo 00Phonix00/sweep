@@ -17,6 +17,10 @@ const BOAT_ICE_OR_UNKNOWN_SPEED: f64 = 4.5;
 const BOAT_WATER_SPEED: f64 = 0.85;
 /// Ticks of sliding grace after a boat leaves ice onto water/land.
 const BOAT_ICE_GRACE_TICKS: u8 = 25;
+/// Ticks of upward-launch grace after a vehicle leaves a soul-sand bubble column.
+const VEHICLE_BUBBLE_GRACE_TICKS: u8 = 25;
+/// Ticks of upward-bounce grace after a vehicle touches slime/honey/special blocks.
+const VEHICLE_SPECIAL_GRACE_TICKS: u8 = 15;
 /// Consecutive open-air rising/hovering ticks required to flag boat-fly (`> 10` ticks).
 const BOAT_FLY_TICKS: u32 = 11;
 /// Consecutive non-decelerating open-air hover/climb ticks required to flag mount-fly.
@@ -197,6 +201,8 @@ pub(crate) struct VehicleState {
     speed_ticks: u32,
     hover_ticks: u32,
     ice_grace_ticks: u8,
+    bubble_grace_ticks: u8,
+    special_grace_ticks: u8,
 }
 
 impl VehicleState {
@@ -209,6 +215,8 @@ impl VehicleState {
             speed_ticks: 0,
             hover_ticks: 0,
             ice_grace_ticks: 0,
+            bubble_grace_ticks: 0,
+            special_grace_ticks: 0,
         }
     }
 
@@ -219,6 +227,8 @@ impl VehicleState {
         self.speed_ticks = 0;
         self.hover_ticks = 0;
         self.ice_grace_ticks = 0;
+        self.bubble_grace_ticks = 0;
+        self.special_grace_ticks = 0;
     }
 
     pub(crate) fn on_mount(&mut self, initial_pos: Option<(f64, f64, f64)>) {
@@ -368,15 +378,18 @@ impl AntiCheatState {
         }
         let on_ice = ice_nearby || self.vehicle.ice_grace_ticks > 0;
 
-        let in_water_or_bubble = env.known
-            && (env.old.water
-                || env.new.water
-                || env.below.water
-                || env.old.bubble_column
-                || env.new.bubble_column
-                || env.below.bubble_column);
+        let in_bubble = env.known
+            && (env.old.bubble_column || env.new.bubble_column || env.below.bubble_column);
+        if in_bubble {
+            self.vehicle.bubble_grace_ticks = VEHICLE_BUBBLE_GRACE_TICKS;
+        } else {
+            self.vehicle.bubble_grace_ticks = self.vehicle.bubble_grace_ticks.saturating_sub(1);
+        }
+        let in_water_or_bubble = (env.known && (env.old.water || env.new.water || env.below.water))
+            || in_bubble
+            || self.vehicle.bubble_grace_ticks > 0;
         let in_lava = env.known && (env.old.lava || env.new.lava || env.below.lava);
-        let on_special = env.known
+        let touching_special = env.known
             && (env.old.slime
                 || env.new.slime
                 || env.below.slime
@@ -387,6 +400,12 @@ impl AntiCheatState {
                 || env.new.cobweb
                 || env.old.climbable
                 || env.new.climbable);
+        if touching_special {
+            self.vehicle.special_grace_ticks = VEHICLE_SPECIAL_GRACE_TICKS;
+        } else {
+            self.vehicle.special_grace_ticks = self.vehicle.special_grace_ticks.saturating_sub(1);
+        }
+        let on_special = touching_special || self.vehicle.special_grace_ticks > 0;
 
         match kind {
             VehicleKind::Boat => {

@@ -49,6 +49,20 @@ pub const SEE_CACHE_TTL: Duration = Duration::from_secs(5);
 /// Interval between action bar reminders for vanished players.
 pub const ACTIONBAR_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Returns the `minecraft:player` entity type registry ID for `protocol` (`764..=777`).
+pub fn player_entity_type(protocol: i32) -> Option<i32> {
+    if let Some(d) = crate::npc::entity_data(protocol) {
+        return Some(d.player_type);
+    }
+    match protocol {
+        p::V26_2 => Some(156),
+        p::V26_3 => Some(159),
+        _ => None,
+    }
+}
+
+const MAX_26_3_STEPS: usize = 64;
+
 const MAX_HIDDEN_ENTITIES: usize = 256;
 const MAX_KNOWN_PLAYERS: usize = 256;
 const MAX_HIDDEN_TAB: usize = 256;
@@ -491,7 +505,8 @@ impl VanishView {
         }
         if let Some(ent) = parse_spawn_entity(&pk.data, self.protocol)
             && ent.uuid != self.self_uuid
-            && is_known_player_uuid(ent.uuid)
+            && (is_known_player_uuid(ent.uuid)
+                || player_entity_type(self.protocol) == Some(ent.entity_type))
         {
             self.insert_known_player(ent);
         }
@@ -540,82 +555,134 @@ impl VanishView {
             return VanishFilter::Pass;
         }
         if pk.id == self.ids.play_cb_rel_entity_move {
-            if let Some((eid, dx, dy, dz)) = parse_rel_move(&pk.data)
-                && let Some(h) = self.hidden_entities.get_mut(&eid)
+            if let Some((eid, dx, dy, dz)) = parse_rel_move(&pk.data, self.protocol) {
+                if let Some(h) = self.hidden_entities.get_mut(&eid) {
+                    h.entity.x += dx;
+                    h.entity.y += dy;
+                    h.entity.z += dz;
+                    return VanishFilter::Drop;
+                }
+                return VanishFilter::Pass;
+            }
+            if pk
+                .reader()
+                .varint()
+                .is_ok_and(|eid| self.hidden_entities.contains_key(&eid))
             {
-                h.entity.x += dx;
-                h.entity.y += dy;
-                h.entity.z += dz;
                 return VanishFilter::Drop;
             }
             return VanishFilter::Pass;
         }
         if pk.id == self.ids.play_cb_entity_move_look {
-            if let Some((eid, dx, dy, dz, yaw_b, pitch_b)) = parse_move_look(&pk.data)
-                && let Some(h) = self.hidden_entities.get_mut(&eid)
+            if let Some((eid, dx, dy, dz, yaw_b, pitch_b)) =
+                parse_move_look(&pk.data, self.protocol)
             {
-                h.entity.x += dx;
-                h.entity.y += dy;
-                h.entity.z += dz;
-                h.entity.yaw_b = yaw_b;
-                h.entity.pitch_b = pitch_b;
+                if let Some(h) = self.hidden_entities.get_mut(&eid) {
+                    h.entity.x += dx;
+                    h.entity.y += dy;
+                    h.entity.z += dz;
+                    h.entity.yaw_b = yaw_b;
+                    h.entity.pitch_b = pitch_b;
+                    return VanishFilter::Drop;
+                }
+                return VanishFilter::Pass;
+            }
+            if pk
+                .reader()
+                .varint()
+                .is_ok_and(|eid| self.hidden_entities.contains_key(&eid))
+            {
                 return VanishFilter::Drop;
             }
             return VanishFilter::Pass;
         }
         if pk.id == self.ids.play_cb_entity_rotation {
-            if let Some((eid, yaw_b, pitch_b)) = parse_entity_look(&pk.data)
-                && let Some(h) = self.hidden_entities.get_mut(&eid)
+            if let Some((eid, yaw_b, pitch_b)) = parse_entity_look(&pk.data, self.protocol) {
+                if let Some(h) = self.hidden_entities.get_mut(&eid) {
+                    h.entity.yaw_b = yaw_b;
+                    h.entity.pitch_b = pitch_b;
+                    return VanishFilter::Drop;
+                }
+                return VanishFilter::Pass;
+            }
+            if pk
+                .reader()
+                .varint()
+                .is_ok_and(|eid| self.hidden_entities.contains_key(&eid))
             {
-                h.entity.yaw_b = yaw_b;
-                h.entity.pitch_b = pitch_b;
                 return VanishFilter::Drop;
             }
             return VanishFilter::Pass;
         }
         if pk.id == self.ids.play_cb_head_rotation {
-            if let Some((eid, head_yaw_b)) = parse_head_rotation(&pk.data)
-                && let Some(h) = self.hidden_entities.get_mut(&eid)
+            if let Some((eid, head_yaw_b)) = parse_head_rotation(&pk.data) {
+                if let Some(h) = self.hidden_entities.get_mut(&eid) {
+                    h.entity.head_yaw_b = head_yaw_b;
+                    return VanishFilter::Drop;
+                }
+                return VanishFilter::Pass;
+            }
+            if pk
+                .reader()
+                .varint()
+                .is_ok_and(|eid| self.hidden_entities.contains_key(&eid))
             {
-                h.entity.head_yaw_b = head_yaw_b;
                 return VanishFilter::Drop;
             }
             return VanishFilter::Pass;
         }
         if pk.id == self.ids.play_cb_entity_teleport {
-            if let Some(tp) = parse_entity_teleport(&pk.data, self.protocol)
-                && let Some(h) = self.hidden_entities.get_mut(&tp.entity_id)
+            if let Some(tp) = parse_entity_teleport(&pk.data, self.protocol) {
+                if let Some(h) = self.hidden_entities.get_mut(&tp.entity_id) {
+                    h.entity.x = if tp.rel_x { h.entity.x + tp.x } else { tp.x };
+                    h.entity.y = if tp.rel_y { h.entity.y + tp.y } else { tp.y };
+                    h.entity.z = if tp.rel_z { h.entity.z + tp.z } else { tp.z };
+                    if let Some(yaw_b) = tp.yaw_b {
+                        h.entity.yaw_b = if tp.rel_yaw {
+                            h.entity.yaw_b.wrapping_add(yaw_b)
+                        } else {
+                            yaw_b
+                        };
+                    }
+                    if let Some(pitch_b) = tp.pitch_b {
+                        h.entity.pitch_b = if tp.rel_pitch {
+                            h.entity.pitch_b.wrapping_add(pitch_b)
+                        } else {
+                            pitch_b
+                        };
+                    }
+                    return VanishFilter::Drop;
+                }
+                return VanishFilter::Pass;
+            }
+            if pk
+                .reader()
+                .varint()
+                .is_ok_and(|eid| self.hidden_entities.contains_key(&eid))
             {
-                h.entity.x = if tp.rel_x { h.entity.x + tp.x } else { tp.x };
-                h.entity.y = if tp.rel_y { h.entity.y + tp.y } else { tp.y };
-                h.entity.z = if tp.rel_z { h.entity.z + tp.z } else { tp.z };
-                if let Some(yaw_b) = tp.yaw_b {
-                    h.entity.yaw_b = if tp.rel_yaw {
-                        h.entity.yaw_b.wrapping_add(yaw_b)
-                    } else {
-                        yaw_b
-                    };
-                }
-                if let Some(pitch_b) = tp.pitch_b {
-                    h.entity.pitch_b = if tp.rel_pitch {
-                        h.entity.pitch_b.wrapping_add(pitch_b)
-                    } else {
-                        pitch_b
-                    };
-                }
                 return VanishFilter::Drop;
             }
             return VanishFilter::Pass;
         }
         if Some(pk.id) == self.ids.play_cb_entity_position_sync {
-            if let Some((eid, x, y, z, yaw_b, pitch_b)) = parse_entity_position_sync(&pk.data)
-                && let Some(h) = self.hidden_entities.get_mut(&eid)
+            if let Some((eid, x, y, z, yaw_b, pitch_b)) =
+                parse_entity_position_sync(&pk.data, self.protocol)
             {
-                h.entity.x = x;
-                h.entity.y = y;
-                h.entity.z = z;
-                h.entity.yaw_b = yaw_b;
-                h.entity.pitch_b = pitch_b;
+                if let Some(h) = self.hidden_entities.get_mut(&eid) {
+                    h.entity.x = x;
+                    h.entity.y = y;
+                    h.entity.z = z;
+                    h.entity.yaw_b = yaw_b;
+                    h.entity.pitch_b = pitch_b;
+                    return VanishFilter::Drop;
+                }
+                return VanishFilter::Pass;
+            }
+            if pk
+                .reader()
+                .varint()
+                .is_ok_and(|eid| self.hidden_entities.contains_key(&eid))
+            {
                 return VanishFilter::Drop;
             }
             return VanishFilter::Pass;
@@ -1032,7 +1099,15 @@ impl VanishView {
             });
             return VanishFilter::Drop;
         }
-        if ent.uuid != self.self_uuid && is_known_player_uuid(ent.uuid) {
+        // If a backend reused a previously-hidden entity ID for a visible entity without an
+        // intermediate remove_entities packet, clear the stale hidden entry so packets aren't dropped.
+        if let Some(stale) = self.hidden_entities.remove(&ent.entity_id) {
+            self.hidden_uuid_to_entity.remove(&stale.entity.uuid);
+        }
+        if ent.uuid != self.self_uuid
+            && (is_known_player_uuid(ent.uuid)
+                || player_entity_type(self.protocol) == Some(ent.entity_type))
+        {
             self.insert_known_player(ent);
         }
         VanishFilter::Pass
@@ -1171,10 +1246,10 @@ fn parse_player_info_slices(data: &[u8], protocol: i32) -> Result<(u8, Vec<Parse
                 fields.display_name = Some(comp_start[..used].to_vec());
             }
         }
-        if actions & ACT_LIST_ORDER != 0 {
+        if protocol >= p::V1_21_2 && actions & ACT_LIST_ORDER != 0 {
             fields.list_order = Some(r.varint()?);
         }
-        if actions & ACT_SHOW_HAT != 0 {
+        if protocol >= p::V1_21_4 && actions & ACT_SHOW_HAT != 0 {
             fields.show_hat = Some(r.bool()?);
         }
         let used = entry_start.len() - r.remaining().len();
@@ -1338,29 +1413,66 @@ fn parse_remove_entities(data: &[u8]) -> Option<Vec<i32>> {
     Some(out)
 }
 
-fn parse_rel_move(data: &[u8]) -> Option<(i32, f64, f64, f64)> {
-    let mut r = Reader::new(data);
-    let eid = r.varint().ok()?;
-    let dx = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
-    let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
-    let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
-    Some((eid, dx, dy, dz))
+fn read_vec_delta_26_3(r: &mut Reader<'_>) -> Option<(f64, f64, f64)> {
+    let packed_props = r.varint().ok()?;
+    let step_count = (packed_props >> 1) as usize;
+    if packed_props < 0 || step_count > MAX_26_3_STEPS {
+        return None;
+    }
+    if step_count == 0 {
+        let dx = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        Some((dx, dy, dz))
+    } else {
+        let (mut dx, mut dy, mut dz) = (0.0, 0.0, 0.0);
+        for _ in 0..step_count {
+            let _ticks = r.varint().ok()?;
+            dx += i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+            dy += i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+            dz += i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        }
+        Some((dx, dy, dz))
+    }
 }
 
-fn parse_move_look(data: &[u8]) -> Option<(i32, f64, f64, f64, u8, u8)> {
+fn parse_rel_move(data: &[u8], protocol: i32) -> Option<(i32, f64, f64, f64)> {
     let mut r = Reader::new(data);
     let eid = r.varint().ok()?;
-    let dx = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
-    let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
-    let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+    if protocol >= p::V26_3 {
+        let (dx, dy, dz) = read_vec_delta_26_3(&mut r)?;
+        Some((eid, dx, dy, dz))
+    } else {
+        let dx = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        Some((eid, dx, dy, dz))
+    }
+}
+
+fn parse_move_look(data: &[u8], protocol: i32) -> Option<(i32, f64, f64, f64, u8, u8)> {
+    let mut r = Reader::new(data);
+    let eid = r.varint().ok()?;
+    let (dx, dy, dz) = if protocol >= p::V26_3 {
+        read_vec_delta_26_3(&mut r)?
+    } else {
+        let dx = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        (dx, dy, dz)
+    };
     let yaw_b = r.bytes(1).ok()?[0];
     let pitch_b = r.bytes(1).ok()?[0];
     Some((eid, dx, dy, dz, yaw_b, pitch_b))
 }
 
-fn parse_entity_look(data: &[u8]) -> Option<(i32, u8, u8)> {
+fn parse_entity_look(data: &[u8], protocol: i32) -> Option<(i32, u8, u8)> {
     let mut r = Reader::new(data);
     let eid = r.varint().ok()?;
+    if protocol >= p::V26_3 {
+        // 26.3+ ClientboundMoveEntityPacket$Rot writes onGround before yRot and xRot.
+        let _on_ground = r.bool().ok()?;
+    }
     let yaw_b = r.bytes(1).ok()?[0];
     let pitch_b = r.bytes(1).ok()?[0];
     Some((eid, yaw_b, pitch_b))
@@ -1435,18 +1547,48 @@ fn parse_entity_teleport(data: &[u8], protocol: i32) -> Option<ParsedTeleport> {
     }
 }
 
-fn parse_entity_position_sync(data: &[u8]) -> Option<(i32, f64, f64, f64, u8, u8)> {
+fn parse_entity_position_sync(data: &[u8], protocol: i32) -> Option<(i32, f64, f64, f64, u8, u8)> {
     let mut r = Reader::new(data);
     let entity_id = r.varint().ok()?;
-    let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
-    let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
-    let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+    let (x, y, z) = if protocol >= p::V26_3 {
+        // 26.3+ ClientboundEntityPositionSyncPacket uses a tagged PositionPath (0=Linear, 1=Stepped)
+        // with no velocity vector before yRot/xRot/onGround.
+        match r.varint().ok()? {
+            0 => {
+                let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                (x, y, z)
+            }
+            1 => {
+                let count = r.varint().ok()?;
+                if count <= 0 || (count as usize) > MAX_26_3_STEPS {
+                    return None;
+                }
+                let mut last = (0.0, 0.0, 0.0);
+                for _ in 0..count {
+                    let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                    let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                    let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                    let _tick_offset = r.varint().ok()?;
+                    last = (x, y, z);
+                }
+                last
+            }
+            _ => return None,
+        }
+    } else {
+        let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+        let _vx = r.bytes(8).ok()?;
+        let _vy = r.bytes(8).ok()?;
+        let _vz = r.bytes(8).ok()?;
+        (x, y, z)
+    };
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return None;
     }
-    let _vx = r.bytes(8).ok()?;
-    let _vy = r.bytes(8).ok()?;
-    let _vz = r.bytes(8).ok()?;
     let yaw = f32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?);
     let pitch = f32::from_be_bytes(r.bytes(4).ok()?.try_into().ok()?);
     let yaw_b = if yaw.is_finite() {
@@ -1779,11 +1921,16 @@ mod tests {
 
             // Relative move updates position and is dropped (+2.0, +0.5, -1.0)
             let mut mw = Writer::new();
-            mw.varint(77)
-                .bytes(&(8192i16).to_be_bytes())
+            mw.varint(77);
+            if pr >= p::V26_3 {
+                mw.varint(1); // packedProps: stepCount=0 (Linear), onGround=true
+            }
+            mw.bytes(&(8192i16).to_be_bytes())
                 .bytes(&(2048i16).to_be_bytes())
-                .bytes(&(-4096i16).to_be_bytes())
-                .bool(true);
+                .bytes(&(-4096i16).to_be_bytes());
+            if pr < p::V26_3 {
+                mw.bool(true);
+            }
             let rel_move = mw.packet(ids.play_cb_rel_entity_move);
             assert!(matches!(
                 view.filter_backend(
@@ -1930,6 +2077,342 @@ mod tests {
         ] {
             let bad = Packet::new(id, vec![0xFF, 0xFF, 0x01]);
             let _ = view.filter_backend(&bad, None, &|_| true, &|_| true, &|_| true);
+        }
+    }
+
+    #[test]
+    fn vanish_26_3_movement_rotation_position_sync_and_all_protocols_filtering() {
+        let ghost = Uuid::from_u128(0xABCD);
+        let viewer = Uuid::from_u128(0x1234);
+
+        // 1. player_entity_type covers every supported protocol 764..=777.
+        for pr in 764..=777 {
+            assert!(
+                player_entity_type(pr).is_some(),
+                "missing player_entity_type for protocol {pr}"
+            );
+        }
+        assert_eq!(player_entity_type(p::V26_2), Some(156));
+        assert_eq!(player_entity_type(p::V26_3), Some(159));
+
+        // 2. 26.3 (777) Pos (linear + stepped), PosRot (stepped), Rot (on_ground first),
+        //    PositionSync (linear + stepped), and swing_animation (0x7B).
+        let ids777 = ids(p::V26_3).unwrap();
+        let pp777 = play_packets(p::V26_3).unwrap();
+        let table777 = LayoutTable::new(pp777.cb_entity);
+        let mut view = VanishView::new(viewer, p::V26_3, ids777);
+
+        let spawn = encode_spawn_entity(
+            &TrackedEntity {
+                entity_id: 77,
+                uuid: ghost,
+                entity_type: 159,
+                x: 10.0,
+                y: 64.0,
+                z: -5.0,
+                pitch_b: 0,
+                yaw_b: 0,
+                head_yaw_b: 0,
+                data: 0,
+            },
+            p::V26_3,
+            &ids777,
+        );
+        assert!(matches!(
+            view.filter_backend(
+                &spawn,
+                table777.get(spawn.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+
+        // 26.3 Pos linear: packedProps = 1 (stepCount=0, onGround=true), delta (+0.5, 0, -1.0)
+        let mut pos_lin = Writer::new();
+        pos_lin
+            .varint(77)
+            .varint(1)
+            .bytes(&2048_i16.to_be_bytes())
+            .bytes(&0_i16.to_be_bytes())
+            .bytes(&(-4096_i16).to_be_bytes());
+        let pkt = pos_lin.packet(ids777.play_cb_rel_entity_move);
+        assert!(matches!(
+            view.filter_backend(
+                &pkt,
+                table777.get(pkt.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+
+        // 26.3 PosRot stepped: 2 steps summing (+1.0, +0.25, -0.25) + yaw=40, pitch=20
+        let mut posrot_step = Writer::new();
+        posrot_step
+            .varint(77)
+            .varint((2 << 1) | 1)
+            .varint(1)
+            .bytes(&1024_i16.to_be_bytes())
+            .bytes(&2048_i16.to_be_bytes())
+            .bytes(&(-512_i16).to_be_bytes())
+            .varint(2)
+            .bytes(&3072_i16.to_be_bytes())
+            .bytes(&(-1024_i16).to_be_bytes())
+            .bytes(&(-512_i16).to_be_bytes());
+        posrot_step.0.push(40);
+        posrot_step.0.push(20);
+        let pkt = posrot_step.packet(ids777.play_cb_entity_move_look);
+        assert!(matches!(
+            view.filter_backend(
+                &pkt,
+                table777.get(pkt.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+
+        // 26.3 Rot: onGround FIRST, then yRot=88, xRot=33
+        let mut rot_pkt = Writer::new();
+        rot_pkt.varint(77).bool(true);
+        rot_pkt.0.push(88);
+        rot_pkt.0.push(33);
+        let pkt = rot_pkt.packet(ids777.play_cb_entity_rotation);
+        assert!(matches!(
+            view.filter_backend(
+                &pkt,
+                table777.get(pkt.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+
+        // 26.3 swing_animation (0x7B) must be dropped via cb_entity layout.
+        let mut swing = Writer::new();
+        swing.varint(77).varint(0);
+        let pkt = swing.packet(0x7B);
+        assert!(matches!(
+            view.filter_backend(
+                &pkt,
+                table777.get(pkt.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+
+        // Malformed/truncated 26.3 stepped Pos for hidden entity 77 MUST still drop (never leak!).
+        let mut trunc = Writer::new();
+        trunc.varint(77).varint(1000 << 1);
+        let pkt = trunc.packet(ids777.play_cb_rel_entity_move);
+        assert!(matches!(
+            view.filter_backend(
+                &pkt,
+                table777.get(pkt.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+
+        // Check position + rotation before PositionSync: (10+0.5+1.0, 64+0.25, -5-1.0-0.25) = (11.5, 64.25, -6.25), rot=(88, 33)
+        // Now apply 26.3 stepped PositionSync -> (20.5, 70.0, 3.25), yaw=90.0 (64), pitch=-45.0 (-32 = 224)
+        let mut sync_step = Writer::new();
+        sync_step
+            .varint(77)
+            .varint(1) // Stepped
+            .varint(2)
+            .bytes(&15.0_f64.to_be_bytes())
+            .bytes(&68.0_f64.to_be_bytes())
+            .bytes(&1.0_f64.to_be_bytes())
+            .varint(1)
+            .bytes(&20.5_f64.to_be_bytes())
+            .bytes(&70.0_f64.to_be_bytes())
+            .bytes(&3.25_f64.to_be_bytes())
+            .varint(2)
+            .bytes(&90.0_f32.to_be_bytes())
+            .bytes(&(-45.0_f32).to_be_bytes())
+            .bool(true);
+        let pkt = sync_step.packet(ids777.play_cb_entity_position_sync.unwrap());
+        assert!(matches!(
+            view.filter_backend(
+                &pkt,
+                table777.get(pkt.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+
+        let replay = view.on_player_unvanished(ghost, &sample_profile("Ghost"), true, None);
+        assert_eq!(replay.entity_packets[0].id, ids777.play_cb_spawn_entity);
+        let parsed = parse_spawn_entity(&replay.entity_packets[0].data, p::V26_3).unwrap();
+        assert!((parsed.x - 20.5).abs() < 1e-6);
+        assert!((parsed.y - 70.0).abs() < 1e-6);
+        assert!((parsed.z - 3.25).abs() < 1e-6);
+        assert_eq!(parsed.yaw_b, angle_byte(90.0) as u8);
+        assert_eq!(parsed.pitch_b, angle_byte(-45.0) as u8);
+
+        // 3. Reusing a previously-hidden entity ID for a visible entity clears stale hidden state.
+        assert!(matches!(
+            view.filter_backend(
+                &spawn,
+                table777.get(spawn.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Drop
+        ));
+        let visible_spawn = encode_spawn_entity(
+            &TrackedEntity {
+                entity_id: 77,
+                uuid: Uuid::from_u128(0x9999),
+                entity_type: 10,
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                pitch_b: 0,
+                yaw_b: 0,
+                head_yaw_b: 0,
+                data: 0,
+            },
+            p::V26_3,
+            &ids777,
+        );
+        assert!(matches!(
+            view.filter_backend(
+                &visible_spawn,
+                table777.get(visible_spawn.id),
+                &|u| u == ghost,
+                &|_| false,
+                &|_| false
+            ),
+            VanishFilter::Pass
+        ));
+        assert!(!view.has_hidden());
+
+        // 4. Every protocol 764..=777 filters every entity packet layout (including damage, sound,
+        //    attach, status, velocity, effects, hurt, animation) and replays valid spawn + tab.
+        for pr in 764..=777 {
+            let ids_p = ids(pr).unwrap();
+            let pp = play_packets(pr).unwrap();
+            let table = LayoutTable::new(pp.cb_entity);
+            let mut v = VanishView::new(viewer, pr, ids_p);
+
+            // Tab add hidden -> unvanish emits valid player_info_update for this protocol.
+            let add = build_add_player_pkt(pr, &ids_p, &[(ghost, "Ghost", 0, 25)]);
+            assert!(matches!(
+                v.filter_backend(&add, None, &|u| u == ghost, &|_| false, &|_| false),
+                VanishFilter::Drop
+            ));
+
+            // Spawn hidden
+            let sp = encode_spawn_entity(
+                &TrackedEntity {
+                    entity_id: 42,
+                    uuid: ghost,
+                    entity_type: player_entity_type(pr).unwrap(),
+                    x: 1.0,
+                    y: 65.0,
+                    z: 2.0,
+                    pitch_b: 5,
+                    yaw_b: 10,
+                    head_yaw_b: 15,
+                    data: 0,
+                },
+                pr,
+                &ids_p,
+            );
+            assert!(matches!(
+                v.filter_backend(&sp, table.get(sp.id), &|u| u == ghost, &|_| false, &|_| {
+                    false
+                }),
+                VanishFilter::Drop
+            ));
+
+            // Every layout in cb_entity referencing eid 42 must drop.
+            for &(pkt_id, layout) in pp.cb_entity {
+                if pkt_id == ids_p.play_cb_spawn_entity
+                    || pkt_id == ids_p.play_cb_remove_entities
+                    || pkt_id == ids_p.play_cb_set_passengers
+                {
+                    continue;
+                }
+                let mut w = Writer::new();
+                match layout {
+                    Layout::VarInt0 => {
+                        w.varint(42);
+                    }
+                    Layout::OptionalVarInt0 => {
+                        w.varint(43);
+                    }
+                    Layout::SecondVarInt => {
+                        w.varint(1).varint(42);
+                    }
+                    Layout::VarIntVarInt => {
+                        w.varint(999).varint(42);
+                    }
+                    Layout::Int0 => {
+                        w.bytes(&42_i32.to_be_bytes()).bytes(&[0]);
+                    }
+                    Layout::IntInt => {
+                        w.bytes(&999_i32.to_be_bytes()).bytes(&42_i32.to_be_bytes());
+                    }
+                    Layout::Damage => {
+                        w.varint(999).varint(1).varint(43).varint(0);
+                    }
+                    Layout::SoundEntity => {
+                        w.varint(1).varint(0).varint(42);
+                    }
+                    Layout::FacePlayer => {
+                        w.varint(0).bytes(&[0u8; 24]).bool(true).varint(42);
+                    }
+                    Layout::HorseU8 => {
+                        w.bytes(&[1]).varint(9).bytes(&42_i32.to_be_bytes());
+                    }
+                    Layout::HorseVarInt => {
+                        w.varint(1).varint(9).bytes(&42_i32.to_be_bytes());
+                    }
+                    Layout::Destroy | Layout::Passengers => continue,
+                }
+                let test_pkt = w.packet(pkt_id);
+                assert!(
+                    matches!(
+                        v.filter_backend(
+                            &test_pkt,
+                            table.get(pkt_id),
+                            &|u| u == ghost,
+                            &|_| false,
+                            &|_| false
+                        ),
+                        VanishFilter::Drop
+                    ),
+                    "protocol {pr} packet 0x{pkt_id:02X} ({layout:?}) leaked hidden entity!"
+                );
+            }
+
+            // Unvanish replays valid spawn and tab packet for this protocol.
+            let rep = v.on_player_unvanished(ghost, &sample_profile("Ghost"), true, None);
+            let tab_pkt = rep.tab_packet.expect("expected tab re-add packet");
+            assert_eq!(tab_pkt.id, ids_p.play_cb_player_info_update);
+            let (actions, entries) = parse_player_info_slices(&tab_pkt.data, pr).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, ghost);
+            assert!(actions & ACT_ADD_PLAYER != 0);
+
+            let parsed = parse_spawn_entity(&rep.entity_packets[0].data, pr).unwrap();
+            assert_eq!(parsed.entity_id, 42);
+            assert_eq!(parsed.uuid, ghost);
         }
     }
 }

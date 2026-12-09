@@ -630,7 +630,9 @@ impl MoveEnv {
         if !world.is_supported() {
             return Self::unknown();
         }
-        let hw = 0.72;
+        // Camel half-width is 0.85 (boat is 0.6875, horse is 0.70): use 0.88 so ledge-standing
+        // camels and boats don't report `solid_below == Some(false)` while grounded.
+        let hw = 0.88;
         let body_env = |x: f64, y: f64, z: f64| {
             world.touching((x - hw, y - 0.15, z - hw), (x + hw, y + 1.0, z + hw))
         };
@@ -1152,6 +1154,35 @@ impl AntiCheatState {
         self.latency.is_fallback()
     }
 
+    /// Whether any proxy transaction ping has ever been sent in this session.
+    ///
+    /// Once true, matching proxy-reserved `play_sb_pong` packets must still be swallowed even if
+    /// anticheat is disabled via `/reload` or the player gains the bypass permission mid-session.
+    #[inline]
+    pub fn has_sent_proxy_pings(&self) -> bool {
+        self.latency.ever_used()
+    }
+
+    /// Whether any Sweep-synthesized setback teleport confirmations are still in flight.
+    #[inline]
+    pub fn has_pending_setbacks(&self) -> bool {
+        !self.pending_setback_ids.is_empty()
+    }
+
+    /// Absorbs a Sweep-synthesized setback teleport confirm even when anticheat checks are
+    /// disabled or bypassed mid-session. Returns `true` if the packet should be dropped.
+    pub fn try_absorb_setback_confirm(&mut self, teleport_id: i32) -> bool {
+        if let Some(pos) = self
+            .pending_setback_ids
+            .iter()
+            .position(|&id| id == teleport_id)
+        {
+            self.pending_setback_ids.remove(pos);
+            return true;
+        }
+        false
+    }
+
     /// Returns `true` if a `play_cb_set_passengers` packet mounts or dismounts this player
     /// (including against a pending unacknowledged mount).
     pub fn set_passengers_involves_self(&self, vehicle_id: i32, passengers: &[i32]) -> bool {
@@ -1274,6 +1305,11 @@ impl AntiCheatState {
         match event {
             latency::TransactionEvent::Velocity { vx, vy, vz } => {
                 self.reset_transient_air_state();
+                if self.elytra_gliding {
+                    self.elytra.on_external_impulse();
+                } else {
+                    self.elytra.on_setback();
+                }
                 let kh = (vx * vx + vz * vz).sqrt();
                 self.apply_kb_allowance(kh, vy);
                 self.expire_pending_teleports(now);
@@ -1301,6 +1337,11 @@ impl AntiCheatState {
             }
             latency::TransactionEvent::Explosion { kx, ky, kz } => {
                 self.reset_transient_air_state();
+                if self.elytra_gliding {
+                    self.elytra.on_external_impulse();
+                } else {
+                    self.elytra.on_setback();
+                }
                 let kh = (kx * kx + kz * kz).sqrt() + 0.5;
                 self.apply_kb_allowance(kh, ky.max(0.0) + 0.25);
             }
@@ -1364,9 +1405,11 @@ impl AntiCheatState {
                     let riptide = (lf & 0x04) != 0;
                     if riptide && !self.riptide_active {
                         self.reset_transient_air_state();
+                        self.elytra.on_setback();
                         self.pending_velocity = None;
                     } else if !riptide && self.riptide_active {
                         self.reset_transient_air_state();
+                        self.elytra.on_setback();
                         self.apply_kb_allowance(2.5, 1.5);
                         self.pending_velocity = None;
                     }
@@ -1426,6 +1469,7 @@ impl AntiCheatState {
                 self.sneaking = false;
                 self.on_ground = true;
                 self.reset_transient_air_state();
+                self.elytra.on_setback();
                 self.medium_grace_until = None;
                 self.bubble_grace_until = None;
                 self.bounce_grace_until = None;
@@ -1447,6 +1491,9 @@ impl AntiCheatState {
                 self.attr_movement_efficiency = 0.0;
                 self.attr_water_movement_efficiency = 0.0;
                 self.attr_entity_interaction_range = DEFAULT_ENTITY_INTERACTION_RANGE;
+                self.attr_block_interaction_range = None;
+                self.attr_block_break_speed = 1.0;
+                self.attr_mining_efficiency = 0.0;
                 self.elytra_gliding = false;
                 self.elytra_grace_until = None;
                 self.elytra.reset();
@@ -1466,6 +1513,7 @@ impl AntiCheatState {
                 self.digging = false;
                 self.packets.reset();
                 self.aim.reset();
+                self.interact.reset();
             }
             latency::TransactionEvent::ServerPosition { pos, .. } => {
                 let (px, py, pz) = self.last_pos.unwrap_or((0.0, 0.0, 0.0));
@@ -1480,6 +1528,7 @@ impl AntiCheatState {
                     self.last_valid_pos = None;
                 }
                 self.reset_transient_air_state();
+                self.elytra.on_setback();
                 self.medium_grace_until = None;
                 self.bubble_grace_until = None;
                 self.bounce_grace_until = None;
@@ -1663,6 +1712,7 @@ impl AntiCheatState {
         self.ground_spoof_ticks = 0;
         self.phase_ticks = 0;
         self.phase_last_at = None;
+        self.elytra.on_setback();
         self.medium_grace_until = None;
         self.bubble_grace_until = None;
         self.bounce_grace_until = None;
@@ -1822,6 +1872,7 @@ impl AntiCheatState {
         self.ground_spoof_ticks = 0;
         self.phase_ticks = 0;
         self.phase_last_at = None;
+        self.elytra.on_setback();
         self.grant_grace(now, VELOCITY_GRACE);
     }
 
@@ -1984,6 +2035,7 @@ impl AntiCheatState {
             let riptide = (lf & 0x04) != 0;
             if riptide || (self.riptide_active && !riptide) {
                 self.extend_riptide_grace(now + RIPTIDE_GRACE);
+                self.elytra.on_setback();
                 self.air_ticks = 0;
                 self.air_launch_y = None;
                 self.hover_ticks = 0;

@@ -635,6 +635,10 @@ pub fn empty_chunk_packet(
     for _ in 0..sections {
         // non-air block count = 0
         data.extend_from_slice(&0i16.to_be_bytes());
+        // 26.1+ (775+) LevelChunkSection.write serializes fluidCount (short) after nonEmptyBlockCount.
+        if protocol >= p::V26_1 {
+            data.extend_from_slice(&0i16.to_be_bytes());
+        }
         // block states: single-valued palette (bits=0, value=0 air)
         data.push(0);
         data.push(0);
@@ -977,6 +981,49 @@ mod tests {
             assert_eq!(r.varint().unwrap(), 0);
         }
         assert!(r.remaining().is_empty());
+
+        // 26.1+ (775..=777) includes 2-byte fluidCount short after nonEmptyBlockCount.
+        for proto in [p::V26_1, p::V26_2, p::V26_3] {
+            let ids_p = versions::ids(proto).unwrap();
+            let pkt = empty_chunk_packet(&ids_p, proto, 1, -2, 24);
+            assert_eq!(pkt.id, ids_p.play_cb_map_chunk);
+            let mut r = pkt.reader();
+            assert_eq!(r.i32().unwrap(), 1);
+            assert_eq!(r.i32().unwrap(), -2);
+            assert_eq!(r.varint().unwrap(), 0); // empty heightmaps array
+            let chunk_data = r.byte_array(1024 * 1024).unwrap();
+            // 24 sections * (2 nonEmptyBlockCount + 2 fluidCount + 2 block palette + 2 biome palette) = 24 * 8
+            assert_eq!(chunk_data.len(), 24 * 8, "proto {proto}");
+            assert_eq!(r.varint().unwrap(), 0);
+            for _ in 0..6 {
+                assert_eq!(r.varint().unwrap(), 0);
+            }
+            assert!(r.remaining().is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_chunk_parses_with_anticheat_world_for_all_protocols() {
+        use crate::anticheat::world::World;
+
+        for proto in versions::MIN_PROTOCOL..=versions::MAX_PROTOCOL {
+            let ids_p = versions::ids(proto).unwrap();
+            let pkt = empty_chunk_packet(&ids_p, proto, 2, -3, 24);
+            let mut world = World::new(proto);
+            assert!(world.is_supported(), "proto {proto}");
+            world.on_login(None, None);
+            world.on_chunk_data(&pkt.data);
+            assert_eq!(
+                world.chunk_count(),
+                1,
+                "limbo empty_chunk_packet failed to parse for proto {proto}"
+            );
+            assert_eq!(
+                world.solid_below(2.0 * 16.0 + 5.5, 64.0, -3.0 * 16.0 + 7.5, 0.3),
+                Some(false),
+                "expected empty air chunk at (37, 64, -41) for proto {proto}"
+            );
+        }
     }
 
     #[test]

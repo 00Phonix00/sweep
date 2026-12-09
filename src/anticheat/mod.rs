@@ -14,13 +14,16 @@ use serde::Deserialize;
 pub mod aim;
 mod blocks;
 mod combat;
+pub mod elytra;
 pub mod entities;
+pub mod latency;
 mod movement;
 pub mod packets;
 mod parse;
 pub mod staff;
 #[cfg(test)]
 mod tests;
+pub mod vehicle;
 pub mod world;
 
 pub use parse::*;
@@ -109,6 +112,8 @@ pub const KNOWN_CHECKS: &[&str] = &[
     "aim",
     "inventory",
     "invalid_interact",
+    "elytra",
+    "vehicle",
 ];
 
 /// Returns `true` if `name` is in [`KNOWN_CHECKS`].
@@ -214,6 +219,10 @@ pub struct AntiCheatConfig {
     pub noswing: bool,
     /// Detect attacking an entity while a non-inventory container screen is open.
     pub multi_interact: bool,
+    /// Detect elytra-fly hacks (hovering, constant-altitude fast flight, unboosted climbing, speed).
+    pub elytra: bool,
+    /// Detect boat/mount speed hacks and boat/mount fly.
+    pub vehicle: bool,
     /// Proxy console commands executed when a check's VL reaches its `punish_vl`.
     /// Supports `<player>`, `<uuid>`, `<check>`, `<vl>`, `<server>`.
     /// When empty and `action = "kick"`, uses the built-in kick behaviour.
@@ -271,6 +280,8 @@ impl Default for AntiCheatConfig {
             max_cps: 20,
             noswing: true,
             multi_interact: true,
+            elytra: true,
+            vehicle: true,
             punish_commands: Vec::new(),
             punish_cooldown_secs: 30,
             alert_cooldown_ms: 1000,
@@ -399,6 +410,8 @@ impl AntiCheatConfig {
             "aim" => Some(self.aim),
             "inventory" => Some(self.inventory),
             "invalid_interact" => Some(self.invalid_interact),
+            "elytra" => Some(self.elytra),
+            "vehicle" => Some(self.vehicle),
             _ => None,
         }
     }
@@ -413,6 +426,16 @@ pub struct Setback {
     pub yaw: f32,
     pub pitch: f32,
     pub teleport_id: i32,
+}
+
+/// Synthesized vehicle setback target sent back to the client via `play_cb_vehicle_move`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleSetback {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 /// Punishment action triggered when a check crosses its `punish_vl`.
@@ -444,9 +467,11 @@ pub struct Violation {
     /// Previous punishment timestamp before this flag (used to roll back if a plugin cancels).
     pub prev_punish_at: Option<Instant>,
     pub setback: Option<Setback>,
+    pub vehicle_setback: Option<VehicleSetback>,
     pub(crate) prev_vl: u32,
     pub(crate) prev_punished: bool,
     pub(crate) prev_last_pos: Option<(f64, f64, f64)>,
+    pub(crate) prev_vehicle_pos: Option<(f64, f64, f64)>,
 }
 
 /// Decoded serverbound movement packet payload.
@@ -561,6 +586,41 @@ impl MoveEnv {
             known,
         }
     }
+
+    /// Samples the tracked block world around a vehicle movement transition (wider boat-compatible AABB).
+    pub fn sample_vehicle(
+        world: &world::World,
+        old_pos: Option<(f64, f64, f64)>,
+        new_pos: (f64, f64, f64),
+    ) -> Self {
+        if !world.is_supported() {
+            return Self::unknown();
+        }
+        let hw = 0.72;
+        let body_env = |x: f64, y: f64, z: f64| {
+            world.touching((x - hw, y - 0.15, z - hw), (x + hw, y + 1.0, z + hw))
+        };
+        let new = body_env(new_pos.0, new_pos.1, new_pos.2);
+        let old = match old_pos {
+            Some((ox, oy, oz)) => body_env(ox, oy, oz),
+            None => new,
+        };
+        let below = world.touching(
+            (new_pos.0 - hw, new_pos.1 - 0.8, new_pos.2 - hw),
+            (new_pos.0 + hw, new_pos.1 - 1e-4, new_pos.2 + hw),
+        );
+        let solid_below = world.solid_below(new_pos.0, new_pos.1, new_pos.2, hw);
+        let known = !old.unknown && !new.unknown && !below.unknown && solid_below.is_some();
+        Self {
+            old,
+            new,
+            below,
+            solid_below,
+            old_in_solid: false,
+            new_in_solid: false,
+            known,
+        }
+    }
 }
 
 /// Decoded clientbound Synchronize Player Position (`play_cb_position`) payload.
@@ -576,6 +636,7 @@ pub struct ServerPosition {
 
 /// Result of processing a client `play_sb_teleport_confirm` packet.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TeleportConfirmResult {
     /// Matched a Sweep-synthesized setback teleport; absorb (drop) the packet.
     AbsorbSetback,
@@ -688,6 +749,12 @@ pub struct AntiCheatState {
     noswing_window: VecDeque<bool>,
     packets: packets::PacketCheckState,
     aim: aim::AimState,
+    latency: latency::TransactionTracker,
+    elytra: elytra::ElytraState,
+    vehicle: vehicle::VehicleState,
+    kb_horiz: f64,
+    kb_vy: f64,
+    kb_ticks: u8,
     check_vls: HashMap<&'static str, CheckVl>,
     last_tick: Instant,
     last_punish_at: Option<Instant>,
@@ -779,6 +846,12 @@ impl AntiCheatState {
             noswing_window: VecDeque::new(),
             packets: packets::PacketCheckState::new(),
             aim: aim::AimState::new(),
+            latency: latency::TransactionTracker::new(),
+            elytra: elytra::ElytraState::new(),
+            vehicle: vehicle::VehicleState::new(),
+            kb_horiz: 0.0,
+            kb_vy: 0.0,
+            kb_ticks: 0,
             check_vls: HashMap::new(),
             last_tick: now,
             last_punish_at: None,
@@ -921,6 +994,12 @@ impl AntiCheatState {
                 self.last_valid_pos = Some(prev_pos);
             }
         }
+        if v.vehicle_setback.is_some()
+            && let Some(prev_pos) = v.prev_vehicle_pos
+        {
+            self.vehicle.last_pos = Some(prev_pos);
+            self.vehicle.last_valid_pos = Some(prev_pos);
+        }
     }
 
     /// Returns the timestamp of the last triggered punishment (used for rollback on cancel).
@@ -998,7 +1077,446 @@ impl AntiCheatState {
         self.noswing_window.clear();
         self.packets.reset();
         self.aim.reset();
+        self.latency.on_config_start();
+        self.elytra.reset();
+        self.vehicle.reset();
+        self.kb_horiz = 0.0;
+        self.kb_vy = 0.0;
+        self.kb_ticks = 0;
         self.grant_grace(now, JOIN_GRACE);
+    }
+
+    /// Returns the measured transaction round-trip time, if at least one proxy ping/pong completed.
+    pub fn transaction_rtt(&self) -> Option<Duration> {
+        self.latency.rtt()
+    }
+
+    /// Returns the measured transaction RTT in milliseconds, if available.
+    pub fn transaction_rtt_ms(&self) -> Option<u32> {
+        self.latency.rtt_ms()
+    }
+
+    /// Number of currently unacknowledged proxy transactions.
+    pub fn pending_transactions(&self) -> usize {
+        self.latency.pending_len()
+    }
+
+    /// Whether transaction compensation has fallen back to time-based graces due to timeouts.
+    pub fn is_transaction_fallback(&self) -> bool {
+        self.latency.is_fallback()
+    }
+
+    /// Returns `true` if a `play_cb_set_passengers` packet mounts or dismounts this player
+    /// (including against a pending unacknowledged mount).
+    pub fn set_passengers_involves_self(&self, vehicle_id: i32, passengers: &[i32]) -> bool {
+        let Some(self_id) = self.entity_id else {
+            return false;
+        };
+        passengers.contains(&self_id)
+            || self.vehicle_id == Some(vehicle_id)
+            || self.latency.has_pending_mount(vehicle_id, self_id)
+    }
+
+    /// Returns `true` if `play_cb_remove_entities` destroys this player's current or pending vehicle.
+    pub fn remove_entities_involves_vehicle(&self, entity_ids: &[i32]) -> bool {
+        self.vehicle_id.is_some_and(|v| entity_ids.contains(&v))
+            || self
+                .entity_id
+                .is_some_and(|sid| self.latency.has_pending_vehicle_in(entity_ids, sid))
+    }
+
+    /// Queues a physics-changing backend event behind a proxy play `ping` transaction.
+    ///
+    /// Returns `Some(ping_id)` when the caller should inject a `play_cb_ping` immediately after
+    /// forwarding the backend packet to the client. Returns `None` when in timeout fallback mode
+    /// or when the pending queue reached `MAX_PENDING_TRANSACTIONS`, applying the event via
+    /// time-based fallback grace instead.
+    pub fn queue_transaction(
+        &mut self,
+        event: latency::TransactionEvent,
+        now: Instant,
+    ) -> Option<i32> {
+        // Track pending backend teleports immediately so `play_sb_teleport_confirm` validation
+        // matches even if the client confirms before replying to our transaction ping.
+        if let latency::TransactionEvent::ServerPosition { teleport_id, .. } = &event {
+            self.expire_pending_teleports(now);
+            if self.pending_teleports.len() >= MAX_PENDING_TELEPORTS {
+                self.pending_teleports.pop_front();
+            }
+            self.pending_teleports.push_back(PendingTeleport {
+                id: *teleport_id,
+                sent_at: now,
+            });
+        }
+        if let Some(id) = self.latency.queue(event.clone(), now) {
+            return Some(id);
+        }
+        self.apply_transaction_event_fallback(event, now);
+        None
+    }
+
+    /// Handles a client `play_sb_pong` matching a proxy-reserved transaction ID.
+    ///
+    /// Applies every confirmed state change up through `tx_id` in FIFO order and updates the
+    /// measured transaction RTT.
+    pub fn on_transaction_pong(
+        &mut self,
+        cfg: &AntiCheatConfig,
+        tx_id: i32,
+        now: Instant,
+    ) -> Option<Violation> {
+        self.decay_vl(cfg, now);
+        let events = self.latency.on_pong(tx_id, now);
+        for ev in events {
+            self.apply_transaction_event_exact(ev, now);
+        }
+        None
+    }
+
+    /// Checks for unanswered proxy transactions older than 5 seconds.
+    ///
+    /// On timeout, drains pending events using time-based fallback graces, enters fallback mode,
+    /// and flags `bad_packets` ("no transaction reply") once with low VL.
+    pub(crate) fn check_transaction_timeouts(
+        &mut self,
+        cfg: &AntiCheatConfig,
+        now: Instant,
+    ) -> Option<Violation> {
+        let (events, should_flag) = self.latency.check_timeout(now)?;
+        for ev in events {
+            self.apply_transaction_event_fallback(ev, now);
+        }
+        if should_flag && cfg.bad_packets {
+            return Some(self.flag(cfg, "bad_packets", "no transaction reply (>5s)".into(), 1));
+        }
+        None
+    }
+
+    fn reset_transient_air_state(&mut self) {
+        self.prev_dy = 0.0;
+        self.prev_horiz = 0.0;
+        self.air_ticks = 0;
+        self.air_launch_y = None;
+        self.air_peak_y = None;
+        self.hover_ticks = 0;
+        self.gravity_violations = 0;
+        self.air_speed_violations = 0;
+        self.spider_ticks = 0;
+        self.nofall_ticks = 0;
+        self.ground_spoof_ticks = 0;
+        self.phase_ticks = 0;
+        self.phase_last_at = None;
+        self.speed_ticks = 0;
+        self.blink_burst_start = None;
+        self.blink_burst_packets = 0;
+        self.blink_burst_dist = 0.0;
+    }
+
+    fn apply_kb_allowance(&mut self, horiz: f64, vy: f64) {
+        if horiz.is_finite() {
+            self.kb_horiz = self.kb_horiz.max(horiz.max(0.0) + 0.15);
+        }
+        if vy.is_finite() && vy > 0.0 {
+            self.kb_vy = self.kb_vy.max(vy + 0.05);
+        }
+        self.kb_ticks = 20;
+    }
+
+    /// Applies a backend physics event at the exact moment the client's `pong` confirms it,
+    /// avoiding blind time-based grace windows.
+    fn apply_transaction_event_exact(&mut self, event: latency::TransactionEvent, now: Instant) {
+        match event {
+            latency::TransactionEvent::Velocity { vx, vy, vz } => {
+                self.reset_transient_air_state();
+                let kh = (vx * vx + vz * vz).sqrt();
+                self.apply_kb_allowance(kh, vy);
+                self.expire_pending_teleports(now);
+                self.prune_effects(now);
+                if vy.is_finite()
+                    && vy > 0.1
+                    && !self.is_exempt_flight()
+                    && self.vehicle_id.is_none()
+                    && !self.is_elytra_exempt(now)
+                    && !self.is_riptide_exempt(now)
+                    && !self.swimming
+                    && !self.has_vertical_effect_or_grace(now)
+                    && self.pending_teleports.is_empty()
+                {
+                    self.pending_velocity = Some(PendingVelocity {
+                        expected_vy: vy,
+                        remaining_packets: 2,
+                        max_observed_dy: f64::NEG_INFINITY,
+                        created_at: now,
+                    });
+                }
+            }
+            latency::TransactionEvent::VelocityUntyped => {
+                self.on_velocity(now);
+            }
+            latency::TransactionEvent::Explosion { kx, ky, kz } => {
+                self.reset_transient_air_state();
+                let kh = (kx * kx + kz * kz).sqrt() + 0.5;
+                self.apply_kb_allowance(kh, ky.max(0.0) + 0.25);
+            }
+            latency::TransactionEvent::EntityEffect {
+                effect_id,
+                amplifier,
+                duration_ticks,
+            } => {
+                self.on_entity_effect(effect_id, amplifier, duration_ticks, now);
+            }
+            latency::TransactionEvent::RemoveEntityEffect { effect_id } => {
+                self.effects.remove(&effect_id);
+                if matches!(effect_id, effect_id::LEVITATION | effect_id::SLOW_FALLING) {
+                    self.reset_transient_air_state();
+                }
+            }
+            latency::TransactionEvent::UpdateAttributes(updates) => {
+                self.on_update_attributes(&updates);
+            }
+            latency::TransactionEvent::Abilities { flying_allowed } => {
+                let was_flying = self.flying_allowed;
+                self.on_abilities(flying_allowed);
+                if was_flying && !flying_allowed {
+                    self.reset_transient_air_state();
+                }
+            }
+            latency::TransactionEvent::Gamemode { gamemode } => {
+                self.gamemode = gamemode;
+                self.flying_allowed = matches!(gamemode, 1 | 3);
+                self.reset_transient_air_state();
+                if self.flying_allowed {
+                    self.pending_velocity = None;
+                }
+            }
+            latency::TransactionEvent::EntityMetadata(flags) => {
+                if let Some(sf) = flags.shared_flags {
+                    let gliding = (sf & 0x80) != 0;
+                    if gliding && !self.elytra_gliding {
+                        self.elytra.start_glide(now);
+                        self.reset_transient_air_state();
+                        self.pending_velocity = None;
+                    } else if !gliding && self.elytra_gliding {
+                        let residual_h = self.elytra.last_horiz();
+                        let residual_vy = self.elytra.last_dy().max(0.0);
+                        self.elytra.end_glide();
+                        self.reset_transient_air_state();
+                        self.apply_kb_allowance(residual_h, residual_vy);
+                        self.pending_velocity = None;
+                    }
+                    self.elytra_gliding = gliding;
+                    self.swimming = (sf & 0x10) != 0;
+                    if self.swimming {
+                        self.hover_ticks = 0;
+                        self.gravity_violations = 0;
+                        self.spider_ticks = 0;
+                        self.nofall_ticks = 0;
+                        self.pending_velocity = None;
+                    }
+                }
+                if let Some(lf) = flags.living_flags {
+                    let riptide = (lf & 0x04) != 0;
+                    if riptide && !self.riptide_active {
+                        self.reset_transient_air_state();
+                        self.pending_velocity = None;
+                    } else if !riptide && self.riptide_active {
+                        self.reset_transient_air_state();
+                        self.apply_kb_allowance(2.5, 1.5);
+                        self.pending_velocity = None;
+                    }
+                    self.riptide_active = riptide;
+                }
+            }
+            latency::TransactionEvent::SetPassengers {
+                vehicle_id,
+                passengers,
+            } => {
+                let Some(self_id) = self.entity_id else {
+                    return;
+                };
+                if passengers.contains(&self_id) {
+                    self.vehicle_id = Some(vehicle_id);
+                    self.dismount_desync_until = None;
+                    let init_pos = self.entities.get(&vehicle_id).map(|t| t.current());
+                    self.vehicle.on_mount(init_pos);
+                    self.reset_transient_air_state();
+                    self.pending_velocity = None;
+                } else if self.vehicle_id == Some(vehicle_id) {
+                    self.vehicle_id = None;
+                    self.vehicle.reset();
+                    self.last_pos = None;
+                    self.reset_transient_air_state();
+                    self.medium_grace_until = None;
+                    self.bubble_grace_until = None;
+                    self.bounce_grace_until = None;
+                    self.ice_grace_until = None;
+                    self.pending_velocity = None;
+                }
+            }
+            latency::TransactionEvent::VehicleRemoved { entity_ids } => {
+                if self.vehicle_id.is_some_and(|v| entity_ids.contains(&v)) {
+                    self.vehicle_id = None;
+                    self.vehicle.reset();
+                    self.last_pos = None;
+                    self.reset_transient_air_state();
+                    self.medium_grace_until = None;
+                    self.bubble_grace_until = None;
+                    self.bounce_grace_until = None;
+                    self.ice_grace_until = None;
+                    self.pending_velocity = None;
+                }
+            }
+            latency::TransactionEvent::Respawn { gamemode } => {
+                if let Some(gm) = gamemode {
+                    self.gamemode = gm;
+                    self.flying_allowed = matches!(gm, 1 | 3);
+                } else {
+                    self.flying_allowed = false;
+                }
+                self.last_pos = None;
+                self.last_valid_pos = None;
+                self.prev_rot = None;
+                self.has_rot = false;
+                self.sneaking = false;
+                self.on_ground = true;
+                self.reset_transient_air_state();
+                self.medium_grace_until = None;
+                self.bubble_grace_until = None;
+                self.bounce_grace_until = None;
+                self.ice_grace_until = None;
+                self.timer_balance_ms = 0.0;
+                self.timer_last_at = None;
+                self.last_move_at = None;
+                self.pending_teleports.clear();
+                self.expired_teleport_ids.clear();
+                self.expired_teleport_pending_flag = false;
+                self.pending_setback_ids.clear();
+                self.effects.clear();
+                self.vertical_effect_grace_until = None;
+                self.attr_movement_speed = DEFAULT_MOVEMENT_SPEED;
+                self.attr_jump_strength = DEFAULT_JUMP_STRENGTH;
+                self.attr_gravity = DEFAULT_GRAVITY;
+                self.attr_step_height = DEFAULT_STEP_HEIGHT;
+                self.attr_safe_fall_distance = DEFAULT_SAFE_FALL_DISTANCE;
+                self.attr_movement_efficiency = 0.0;
+                self.attr_water_movement_efficiency = 0.0;
+                self.attr_entity_interaction_range = DEFAULT_ENTITY_INTERACTION_RANGE;
+                self.elytra_gliding = false;
+                self.elytra_grace_until = None;
+                self.elytra.reset();
+                self.riptide_active = false;
+                self.riptide_grace_until = None;
+                self.swimming = false;
+                self.vehicle_id = None;
+                self.vehicle.reset();
+                self.dismount_desync_until = None;
+                self.pending_velocity = None;
+                self.kb_horiz = 0.0;
+                self.kb_vy = 0.0;
+                self.kb_ticks = 0;
+                self.entities.clear();
+                self.scalable_entities = 0;
+                self.recent_attacks.clear();
+                self.digging = false;
+                self.packets.reset();
+                self.aim.reset();
+            }
+            latency::TransactionEvent::ServerPosition { pos, .. } => {
+                let (px, py, pz) = self.last_pos.unwrap_or((0.0, 0.0, 0.0));
+                let nx = if pos.rel_x { px + pos.x } else { pos.x };
+                let ny = if pos.rel_y { py + pos.y } else { pos.y };
+                let nz = if pos.rel_z { pz + pos.z } else { pos.z };
+                if nx.is_finite() && ny.is_finite() && nz.is_finite() {
+                    self.last_pos = Some((nx, ny, nz));
+                    self.last_valid_pos = Some((nx, ny, nz));
+                } else {
+                    self.last_pos = None;
+                    self.last_valid_pos = None;
+                }
+                self.reset_transient_air_state();
+                self.medium_grace_until = None;
+                self.bubble_grace_until = None;
+                self.bounce_grace_until = None;
+                self.ice_grace_until = None;
+                self.dismount_desync_until = None;
+                self.pending_velocity = None;
+                self.kb_horiz = 0.0;
+                self.kb_vy = 0.0;
+                self.kb_ticks = 0;
+            }
+            latency::TransactionEvent::VehicleServerMove { x, y, z } => {
+                self.vehicle.on_server_move(x, y, z);
+            }
+        }
+    }
+
+    /// Applies a backend physics event using legacy time-based grace windows (used on 5s timeout
+    /// fallback or when `MAX_PENDING_TRANSACTIONS` is exceeded).
+    fn apply_transaction_event_fallback(&mut self, event: latency::TransactionEvent, now: Instant) {
+        match event {
+            latency::TransactionEvent::Velocity { vx, vy, vz } => {
+                self.on_velocity_vec(vx, vy, vz, now);
+            }
+            latency::TransactionEvent::VelocityUntyped => {
+                self.on_velocity(now);
+            }
+            latency::TransactionEvent::Explosion { kx, ky, kz } => {
+                self.on_explosion(Some((kx, ky, kz)), now);
+            }
+            latency::TransactionEvent::EntityEffect {
+                effect_id,
+                amplifier,
+                duration_ticks,
+            } => {
+                self.on_entity_effect(effect_id, amplifier, duration_ticks, now);
+            }
+            latency::TransactionEvent::RemoveEntityEffect { effect_id } => {
+                self.on_remove_entity_effect(effect_id, now);
+            }
+            latency::TransactionEvent::UpdateAttributes(updates) => {
+                self.on_update_attributes(&updates);
+            }
+            latency::TransactionEvent::Abilities { flying_allowed } => {
+                self.on_abilities(flying_allowed);
+            }
+            latency::TransactionEvent::Gamemode { gamemode } => {
+                self.on_gamemode(gamemode, now);
+            }
+            latency::TransactionEvent::EntityMetadata(flags) => {
+                self.on_entity_metadata(flags, now);
+            }
+            latency::TransactionEvent::SetPassengers {
+                vehicle_id,
+                passengers,
+            } => {
+                self.on_set_passengers(vehicle_id, &passengers, now);
+            }
+            latency::TransactionEvent::VehicleRemoved { entity_ids } => {
+                self.on_vehicle_entities_removed(&entity_ids, now);
+            }
+            latency::TransactionEvent::Respawn { gamemode } => {
+                self.on_respawn(gamemode, now);
+            }
+            latency::TransactionEvent::ServerPosition { pos, .. } => {
+                // Pending teleport was already recorded on queue_transaction; apply position + grace.
+                let (px, py, pz) = self.last_pos.unwrap_or((0.0, 0.0, 0.0));
+                let nx = if pos.rel_x { px + pos.x } else { pos.x };
+                let ny = if pos.rel_y { py + pos.y } else { pos.y };
+                let nz = if pos.rel_z { pz + pos.z } else { pos.z };
+                if nx.is_finite() && ny.is_finite() && nz.is_finite() {
+                    self.last_pos = Some((nx, ny, nz));
+                    self.last_valid_pos = Some((nx, ny, nz));
+                } else {
+                    self.last_pos = None;
+                    self.last_valid_pos = None;
+                }
+                self.reset_transient_air_state();
+                self.grant_grace(now, TELEPORT_GRACE);
+            }
+            latency::TransactionEvent::VehicleServerMove { x, y, z } => {
+                self.vehicle.on_server_move(x, y, z);
+            }
+        }
     }
 
     /// Updates state on backend `play_cb_login`.
@@ -1170,7 +1688,9 @@ impl AntiCheatState {
             {
                 self.pending_teleports.remove(pos);
                 self.expired_teleport_pending_flag = false;
-                self.grant_grace(now, TELEPORT_GRACE);
+                if !self.latency.is_active() {
+                    self.grant_grace(now, TELEPORT_GRACE);
+                }
                 return TeleportConfirmResult::AcceptBackend;
             }
             if let Some(pos) = self
@@ -1226,7 +1746,9 @@ impl AntiCheatState {
             {
                 self.pending_teleports.remove(pos);
                 self.expired_teleport_pending_flag = false;
-                self.grant_grace(now, TELEPORT_GRACE);
+                if !self.latency.is_active() {
+                    self.grant_grace(now, TELEPORT_GRACE);
+                }
             } else if let Some(pos) = self
                 .expired_teleport_ids
                 .iter()
@@ -1388,6 +1910,11 @@ impl AntiCheatState {
                 self.blink_burst_dist = 0.0;
                 self.pending_velocity = None;
             }
+            if gliding && !self.elytra_gliding {
+                self.elytra.start_glide(now);
+            } else if !gliding && self.elytra_gliding {
+                self.elytra.end_glide();
+            }
             self.elytra_gliding = gliding;
             self.swimming = (sf & 0x10) != 0;
             if self.swimming {
@@ -1427,6 +1954,8 @@ impl AntiCheatState {
         if passengers.contains(&self_id) {
             self.vehicle_id = Some(vehicle_id);
             self.dismount_desync_until = None;
+            let init_pos = self.entities.get(&vehicle_id).map(|t| t.current());
+            self.vehicle.on_mount(init_pos);
             self.air_ticks = 0;
             self.air_launch_y = None;
             self.hover_ticks = 0;
@@ -1450,6 +1979,7 @@ impl AntiCheatState {
 
     fn on_vehicle_dismount(&mut self, now: Instant) {
         self.vehicle_id = None;
+        self.vehicle.reset();
         self.last_pos = None;
         self.prev_dy = 0.0;
         self.prev_horiz = 0.0;
@@ -1667,9 +2197,11 @@ impl AntiCheatState {
                 exempt: true,
                 prev_punish_at,
                 setback: None,
+                vehicle_setback: None,
                 prev_vl: current,
                 prev_punished,
                 prev_last_pos: None,
+                prev_vehicle_pos: None,
             };
         }
 
@@ -1736,9 +2268,11 @@ impl AntiCheatState {
             exempt: false,
             prev_punish_at,
             setback: None,
+            vehicle_setback: None,
             prev_vl,
             prev_punished,
             prev_last_pos: None,
+            prev_vehicle_pos: None,
         }
     }
 
@@ -1765,6 +2299,7 @@ impl AntiCheatState {
                     | "step"
                     | "spider"
                     | "phase"
+                    | "elytra"
             )
             && let Some((x, y, z)) = self.last_valid_pos
         {

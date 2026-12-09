@@ -1039,3 +1039,122 @@ pub fn parse_container_close_window_id(data: &[u8], protocol: i32) -> Option<i32
         r.varint().ok()
     }
 }
+
+/// Encodes a clientbound Play `ping` packet (`play_cb_ping`) carrying a 32-bit transaction ID.
+pub fn encode_cb_ping(packet_id: i32, id: i32) -> Packet {
+    let mut w = Writer::new();
+    w.bytes(&id.to_be_bytes());
+    w.packet(packet_id)
+}
+
+/// Parses the 32-bit transaction ID from a serverbound Play `pong` packet (`play_sb_pong`).
+pub fn parse_sb_pong(data: &[u8]) -> Option<i32> {
+    if data.len() < 4 {
+        return None;
+    }
+    Some(i32::from_be_bytes(data[0..4].try_into().ok()?))
+}
+
+/// Decoded serverbound `vehicle_move` (`play_sb_vehicle_move`) payload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleMovePacket {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    /// Trailing `on_ground` boolean present on 1.21.4+ (also parsed if present on 1.21.2+).
+    pub on_ground: Option<bool>,
+}
+
+/// Parses serverbound `vehicle_move` (`x, y, z, yaw, pitch`, plus optional trailing `on_ground`).
+pub fn parse_sb_vehicle_move(data: &[u8], protocol: i32) -> Option<VehicleMovePacket> {
+    if data.len() < 32 {
+        return None;
+    }
+    let x = f64::from_be_bytes(data[0..8].try_into().ok()?);
+    let y = f64::from_be_bytes(data[8..16].try_into().ok()?);
+    let z = f64::from_be_bytes(data[16..24].try_into().ok()?);
+    let yaw = f32::from_be_bytes(data[24..28].try_into().ok()?);
+    let pitch = f32::from_be_bytes(data[28..32].try_into().ok()?);
+    let on_ground = if protocol >= p::V1_21_2 {
+        data.get(32).map(|&b| b != 0)
+    } else {
+        None
+    };
+    Some(VehicleMovePacket {
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        on_ground,
+    })
+}
+
+/// Parses `(x, y, z)` from clientbound `vehicle_move` (`play_cb_vehicle_move`).
+pub fn parse_cb_vehicle_move(data: &[u8]) -> Option<(f64, f64, f64)> {
+    if data.len() < 32 {
+        return None;
+    }
+    let x = f64::from_be_bytes(data[0..8].try_into().ok()?);
+    let y = f64::from_be_bytes(data[8..16].try_into().ok()?);
+    let z = f64::from_be_bytes(data[16..24].try_into().ok()?);
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return None;
+    }
+    Some((x, y, z))
+}
+
+/// Encodes a clientbound `vehicle_move` (`play_cb_vehicle_move`) setback packet.
+pub fn encode_cb_vehicle_move(
+    packet_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> Packet {
+    let mut w = Writer::new();
+    w.bytes(&x.to_be_bytes())
+        .bytes(&y.to_be_bytes())
+        .bytes(&z.to_be_bytes())
+        .bytes(&yaw.to_be_bytes())
+        .bytes(&pitch.to_be_bytes());
+    w.packet(packet_id)
+}
+
+/// Parses the leading `hand` VarInt (`0` = main hand, `1` = offhand) from `play_sb_use_item`.
+pub fn parse_sb_use_item_hand(data: &[u8]) -> Option<i32> {
+    Reader::new(data).varint().ok()
+}
+
+/// Parses `(window_id, slot, item_id)` from clientbound `container_set_slot` (`play_cb_container_set_slot`).
+///
+/// `item_id` is `None` when the slot is cleared/empty.
+pub fn parse_cb_container_set_slot(data: &[u8], protocol: i32) -> Option<(i32, i16, Option<i32>)> {
+    let mut r = Reader::new(data);
+    let window_id = if protocol < p::V1_21_2 {
+        i32::from(r.bytes(1).ok()?[0] as i8)
+    } else {
+        r.varint().ok()?
+    };
+    let _state_id = r.varint().ok()?;
+    let slot = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?);
+    let item_id = if protocol < p::V1_20_5 {
+        let present = r.bool().ok()?;
+        if present {
+            Some(r.varint().ok()?)
+        } else {
+            None
+        }
+    } else {
+        let count = r.varint().ok()?;
+        if count > 0 {
+            Some(r.varint().ok()?)
+        } else {
+            None
+        }
+    };
+    Some((window_id, slot, item_id))
+}

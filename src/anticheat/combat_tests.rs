@@ -125,37 +125,123 @@ fn entity_size_table_spot_checks() {
         })
     );
 
-    // 26.1 / 26.2 / 26.3 (775, 776, 777 share table): chicken=26, ghast=57, slime=117, player=155
-    for proto in [p::V26_1, p::V26_2, p::V26_3] {
-        assert_eq!(
-            entity_size(proto, 155),
-            Some(EntitySize::Fixed {
-                width: 0.6,
-                height: 1.8
-            })
-        );
-        assert_eq!(
-            entity_size(proto, 117),
-            Some(EntitySize::Scalable { base: 0.52 })
-        );
-        assert_eq!(
-            entity_size(proto, 57),
-            Some(EntitySize::Fixed {
-                width: 4.0,
-                height: 4.0
-            })
-        );
-        assert_eq!(
-            entity_size(proto, 26),
-            Some(EntitySize::Fixed {
-                width: 0.4,
-                height: 0.7
-            })
-        );
-        assert_eq!(entity_size(proto, 43), Some(EntitySize::Exempt));
-        // Unknown type ID returns None (lenient skip).
-        assert_eq!(entity_size(proto, 999), None);
-    }
+    // 26.1 (775): chicken=26, ender_dragon=43, ghast=57, slime=117, player=155
+    assert_eq!(
+        entity_size(p::V26_1, 155),
+        Some(EntitySize::Fixed {
+            width: 0.6,
+            height: 1.8
+        })
+    );
+    assert_eq!(
+        entity_size(p::V26_1, 117),
+        Some(EntitySize::Scalable { base: 0.52 })
+    );
+    assert_eq!(
+        entity_size(p::V26_1, 57),
+        Some(EntitySize::Fixed {
+            width: 4.0,
+            height: 4.0
+        })
+    );
+    assert_eq!(
+        entity_size(p::V26_1, 26),
+        Some(EntitySize::Fixed {
+            width: 0.4,
+            height: 0.7
+        })
+    );
+    assert_eq!(entity_size(p::V26_1, 43), Some(EntitySize::Exempt));
+    assert_eq!(entity_size(p::V26_1, 999), None);
+
+    // 26.2 (776): bee=11 (0.55x0.5), chicken=26, ender_dragon=43, ghast=57, slime=117,
+    // sulfur_cube=130 (Scalable 0.49), player=156
+    assert_eq!(
+        entity_size(p::V26_2, 11),
+        Some(EntitySize::Fixed {
+            width: 0.55,
+            height: 0.5
+        })
+    );
+    assert_eq!(
+        entity_size(p::V26_2, 26),
+        Some(EntitySize::Fixed {
+            width: 0.4,
+            height: 0.7
+        })
+    );
+    assert_eq!(entity_size(p::V26_2, 43), Some(EntitySize::Exempt));
+    assert_eq!(
+        entity_size(p::V26_2, 57),
+        Some(EntitySize::Fixed {
+            width: 4.0,
+            height: 4.0
+        })
+    );
+    assert_eq!(
+        entity_size(p::V26_2, 117),
+        Some(EntitySize::Scalable { base: 0.52 })
+    );
+    assert_eq!(
+        entity_size(p::V26_2, 130),
+        Some(EntitySize::Scalable { base: 0.49 })
+    );
+    assert_eq!(
+        entity_size(p::V26_2, 156),
+        Some(EntitySize::Fixed {
+            width: 0.6,
+            height: 1.8
+        })
+    );
+    assert_eq!(entity_size(p::V26_2, 999), None);
+
+    // 26.3 (777): bee=11, chicken=26, cushion=33 (1.0x0.25), ender_dragon=44, ghast=58,
+    // poplar_boat=106, poplar_chest_boat=107, slime=120, sulfur_cube=133, player=159
+    assert_eq!(
+        entity_size(p::V26_3, 33),
+        Some(EntitySize::Fixed {
+            width: 1.0,
+            height: 0.25
+        })
+    );
+    assert_eq!(entity_size(p::V26_3, 44), Some(EntitySize::Exempt));
+    assert_eq!(
+        entity_size(p::V26_3, 58),
+        Some(EntitySize::Fixed {
+            width: 4.0,
+            height: 4.0
+        })
+    );
+    assert_eq!(
+        entity_size(p::V26_3, 106),
+        Some(EntitySize::Fixed {
+            width: 1.375,
+            height: 0.5625
+        })
+    );
+    assert_eq!(
+        entity_size(p::V26_3, 107),
+        Some(EntitySize::Fixed {
+            width: 1.375,
+            height: 0.5625
+        })
+    );
+    assert_eq!(
+        entity_size(p::V26_3, 120),
+        Some(EntitySize::Scalable { base: 0.52 })
+    );
+    assert_eq!(
+        entity_size(p::V26_3, 133),
+        Some(EntitySize::Scalable { base: 0.49 })
+    );
+    assert_eq!(
+        entity_size(p::V26_3, 159),
+        Some(EntitySize::Fixed {
+            width: 0.6,
+            height: 1.8
+        })
+    );
+    assert_eq!(entity_size(p::V26_3, 999), None);
     assert_eq!(entity_size(p::V1_21, -1), None);
     assert_eq!(entity_size(700, 0), None);
 }
@@ -490,9 +576,9 @@ fn noswing_allows_vanilla_orders_and_flags_5_of_10_missing() {
     assert_eq!(v.check, "noswing");
     assert_eq!(v.vl, 1);
 
-    // 4. When observe_swing = false (protocol 777 / 26.3), noswing never flags.
+    // 4. When observe_swing = false, noswing never flags.
     let mut ac4 = setup_player(&cfg, base, t, 0.0);
-    ac4.on_entity_spawn(1, P767_PLAYER, 0.0, 64.0, 2.0, p::V26_3, t);
+    ac4.on_entity_spawn(1, 159 /* 26.3 player */, 0.0, 64.0, 2.0, p::V26_3, t);
     for _ in 0..15 {
         t += Duration::from_millis(500);
         assert!(

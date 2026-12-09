@@ -12,6 +12,7 @@ import os
 import sys
 
 DEFAULT_MCDATA = "/private/tmp/claude-501/s/753978496460/scratchpad/mcdata"
+DEFAULT_DG26 = "/private/tmp/claude-501/s/753978496460/scratchpad/dg26"
 OUT_PATH = os.path.join("src", "anticheat", "entity_sizes.rs")
 
 # (protocol_number, minecraft-data version filename suffix)
@@ -28,6 +29,30 @@ VERSIONS = [
     (773, "1.21.9"),
     (774, "1.21.11"),
     (775, "26.1"),
+]
+
+# Mojang data-generator report versions: (protocol, version_dir, size_overrides)
+# Size overrides verified directly from unobfuscated EntityTypes.class in server-<ver>.jar.
+REPORT_VERSIONS = [
+    (
+        776,
+        "26.2",
+        {
+            "bee": ("fixed", 0.55, 0.5),
+            "sulfur_cube": ("scalable", 0.49),
+        },
+    ),
+    (
+        777,
+        "26.3",
+        {
+            "bee": ("fixed", 0.55, 0.5),
+            "sulfur_cube": ("scalable", 0.49),
+            "cushion": ("fixed", 1.0, 0.25),
+            "poplar_boat": ("fixed", 1.375, 0.5625),
+            "poplar_chest_boat": ("fixed", 1.375, 0.5625),
+        },
+    ),
 ]
 
 EXEMPT_NAMES = {"ender_dragon"}
@@ -60,15 +85,19 @@ def render_entry(spec: tuple) -> str:
     if kind == "exempt":
         return "EXEMPT"
     if kind == "scalable":
-        return "SCALABLE"
+        if abs(spec[1] - SLIME_BASE_DIM) < 1e-6:
+            return "SCALABLE"
+        return f"EntitySize::Scalable {{ base: {fmt_f32(spec[1])} }}"
     return f"fixed({fmt_f32(spec[1])}, {fmt_f32(spec[2])})"
 
 
 def main() -> None:
     mcdata_dir = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_MCDATA
+    dg26_dir = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_DG26
 
     distinct: dict[tuple, tuple[str, list[int]]] = {}
     proto_to_const: dict[int, str] = {}
+    last_by_name: dict[str, tuple] = {}
 
     for proto, ver in VERSIONS:
         path = os.path.join(mcdata_dir, f"entities-{ver}.json")
@@ -78,6 +107,34 @@ def main() -> None:
         ids = [e["id"] for e in raw]
         assert ids == list(range(len(raw))), f"non-contiguous entity IDs in {path}"
         specs = tuple(classify(e) for e in raw)
+        last_by_name = {e["name"]: classify(e) for e in raw}
+        if specs not in distinct:
+            const_name = f"ENTITIES_{proto}"
+            distinct[specs] = (const_name, [proto])
+        else:
+            distinct[specs][1].append(proto)
+        proto_to_const[proto] = distinct[specs][0]
+
+    for proto, ver, overrides in REPORT_VERSIONS:
+        path = os.path.join(dg26_dir, ver, "out", "reports", "registries.json")
+        with open(path, "r", encoding="utf-8") as f:
+            reg = json.load(f)
+        entries = reg["minecraft:entity_type"]["entries"]
+        ordered = sorted(
+            (int(info["protocol_id"]), name.removeprefix("minecraft:"))
+            for name, info in entries.items()
+        )
+        ids = [eid for eid, _ in ordered]
+        assert ids == list(range(len(ordered))), f"non-contiguous entity IDs in {path}"
+        spec_list = []
+        for _, name in ordered:
+            if name in overrides:
+                spec_list.append(overrides[name])
+            elif name in last_by_name:
+                spec_list.append(last_by_name[name])
+            else:
+                raise KeyError(f"Unknown entity {name!r} in {path} (add to REPORT_VERSIONS overrides)")
+        specs = tuple(spec_list)
         if specs not in distinct:
             const_name = f"ENTITIES_{proto}"
             distinct[specs] = (const_name, [proto])
@@ -116,13 +173,10 @@ def main() -> None:
         lines.append("")
 
     # Build match arms grouping protocols that map to the same constant.
-    # 776 (26.2) and 777 (26.3) reuse 775's table; unknown IDs return None (lenient skip).
     lines.append("pub(super) fn table_for(protocol: i32) -> Option<&'static [EntitySize]> {")
     lines.append("    match protocol {")
     for specs, (const_name, protos) in distinct.items():
         all_protos = list(protos)
-        if 775 in all_protos:
-            all_protos.extend([776, 777])
         if len(all_protos) >= 3 and all_protos == list(
             range(all_protos[0], all_protos[-1] + 1)
         ):

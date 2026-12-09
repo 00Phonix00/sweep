@@ -137,6 +137,7 @@ AIR_EXACT = {
     "short_dry_grass",
     "tall_dry_grass",
     "bush",
+    "red_shrub",
     "firefly_bush",
     "dead_bush",
     "pink_petals",
@@ -224,6 +225,7 @@ SHORT_EXACT = {
     "damaged_anvil",
     "grindstone",
     "pointed_dripstone",
+    "sulfur_spike",
     "azalea",
     "flowering_azalea",
     "cactus",
@@ -268,6 +270,7 @@ SHORT_SUFFIXES = (
     "_bars",
     "_chain",
     "_lightning_rod",
+    "_shelf",
 )
 
 
@@ -302,7 +305,7 @@ def _classify_base(name: str, props: dict[str, str]) -> int:
         return ICE
     if name in CLIMBABLE_BLOCKS:
         return CLIMBABLE
-    if name.endswith("_bed"):
+    if name.endswith("_bed") or name == "shelf_mushroom":
         return BED | SHORT
 
     # Fence gates: closed = TALL (1.5 high), open = AIR (no collision).

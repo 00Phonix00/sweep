@@ -4664,3 +4664,258 @@ fn fuzz_all_parsers_fixed_seed_no_panics() {
     w_rem.varint(42).varint(i32::MIN);
     assert_eq!(parse_cb_remove_entity_effect(&w_rem.0, p::V1_20_2), None);
 }
+
+#[test]
+fn protocol_26_2_and_26_3_attributes_effects_and_packet_layouts() {
+    // 1. Attribute registry IDs shifted on 776 (26.2) and 777 (26.3) due to 5 new attributes.
+    for proto in [p::V26_2, p::V26_3] {
+        let mut w = Writer::new();
+        w.varint(42)
+            .varint(8)
+            .varint(13)
+            .bytes(&4.5_f64.to_be_bytes())
+            .varint(0)
+            .varint(18)
+            .bytes(&0.06_f64.to_be_bytes())
+            .varint(0)
+            .varint(19)
+            .bytes(&0.5_f64.to_be_bytes())
+            .varint(0)
+            .varint(25)
+            .bytes(&0.5_f64.to_be_bytes())
+            .varint(0)
+            .varint(26)
+            .bytes(&0.2_f64.to_be_bytes())
+            .varint(0)
+            .varint(29)
+            .bytes(&5.0_f64.to_be_bytes())
+            .varint(0)
+            .varint(33)
+            .bytes(&1.25_f64.to_be_bytes())
+            .varint(0)
+            .varint(37)
+            .bytes(&0.75_f64.to_be_bytes())
+            .varint(0);
+        assert_eq!(
+            parse_cb_update_attributes(&w.0, proto),
+            Some((
+                42,
+                vec![
+                    (AttributeKind::EntityInteractionRange, 4.5),
+                    (AttributeKind::Gravity, 0.06),
+                    (AttributeKind::JumpStrength, 0.5),
+                    (AttributeKind::MovementEfficiency, 0.5),
+                    (AttributeKind::MovementSpeed, 0.2),
+                    (AttributeKind::SafeFallDistance, 5.0),
+                    (AttributeKind::StepHeight, 1.25),
+                    (AttributeKind::WaterMovementEfficiency, 0.75),
+                ]
+            )),
+            "proto {proto} attribute IDs must match 26.2/26.3 registries.json"
+        );
+
+        // Old 771..=775 entity_interaction_range ID (10) is now burning_time on 776+.
+        let mut old_id = Writer::new();
+        old_id
+            .varint(42)
+            .varint(1)
+            .varint(10)
+            .bytes(&5.0_f64.to_be_bytes())
+            .varint(0);
+        assert_eq!(
+            parse_cb_update_attributes(&old_id.0, proto),
+            Some((42, vec![]))
+        );
+    }
+
+    // 2. Explosion packet on 26.3 (777): trailing `playSound` bool does not affect prefix knockback.
+    let mut exp_kb = Writer::new();
+    exp_kb
+        .bytes(&10.0_f64.to_be_bytes())
+        .bytes(&64.0_f64.to_be_bytes())
+        .bytes(&(-5.0_f64).to_be_bytes())
+        .bytes(&4.0_f32.to_be_bytes())
+        .bytes(&12_i32.to_be_bytes())
+        .bool(true)
+        .bytes(&0.4_f64.to_be_bytes())
+        .bytes(&0.9_f64.to_be_bytes())
+        .bytes(&(-0.2_f64).to_be_bytes())
+        .bytes(&[0u8, 0u8, 0u8, 1u8]); // dummy particle/sound/blockParticles + playSound=true
+    assert_eq!(
+        parse_cb_explosion(&exp_kb.0, p::V26_3),
+        Some(Some((0.4, 0.9, -0.2)))
+    );
+
+    let mut exp_none = Writer::new();
+    exp_none
+        .bytes(&0.0_f64.to_be_bytes())
+        .bytes(&64.0_f64.to_be_bytes())
+        .bytes(&0.0_f64.to_be_bytes())
+        .bytes(&2.0_f32.to_be_bytes())
+        .bytes(&0_i32.to_be_bytes())
+        .bool(false)
+        .bytes(&[0u8, 0u8, 0u8, 0u8]); // trailing fields incl. playSound=false
+    assert_eq!(parse_cb_explosion(&exp_none.0, p::V26_3), Some(None));
+
+    // 3. Serverbound held_item_slot on 26.3: same 2-byte big-endian i16 layout.
+    assert_eq!(
+        packets::parse_sb_held_item_slot(&4i16.to_be_bytes()),
+        Some(4)
+    );
+
+    // 4. Serverbound player_action digging normalization on 26.3 (CHANGE_DESTROY_DIRECTION at 1).
+    let encode_status = |s: i32| {
+        let mut w = Writer::new();
+        w.varint(s);
+        w.0
+    };
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(0), p::V26_2),
+        Some(0)
+    );
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(1), p::V26_2),
+        Some(1)
+    );
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(2), p::V26_2),
+        Some(2)
+    );
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(0), p::V26_3),
+        Some(0)
+    );
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(1), p::V26_3),
+        Some(0)
+    );
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(2), p::V26_3),
+        Some(1)
+    );
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(3), p::V26_3),
+        Some(2)
+    );
+    assert_eq!(
+        parse_sb_player_action_dig_status(&encode_status(8), p::V26_3),
+        Some(8)
+    );
+
+    // Verify digging + CHANGE_DESTROY_DIRECTION on 26.3 keeps autoclicker suppressed while mining.
+    let base = Instant::now();
+    let cfg = AntiCheatConfig {
+        enabled: true,
+        autoclicker: true,
+        max_cps: 15,
+        ..Default::default()
+    };
+    let mut ac = AntiCheatState::new(base);
+    ac.on_player_action(parse_sb_player_action_dig_status(&encode_status(0), p::V26_3).unwrap());
+    ac.on_player_action(parse_sb_player_action_dig_status(&encode_status(1), p::V26_3).unwrap());
+    assert!(ac.is_digging());
+    for i in 0..40 {
+        let ts = base + Duration::from_millis(i * 40);
+        assert!(ac.on_swing(&cfg, ts).is_none());
+    }
+    ac.on_player_action(parse_sb_player_action_dig_status(&encode_status(3), p::V26_3).unwrap());
+    assert!(!ac.is_digging());
+
+    // 5. 26.3 (777) ClientboundMoveEntityPacket (VecDelta linear & stepped) and PositionSync (PositionPath).
+    let mut rel_lin = Writer::new();
+    rel_lin
+        .varint(77)
+        .varint(1) // onGround=true, stepCount=0 (Linear)
+        .bytes(&2048_i16.to_be_bytes())
+        .bytes(&0_i16.to_be_bytes())
+        .bytes(&(-4096_i16).to_be_bytes());
+    assert_eq!(
+        parse_cb_entity_rel_move_for_protocol(&rel_lin.0, p::V26_3),
+        Some((77, 0.5, 0.0, -1.0))
+    );
+
+    let mut rel_step = Writer::new();
+    rel_step
+        .varint(77)
+        .varint((2 << 1) | 1) // stepCount=2, onGround=true
+        .varint(1)
+        .bytes(&1024_i16.to_be_bytes())
+        .bytes(&2048_i16.to_be_bytes())
+        .bytes(&(-512_i16).to_be_bytes())
+        .varint(2)
+        .bytes(&3072_i16.to_be_bytes())
+        .bytes(&(-1024_i16).to_be_bytes())
+        .bytes(&(-512_i16).to_be_bytes());
+    assert_eq!(
+        parse_cb_entity_rel_move_for_protocol(&rel_step.0, p::V26_3),
+        Some((77, 1.0, 0.25, -0.25))
+    );
+
+    // Oversized step count rejected safely.
+    let mut rel_huge = Writer::new();
+    rel_huge.varint(77).varint(1000 << 1);
+    assert_eq!(
+        parse_cb_entity_rel_move_for_protocol(&rel_huge.0, p::V26_3),
+        None
+    );
+
+    let mut sync_lin = Writer::new();
+    sync_lin
+        .varint(88)
+        .varint(0) // PositionPath::Type::LINEAR
+        .bytes(&1.5_f64.to_be_bytes())
+        .bytes(&64.0_f64.to_be_bytes())
+        .bytes(&(-2.25_f64).to_be_bytes())
+        .bytes(&0.0_f32.to_be_bytes())
+        .bytes(&0.0_f32.to_be_bytes())
+        .bool(true);
+    assert_eq!(
+        parse_cb_entity_position_sync_for_protocol(&sync_lin.0, p::V26_3),
+        Some((88, 1.5, 64.0, -2.25))
+    );
+
+    let mut sync_step = Writer::new();
+    sync_step
+        .varint(88)
+        .varint(1) // PositionPath::Type::STEPPED
+        .varint(2)
+        .bytes(&1.0_f64.to_be_bytes())
+        .bytes(&64.0_f64.to_be_bytes())
+        .bytes(&2.0_f64.to_be_bytes())
+        .varint(1)
+        .bytes(&3.5_f64.to_be_bytes())
+        .bytes(&65.25_f64.to_be_bytes())
+        .bytes(&(-4.0_f64).to_be_bytes())
+        .varint(2);
+    assert_eq!(
+        parse_cb_entity_position_sync_for_protocol(&sync_step.0, p::V26_3),
+        Some((88, 3.5, 65.25, -4.0))
+    );
+
+    // Malformed / unknown PositionPath type returns None.
+    let mut sync_bad = Writer::new();
+    sync_bad.varint(88).varint(9);
+    assert_eq!(
+        parse_cb_entity_position_sync_for_protocol(&sync_bad.0, p::V26_3),
+        None
+    );
+
+    // 6. packets.rs P776 and P777 spectator_action OptionalVarInt0 and swing_animation.
+    let pp776 = crate::packets::play_packets(p::V26_2).unwrap();
+    assert!(
+        pp776
+            .sb_entity
+            .contains(&(0x3E, crate::packets::Layout::OptionalVarInt0))
+    );
+    let pp777 = crate::packets::play_packets(p::V26_3).unwrap();
+    assert!(
+        pp777
+            .sb_entity
+            .contains(&(0x3F, crate::packets::Layout::OptionalVarInt0))
+    );
+    assert!(
+        pp777
+            .cb_entity
+            .contains(&(0x7B, crate::packets::Layout::VarInt0))
+    );
+}

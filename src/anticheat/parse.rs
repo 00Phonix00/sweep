@@ -228,7 +228,8 @@ pub fn parse_cb_spawn_entity(data: &[u8]) -> Option<(i32, i32, f64, f64, f64)> {
     Some((entity_id, entity_type, x, y, z))
 }
 
-/// Parses `(entity_id, dx, dy, dz)` in blocks from `play_cb_rel_entity_move` or `play_cb_entity_move_look`.
+/// Parses `(entity_id, dx, dy, dz)` in blocks from `play_cb_rel_entity_move` or `play_cb_entity_move_look`
+/// for pre-26.3 protocols (`764..=776`).
 pub fn parse_cb_entity_rel_move(data: &[u8]) -> Option<(i32, f64, f64, f64)> {
     let mut r = Reader::new(data);
     let entity_id = r.varint().ok()?;
@@ -236,6 +237,47 @@ pub fn parse_cb_entity_rel_move(data: &[u8]) -> Option<(i32, f64, f64, f64)> {
     let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
     let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
     Some((entity_id, dx, dy, dz))
+}
+
+const MAX_MOVEMENT_STEPS: usize = 64;
+
+/// Parses `(entity_id, dx, dy, dz)` in blocks from `play_cb_rel_entity_move` or `play_cb_entity_move_look`
+/// across pre-26.3 (`3 x i16`) and 26.3+ (`packed_props: VarInt` + `VecDelta` linear/stepped) layouts.
+pub fn parse_cb_entity_rel_move_for_protocol(
+    data: &[u8],
+    protocol: i32,
+) -> Option<(i32, f64, f64, f64)> {
+    if protocol < p::V26_3 {
+        return parse_cb_entity_rel_move(data);
+    }
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let packed_props = r.varint().ok()?;
+    let step_count = ((packed_props as u32) >> 1) as usize;
+    if step_count == 0 {
+        let dx = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dy = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        let dz = i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?) as f64 / 4096.0;
+        return Some((entity_id, dx, dy, dz));
+    }
+    if step_count > MAX_MOVEMENT_STEPS {
+        return None;
+    }
+    let mut sx = 0_i64;
+    let mut sy = 0_i64;
+    let mut sz = 0_i64;
+    for _ in 0..step_count {
+        let _ticks = r.varint().ok()?;
+        sx += i64::from(i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?));
+        sy += i64::from(i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?));
+        sz += i64::from(i16::from_be_bytes(r.bytes(2).ok()?.try_into().ok()?));
+    }
+    Some((
+        entity_id,
+        sx as f64 / 4096.0,
+        sy as f64 / 4096.0,
+        sz as f64 / 4096.0,
+    ))
 }
 
 /// Parses `(entity_id, pos)` from `play_cb_entity_teleport` across 1.20.2–1.21.1 and 1.21.2+ layouts.
@@ -281,7 +323,7 @@ pub fn parse_cb_entity_teleport(data: &[u8], protocol: i32) -> Option<(i32, Serv
     }
 }
 
-/// Parses `(entity_id, x, y, z)` from 1.21.2+ `play_cb_entity_position_sync`.
+/// Parses `(entity_id, x, y, z)` from 1.21.2–26.2 `play_cb_entity_position_sync`.
 pub fn parse_cb_entity_position_sync(data: &[u8]) -> Option<(i32, f64, f64, f64)> {
     let mut r = Reader::new(data);
     let entity_id = r.varint().ok()?;
@@ -292,6 +334,51 @@ pub fn parse_cb_entity_position_sync(data: &[u8]) -> Option<(i32, f64, f64, f64)
         return None;
     }
     Some((entity_id, x, y, z))
+}
+
+/// Parses `(entity_id, x, y, z)` from `play_cb_entity_position_sync` across 1.21.2–26.2
+/// (`PositionMoveRotation`) and 26.3+ (`PositionPath`: `LINEAR` or `STEPPED`) layouts.
+pub fn parse_cb_entity_position_sync_for_protocol(
+    data: &[u8],
+    protocol: i32,
+) -> Option<(i32, f64, f64, f64)> {
+    if protocol < p::V26_3 {
+        return parse_cb_entity_position_sync(data);
+    }
+    let mut r = Reader::new(data);
+    let entity_id = r.varint().ok()?;
+    let path_type = r.varint().ok()?;
+    match path_type {
+        0 => {
+            let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+            let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+            let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return None;
+            }
+            Some((entity_id, x, y, z))
+        }
+        1 => {
+            let count = r.varint().ok()?;
+            if !(1..=MAX_MOVEMENT_STEPS as i32).contains(&count) {
+                return None;
+            }
+            let mut last = None;
+            for _ in 0..count {
+                let x = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                let y = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                let z = f64::from_be_bytes(r.bytes(8).ok()?.try_into().ok()?);
+                let _ticks = r.varint().ok()?;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return None;
+                }
+                last = Some((x, y, z));
+            }
+            let (x, y, z) = last?;
+            Some((entity_id, x, y, z))
+        }
+        _ => None,
+    }
 }
 
 /// Parses entity IDs from `play_cb_remove_entities`.
@@ -452,8 +539,8 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
             31 => Some(AttributeKind::WaterMovementEfficiency),
             _ => None,
         }
-    } else {
-        // 771+ (1.21.6 - 26.3): camera_distance inserted at 8
+    } else if protocol < p::V26_2 {
+        // 771..=775 (1.21.6 - 26.1): camera_distance inserted at 8
         match id {
             10 => Some(AttributeKind::EntityInteractionRange),
             14 => Some(AttributeKind::Gravity),
@@ -463,6 +550,20 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
             24 => Some(AttributeKind::SafeFallDistance),
             28 => Some(AttributeKind::StepHeight),
             32 => Some(AttributeKind::WaterMovementEfficiency),
+            _ => None,
+        }
+    } else {
+        // 776+ (26.2 - 26.3): air_drag_modifier (0), below_name_distance (6), bounciness (9),
+        // friction_modifier (17), and name_tag_distance (27) inserted.
+        match id {
+            13 => Some(AttributeKind::EntityInteractionRange),
+            18 => Some(AttributeKind::Gravity),
+            19 => Some(AttributeKind::JumpStrength),
+            25 => Some(AttributeKind::MovementEfficiency),
+            26 => Some(AttributeKind::MovementSpeed),
+            29 => Some(AttributeKind::SafeFallDistance),
+            33 => Some(AttributeKind::StepHeight),
+            37 => Some(AttributeKind::WaterMovementEfficiency),
             _ => None,
         }
     }
@@ -1022,6 +1123,25 @@ pub fn parse_sb_player_input_sneak(data: &[u8]) -> Option<bool> {
 /// (`0 = start_digging`, `1 = cancel_digging`, `2 = finish_digging`).
 pub fn parse_sb_player_action_status(data: &[u8]) -> Option<i32> {
     Reader::new(data).varint().ok()
+}
+
+/// Parses `play_sb_player_action` and normalizes digging actions onto the pre-26.3 status codes
+/// expected by [`super::AntiCheatState::on_player_action`] (`0 = start`, `1 = abort`, `2 = stop`).
+///
+/// Protocol 777 (26.3) inserted `CHANGE_DESTROY_DIRECTION` at ordinal 1, shifting
+/// `ABORT_DESTROY_BLOCK` to 2 and `STOP_DESTROY_BLOCK` to 3.
+pub fn parse_sb_player_action_dig_status(data: &[u8], protocol: i32) -> Option<i32> {
+    let raw = parse_sb_player_action_status(data)?;
+    if protocol >= p::V26_3 {
+        match raw {
+            0 | 1 => Some(0),
+            2 => Some(1),
+            3 => Some(2),
+            other => Some(other),
+        }
+    } else {
+        Some(raw)
+    }
 }
 
 /// Parses the leading `window_id` VarInt from `play_cb_open_screen`.

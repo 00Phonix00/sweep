@@ -36,7 +36,7 @@ Sweep tracks violation levels **per check** (alongside a total VL across all che
 | --- | --- | --- |
 | `bad_packets` | Impossible pitch (`|pitch| > 90`), `NaN`/infinite coordinates or rotations, and out-of-bounds coordinates (`> 3e7`). | Always active (even during grace). Cannot false-positive on unmodified vanilla clients. |
 | `fly` | Vertical gravity prediction violations, stationary mid-air hovering, slow-glide bobbing, and ground-spoofed vertical climbs. | Creative/spectator mode, `allow_flying` abilities, server teleports, and knockback velocity are exempt. Custom backend flight plugins that do not set `allow_flying` should grant temporary exemptions via `/ac exempt` or the plugin API. |
-| `nofall` | Spoofed `on_ground = true` while falling, including off-`1/64`-grid ground spoofing. | When `world_tracking = true` (protocols 764–775), GroundSpoof is checked directly against tracked supporting blocks (`solid_below`): claiming `on_ground = true` over air flags after a 2-tick buffer, while confirmed solid support (including stairs, slabs, carpets, beds, and snow layers with non-`1/64` heights) never triggers the `1/64`-grid rule. Protocols 776–777 and unloaded chunks fall back to the `1/64`-grid heuristic. |
+| `nofall` | Spoofed `on_ground = true` while falling, including off-`1/64`-grid ground spoofing. | When `world_tracking = true` (protocols 764–777), GroundSpoof is checked directly against tracked supporting blocks (`solid_below`): claiming `on_ground = true` over air flags after a 2-tick buffer, while confirmed solid support (including stairs, slabs, carpets, beds, and snow layers with non-`1/64` heights) never triggers the `1/64`-grid rule. Unloaded chunks fall back to the `1/64`-grid heuristic. |
 | `speed` | Single-tick horizontal spikes (`> max_horizontal_speed`), sustained high speed, and mid-air horizontal air-drag violations (`bhop`/`strafe`). | With `world_tracking = true`, ice / packed ice / blue ice below the player (plus a 1-second grace after leaving) raises horizontal speed limits and exempts air-drag, and water/fluids relax speed and exempt air-drag. Raise `max_horizontal_speed` (default `0.95`) or adjust `[anticheat.checks.speed]` if your backends give very high custom speeds. |
 | `clicktp` | Single-tick 3D teleports exceeding `max_teleport_distance` (default `4.0` blocks) without a server teleport packet. | Protected by server teleport and velocity grace windows. |
 | `blink` | Withholding movement packets (`>= 600ms` silence) followed by a rapid burst covering `> 3` blocks. | Severe client lag spikes followed by TCP flush can occasionally resemble Blink; keep `vl_kick` / `punish_vl` above a single flag. |
@@ -49,10 +49,10 @@ Sweep tracks violation levels **per check** (alongside a total VL across all che
 
 ### World Tracking (`world_tracking = true`)
 
-When `world_tracking` is enabled (the default), Sweep maintains a compact per-player block-class map of nearby loaded chunks (protocols `764–775`; protocols `776–777` and unloaded chunks transparently fall back to the stateless heuristics):
+When `world_tracking` is enabled (the default), Sweep maintains a compact per-player block-class map of nearby loaded chunks across all supported protocols (`764–777`, 1.20.2–26.3; unloaded chunks transparently fall back to the stateless heuristics):
 
 - **Fluids, climbables, and slowing/sticky blocks:** Touching water, lava, bubble columns, climbables (ladders, vines, scaffolding), cobwebs, powder snow, honey block sides, or sweet berry bushes exempts `fly` gravity/hover, `spider`, `highjump` (bubble columns), `nofall`, and horizontal air-drag, with a short ~0.5 s grace after leaving (1 s for bubble columns). Conversely, fake ladder/water climbs in open air are no longer exempted by speed-pattern guesses.
-- **Slime and bed bounces:** Landing on a slime block or bed exempts `nofall` and grants an upward bounce-arc exemption (~1.5 s+, scaled by fall height) for `highjump` and `fly`.
+- **Slime, bed, and shelf mushroom bounces:** Landing on a slime block, bed, or (26.3+) shelf mushroom exempts `nofall` and grants an upward bounce-arc exemption (~1.5 s+, scaled by fall height) for `highjump` and `fly`.
 - **Ice surfaces:** Standing on ice, packed ice, or blue ice (and for 1 s after leaving) raises horizontal `speed` limits and exempts air-drag so sprint-jumping on blue ice never false-positives.
 - **Short and tall collision shapes:** `step` allows stepping onto `short` blocks (stairs, slabs, snow layers, chests) and climbing onto 1.5-tall `tall` blocks (fences, walls).
 - **Exact GroundSpoof:** Replaces the `1/64`-grid heuristic with real `solid_below` support checks—zero false positives on stairs/slabs/carpets while catching spoofed `on_ground = true` over air after a 2-tick buffer.
@@ -66,7 +66,7 @@ When `world_tracking` is enabled (the default), Sweep maintains a compact per-pl
 | `killaura` | Multi-target aura (`>= 3` distinct entities attacked within `100ms`) and back-attacks aimed away from the target. | Uses entity position history to tolerate fast strafing. |
 | `hitboxes` | Melee attacks whose look ray misses the target's generously expanded hitbox across recent positions. | Expanded bounds absorb normal client/server desync. |
 | `autoclicker` | Abnormally high click rates (CPS) or robotic click-interval consistency. | Legitimate jitter/butterfly/drag clicking can produce high CPS on PvP servers; prefer alerting first or tuning `[anticheat.checks.autoclicker]`. |
-| `noswing` | Attacking entities without sending the corresponding arm-swing (`swing_arm`) packet. | Always sent by unmodified vanilla clients on melee attacks. |
+| `noswing` | Attacking entities without sending the corresponding arm-swing (`swing` on 764–776, `punch` on 777 / 26.3) packet. | Always sent by unmodified vanilla clients on melee attacks. |
 | `aim` | Rotation heuristics (snaps, impossible GCD/pitch patterns, or robotic aim smoothing). | High DPI mice or touchpad/controller input can produce unusual deltas, so `aim` only alerts by default: it never punishes unless you set `[anticheat.checks.aim] punish_vl`. |
 
 ### Protocol, Interaction, and Inventory Checks

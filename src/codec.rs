@@ -1,19 +1,19 @@
 //! Packet framing over a TCP stream, with optional zlib compression and AES/CFB8 encryption.
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes128, Block};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::BytesMut;
 use flate2::{
-    Compression, Decompress, FlushDecompress, Status, read::ZlibDecoder, write::ZlibEncoder,
+    Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status, read::ZlibDecoder,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
-use crate::protocol::{Packet, Reader, peek_varint, write_varint};
+use crate::protocol::{Packet, encode_varint, peek_varint};
 
 /// Largest frame the protocol allows (3-byte VarInt length).
 pub const MAX_FRAME: usize = 2_097_151;
@@ -21,6 +21,14 @@ pub const MAX_FRAME: usize = 2_097_151;
 pub const MAX_UNCOMPRESSED: usize = 8_388_608;
 /// Maximum frame length accepted before a client finishes login (Handshake, Status, Login).
 pub const PRE_LOGIN_MAX_FRAME: usize = 64 * 1024;
+/// Initial/standard post-login read buffer reservation.
+const READ_RESERVE: usize = 16 * 1024;
+/// Auto-flush threshold for coalesced outgoing frames in [`PacketWriter`].
+const WRITE_FLUSH_THRESHOLD: usize = 16 * 1024;
+/// Maximum scratch/buffer capacity retained per connection after handling a large frame.
+const MAX_RETAINED_BUF: usize = 64 * 1024;
+/// Number of payload bytes (after packet ID) cached inline when peeking a zlib frame's ID.
+const INLINE_ZLIB_PREFIX_LEN: usize = 16;
 
 /// AES-128 in CFB8 mode, as used by Minecraft (key == IV).
 pub struct Cfb8 {
@@ -40,24 +48,16 @@ impl Cfb8 {
         if data.is_empty() {
             return;
         }
-        // Sliding window avoids shifting `iv` on every byte: one 16-byte copy per 64 bytes.
-        const BATCH: usize = 64;
-        let mut window = [0u8; 16 + BATCH];
-        window[..16].copy_from_slice(&self.iv);
-        let mut block = Block::default();
-
-        for chunk in data.chunks_mut(BATCH) {
-            let n = chunk.len();
-            for (i, b) in chunk.iter_mut().enumerate() {
-                block.copy_from_slice(&window[i..i + 16]);
-                self.cipher.encrypt_block(&mut block);
-                let c = *b ^ block[0];
-                *b = c;
-                window[16 + i] = c;
-            }
-            window.copy_within(n..n + 16, 0);
+        // Keep the 16-byte CFB8 shift register in a u128 to avoid per-byte slice copies.
+        let mut iv = u128::from_be_bytes(self.iv);
+        for b in data.iter_mut() {
+            let mut block = Block::from(iv.to_be_bytes());
+            self.cipher.encrypt_block(&mut block);
+            let c = *b ^ block[0];
+            *b = c;
+            iv = (iv << 8) | (c as u128);
         }
-        self.iv.copy_from_slice(&window[..16]);
+        self.iv = iv.to_be_bytes();
     }
 
     pub fn decrypt(&mut self, data: &mut [u8]) {
@@ -110,46 +110,93 @@ pub struct RawPacket {
     uncompressed_len: usize,
     /// Length of `payload` (bytes after `packet_id`), for metrics.
     pub payload_len: usize,
+    /// For `is_zlib` frames, leading payload bytes (after `packet_id`) already inflated
+    /// during header peek, avoiding a second zlib init in [`RawPacket::peek_payload`].
+    zlib_prefix: [u8; INLINE_ZLIB_PREFIX_LEN],
+    /// Valid byte count in `zlib_prefix`.
+    zlib_prefix_len: u8,
 }
 
 impl RawPacket {
+    /// Returns the payload slice (bytes after `packet_id`) without allocating when this
+    /// frame is not zlib-compressed.
+    #[inline]
+    pub fn uncompressed_payload(&self) -> Option<&[u8]> {
+        if self.is_zlib {
+            None
+        } else {
+            let start = self.header_len + self.data_len_varint_len + self.id_varint_len;
+            Some(&self.frame[start..])
+        }
+    }
+
     /// Fully decodes (and decompresses, if zlib-compressed) this frame into a [`Packet`].
     pub fn decode(&self) -> Result<Packet> {
+        if !self.is_zlib {
+            let start = self.header_len + self.data_len_varint_len + self.id_varint_len;
+            return Ok(Packet::new(self.id, self.frame[start..].to_vec()));
+        }
+        let mut dec = Decompress::new(true);
+        self.decode_with(&mut dec)
+    }
+
+    /// Fully decodes this frame into a [`Packet`], reusing `decompress` when zlib-compressed.
+    pub fn decode_with(&self, decompress: &mut Decompress) -> Result<Packet> {
+        if !self.is_zlib {
+            let start = self.header_len + self.data_len_varint_len + self.id_varint_len;
+            return Ok(Packet::new(self.id, self.frame[start..].to_vec()));
+        }
         let body_slice = &self.frame[self.header_len + self.data_len_varint_len..];
-        let decompressed;
-        let body = if self.is_zlib {
-            ensure!(
-                self.uncompressed_len <= MAX_UNCOMPRESSED,
-                "bad uncompressed length {}",
-                self.uncompressed_len
-            );
-            let mut out = Vec::with_capacity(self.uncompressed_len.min(64 * 1024));
-            ZlibDecoder::new(body_slice)
-                .take(self.uncompressed_len as u64 + 1)
-                .read_to_end(&mut out)
-                .context("zlib")?;
-            ensure!(
-                out.len() == self.uncompressed_len,
-                "uncompressed length mismatch"
-            );
-            decompressed = out;
-            &decompressed[..]
-        } else {
-            body_slice
-        };
-        let mut r = Reader::new(body);
-        let id = r.varint()?;
-        Ok(Packet::new(id, r.remaining().to_vec()))
+        let mut out = Vec::with_capacity(
+            self.uncompressed_len
+                .saturating_add(1)
+                .min(MAX_RETAINED_BUF),
+        );
+        decompress_zlib_exact(decompress, body_slice, self.uncompressed_len, &mut out)?;
+        // `parse_raw` already validated `id` and `id_varint_len <= uncompressed_len`.
+        Ok(Packet::new(self.id, out[self.id_varint_len..].to_vec()))
+    }
+
+    /// Fully decodes this frame into a [`Packet`], reusing both `decompress` and `scratch`.
+    pub fn decode_with_scratch(
+        &self,
+        decompress: &mut Decompress,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Packet> {
+        if !self.is_zlib {
+            let start = self.header_len + self.data_len_varint_len + self.id_varint_len;
+            return Ok(Packet::new(self.id, self.frame[start..].to_vec()));
+        }
+        let body_slice = &self.frame[self.header_len + self.data_len_varint_len..];
+        let res = decompress_zlib_exact(decompress, body_slice, self.uncompressed_len, scratch);
+        if let Err(e) = res {
+            scratch.clear();
+            if scratch.capacity() > MAX_RETAINED_BUF {
+                scratch.shrink_to(MAX_RETAINED_BUF);
+            }
+            return Err(e);
+        }
+        let payload = scratch[self.id_varint_len..].to_vec();
+        scratch.clear();
+        if scratch.capacity() > MAX_RETAINED_BUF {
+            scratch.shrink_to(MAX_RETAINED_BUF);
+        }
+        Ok(Packet::new(self.id, payload))
     }
 
     /// Reads the first `N` bytes of the packet payload (immediately after the packet ID)
     /// without decompressing the remainder of a zlib-compressed frame.
+    #[inline]
     pub fn peek_payload<const N: usize>(&self) -> Result<[u8; N]> {
         if !self.is_zlib {
             let start = self.header_len + self.data_len_varint_len + self.id_varint_len;
             ensure!(self.frame.len() >= start + N, "unexpected end of packet");
             return Ok(self.frame[start..start + N].try_into().unwrap());
         }
+        if N <= self.zlib_prefix_len as usize {
+            return Ok(self.zlib_prefix[..N].try_into().unwrap());
+        }
+        ensure!(self.payload_len >= N, "unexpected end of packet");
         let zlib_data = &self.frame[self.header_len + self.data_len_varint_len..];
         let mut dec = ZlibDecoder::new(zlib_data);
         let mut skip = [0u8; 5];
@@ -171,12 +218,94 @@ impl RawPacket {
     }
 }
 
-fn peek_compressed_packet_id(
+fn decompress_zlib_exact(
     decompress: &mut Decompress,
     zlib_data: &[u8],
-) -> Result<(i32, usize)> {
+    expected_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(
+        expected_len <= MAX_UNCOMPRESSED,
+        "bad uncompressed length {expected_len}"
+    );
     decompress.reset(true);
-    let mut out = [0u8; 5];
+    out.clear();
+    let initial_cap = expected_len.saturating_add(1).min(MAX_RETAINED_BUF);
+    if out.capacity() < initial_cap {
+        out.reserve(initial_cap - out.len());
+    }
+    let mut in_pos = 0usize;
+    loop {
+        if out.len() == out.capacity() {
+            let remaining = expected_len.saturating_add(1).saturating_sub(out.len());
+            if remaining == 0 {
+                bail!("uncompressed length mismatch");
+            }
+            out.reserve(remaining.min(MAX_RETAINED_BUF));
+        }
+        let before_in = decompress.total_in() as usize;
+        let before_out = out.len();
+        let status = decompress
+            .decompress_vec(&zlib_data[in_pos..], out, FlushDecompress::None)
+            .context("zlib")?;
+        let consumed = decompress.total_in() as usize - before_in;
+        let produced = out.len() - before_out;
+        in_pos += consumed;
+        if out.len() > expected_len {
+            bail!("uncompressed length mismatch");
+        }
+        if status == Status::StreamEnd {
+            ensure!(out.len() == expected_len, "uncompressed length mismatch");
+            return Ok(());
+        }
+        if consumed == 0 && produced == 0 {
+            bail!("zlib stream truncated");
+        }
+    }
+}
+
+fn compress_two_slices(comp: &mut Compress, a: &[u8], b: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    comp.reset();
+    out.clear();
+    let total_in = a.len() + b.len();
+    let initial = (total_in / 2 + 64).max(128);
+    if out.capacity() < initial {
+        out.reserve(initial);
+    }
+
+    let mut pos = 0usize;
+    while pos < a.len() {
+        if out.capacity() - out.len() < 64 {
+            out.reserve(out.len().max(256));
+        }
+        let before_in = comp.total_in() as usize;
+        comp.compress_vec(&a[pos..], out, FlushCompress::None)
+            .context("zlib compress")?;
+        pos += comp.total_in() as usize - before_in;
+    }
+
+    let mut pos = 0usize;
+    loop {
+        if out.capacity() - out.len() < 64 {
+            out.reserve(out.len().max(256));
+        }
+        let before_in = comp.total_in() as usize;
+        let status = comp
+            .compress_vec(&b[pos..], out, FlushCompress::Finish)
+            .context("zlib compress")?;
+        pos += comp.total_in() as usize - before_in;
+        if status == Status::StreamEnd {
+            return Ok(());
+        }
+    }
+}
+
+fn peek_compressed_header(
+    decompress: &mut Decompress,
+    zlib_data: &[u8],
+) -> Result<(i32, usize, [u8; INLINE_ZLIB_PREFIX_LEN], u8)> {
+    decompress.reset(true);
+    let mut out = [0u8; 5 + INLINE_ZLIB_PREFIX_LEN];
     let mut out_len = 0usize;
     let mut in_pos = 0usize;
     loop {
@@ -193,13 +322,17 @@ fn peek_compressed_packet_id(
         let produced = decompress.total_out() as usize - before_out;
         in_pos += consumed;
         out_len += produced;
-        if let Some((id, id_len)) = peek_varint(&out[..out_len])? {
-            return Ok((id, id_len));
-        }
-        if out_len >= 5 || status == Status::StreamEnd || (consumed == 0 && produced == 0) {
-            bail!("unexpected end of packet in VarInt");
+        if out_len == out.len() || status == Status::StreamEnd || (consumed == 0 && produced == 0) {
+            break;
         }
     }
+    let Some((id, id_len)) = peek_varint(&out[..out_len])? else {
+        bail!("unexpected end of packet in VarInt");
+    };
+    let mut prefix = [0u8; INLINE_ZLIB_PREFIX_LEN];
+    let avail = (out_len - id_len).min(INLINE_ZLIB_PREFIX_LEN);
+    prefix[..avail].copy_from_slice(&out[id_len..id_len + avail]);
+    Ok((id, id_len, prefix, avail as u8))
 }
 
 pub struct PacketReader {
@@ -235,33 +368,73 @@ impl PacketReader {
     /// Reads the next packet. `Ok(None)` means the peer closed the connection.
     pub async fn read(&mut self) -> Result<Option<Packet>> {
         match self.read_raw().await? {
-            Some(raw) => raw.decode().map(Some),
+            Some(raw) => {
+                if raw.is_zlib {
+                    let dec = self.decompress.get_or_insert_with(|| Decompress::new(true));
+                    raw.decode_with(dec).map(Some)
+                } else {
+                    raw.decode().map(Some)
+                }
+            }
             None => Ok(None),
         }
     }
 
+    /// Extracts the next already-buffered frame without performing socket I/O.
+    /// Returns `Ok(None)` when more bytes need to be read from the socket.
+    #[inline]
+    pub fn try_read_raw(&mut self) -> Result<Option<RawPacket>> {
+        if let Some((len, n)) = peek_varint(&self.buf)? {
+            ensure!(
+                len >= 0 && (len as usize) <= self.max_frame,
+                "bad frame length {len}"
+            );
+            let total = n + len as usize;
+            if self.buf.len() >= total {
+                let frame = self.buf.split_to(total);
+                return self.parse_raw(frame, n).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     /// Reads the next framed packet without decompressing its full body.
+    /// Cancel-safe: may be polled directly inside `tokio::select!`.
     /// `Ok(None)` means the peer closed the connection.
     pub async fn read_raw(&mut self) -> Result<Option<RawPacket>> {
         loop {
-            if let Some((len, n)) = peek_varint(&self.buf)? {
-                ensure!(
-                    len >= 0 && (len as usize) <= self.max_frame,
-                    "bad frame length {len}"
-                );
-                let total = n + len as usize;
-                if self.buf.len() >= total {
-                    let frame = self.buf.split_to(total);
-                    return self.parse_raw(frame, n).map(Some);
+            if let Some(raw) = self.try_read_raw()? {
+                return Ok(Some(raw));
+            }
+            let needed = match peek_varint(&self.buf)? {
+                Some((len, n)) => {
+                    ensure!(
+                        len >= 0 && (len as usize) <= self.max_frame,
+                        "bad frame length {len}"
+                    );
+                    (n + len as usize).saturating_sub(self.buf.len())
+                }
+                None => 0,
+            };
+            if self.buf.is_empty() && self.buf.capacity() > MAX_RETAINED_BUF {
+                self.buf = BytesMut::with_capacity(READ_RESERVE);
+            }
+            if self.max_frame <= PRE_LOGIN_MAX_FRAME && self.buf.is_empty() {
+                // Keep idle pre-login connections within a 1 KiB read buffer.
+                let reserve = self.max_frame.min(1024);
+                if self.buf.capacity() < reserve {
+                    self.buf.reserve(reserve);
+                }
+            } else {
+                let min_spare = needed.max(4096).min(self.max_frame.saturating_add(5));
+                if self.buf.capacity() - self.buf.len() < min_spare {
+                    let want = needed
+                        .max(READ_RESERVE)
+                        .min(self.max_frame.saturating_add(5));
+                    self.buf.reserve(want);
                 }
             }
             let start = self.buf.len();
-            let reserve = if self.buf.is_empty() {
-                self.max_frame.min(1024)
-            } else {
-                self.max_frame.min(16 * 1024)
-            };
-            self.buf.reserve(reserve);
             if self.inner.read_buf(&mut self.buf).await? == 0 {
                 return Ok(None);
             }
@@ -291,6 +464,8 @@ impl PacketReader {
                     is_zlib: false,
                     uncompressed_len,
                     payload_len: uncompressed_len - id_len,
+                    zlib_prefix: [0u8; INLINE_ZLIB_PREFIX_LEN],
+                    zlib_prefix_len: 0,
                 })
             } else {
                 ensure!(
@@ -298,9 +473,12 @@ impl PacketReader {
                     "bad uncompressed length {data_len}"
                 );
                 let dec = self.decompress.get_or_insert_with(|| Decompress::new(true));
-                let (id, id_len) = peek_compressed_packet_id(dec, after_dl)?;
+                let (id, id_len, zlib_prefix, zlib_prefix_len) =
+                    peek_compressed_header(dec, after_dl)?;
                 let uncompressed_len = data_len as usize;
                 ensure!(uncompressed_len >= id_len, "uncompressed length mismatch");
+                let payload_len = uncompressed_len - id_len;
+                let clamped_prefix = (zlib_prefix_len as usize).min(payload_len) as u8;
                 Ok(RawPacket {
                     frame,
                     header_len,
@@ -310,7 +488,9 @@ impl PacketReader {
                     compressed_format: true,
                     is_zlib: true,
                     uncompressed_len,
-                    payload_len: uncompressed_len - id_len,
+                    payload_len,
+                    zlib_prefix,
+                    zlib_prefix_len: clamped_prefix,
                 })
             }
         } else {
@@ -327,29 +507,286 @@ impl PacketReader {
                 is_zlib: false,
                 uncompressed_len,
                 payload_len: uncompressed_len - id_len,
+                zlib_prefix: [0u8; INLINE_ZLIB_PREFIX_LEN],
+                zlib_prefix_len: 0,
             })
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum NonBlockingWriteErr {
+    BufferExceeded { queued: usize, limit: usize },
+    Closed(String),
 }
 
 pub struct PacketWriter {
     inner: OwnedWriteHalf,
     cipher: Option<Cfb8>,
     threshold: Option<usize>,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    backpressured: bool,
+    scratch: Vec<u8>,
+    compress: Option<Compress>,
+    decompress: Option<Decompress>,
 }
 
 impl PacketWriter {
-    pub async fn write(&mut self, packet: &Packet) -> Result<()> {
-        let mut frame = self.encode(packet)?;
-        if let Some(c) = &mut self.cipher {
-            c.encrypt(&mut frame);
+    /// Returns the number of encoded bytes currently buffered awaiting socket write.
+    #[inline]
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.write_buf.len() - self.write_pos
+    }
+
+    /// Returns `true` if there are unsent bytes in the coalescing / backpressure buffer.
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.write_pos < self.write_buf.len()
+    }
+
+    /// Returns `true` if the most recent non-blocking write hit `WouldBlock` and bytes remain queued.
+    #[inline]
+    pub(crate) fn is_backpressured(&self) -> bool {
+        self.backpressured
+    }
+
+    /// Discards all pending buffered bytes and shrinks oversized capacity.
+    pub(crate) fn clear_pending(&mut self) {
+        self.write_buf.clear();
+        self.write_pos = 0;
+        self.backpressured = false;
+        if self.write_buf.capacity() > MAX_RETAINED_BUF {
+            self.write_buf.shrink_to(MAX_RETAINED_BUF);
         }
-        self.inner.write_all(&frame).await?;
+    }
+
+    #[inline]
+    fn compact_write_buf(&mut self) {
+        if self.write_pos >= WRITE_FLUSH_THRESHOLD && self.write_pos * 2 >= self.write_buf.len() {
+            let rem = self.write_buf.len() - self.write_pos;
+            self.write_buf.copy_within(self.write_pos.., 0);
+            self.write_buf.truncate(rem);
+            self.write_pos = 0;
+        }
+    }
+
+    /// Non-blocking flush using `try_write`. Returns `Ok(true)` when the buffer is
+    /// completely drained, `Ok(false)` when `WouldBlock` was observed (bytes remain pending
+    /// and [`PacketWriter::flush_ready`] should be polled), or `Err` on socket I/O failure.
+    pub(crate) fn try_flush(&mut self) -> std::io::Result<bool> {
+        while self.write_pos < self.write_buf.len() {
+            match self.inner.try_write(&self.write_buf[self.write_pos..]) {
+                Ok(0) => {
+                    self.clear_pending();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "write zero byte into writer",
+                    ));
+                }
+                Ok(n) => {
+                    self.write_pos += n;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.backpressured = true;
+                    self.compact_write_buf();
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.clear_pending();
+                    return Err(e);
+                }
+            }
+        }
+        self.clear_pending();
+        Ok(true)
+    }
+
+    /// Waits for socket writability and drains pending bytes with [`PacketWriter::try_flush`].
+    /// Cancel-safe: only awaits `OwnedWriteHalf::writable()`, then drains synchronously.
+    pub(crate) async fn flush_ready(&mut self) -> std::io::Result<bool> {
+        self.inner.writable().await?;
+        self.try_flush()
+    }
+
+    /// Encodes a packet into the bounded outgoing buffer without ever blocking the caller.
+    /// Automatically calls [`PacketWriter::try_flush`] at [`WRITE_FLUSH_THRESHOLD`] or before
+    /// failing with [`NonBlockingWriteErr::BufferExceeded`].
+    pub(crate) fn queue_bounded(
+        &mut self,
+        packet: &Packet,
+        max_bytes: usize,
+    ) -> std::result::Result<(), NonBlockingWriteErr> {
+        if max_bytes > 0 && self.buffered_bytes() >= max_bytes {
+            self.try_flush()
+                .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))?;
+            if self.buffered_bytes() >= max_bytes {
+                let queued = self
+                    .buffered_bytes()
+                    .saturating_add(packet.data.len().saturating_add(16));
+                self.clear_pending();
+                return Err(NonBlockingWriteErr::BufferExceeded {
+                    queued,
+                    limit: max_bytes,
+                });
+            }
+        }
+        self.encode_into_write_buf(packet)
+            .map_err(|e| NonBlockingWriteErr::Closed(format!("{e:#}")))?;
+        if self.buffered_bytes() >= WRITE_FLUSH_THRESHOLD
+            || (max_bytes > 0 && self.buffered_bytes() > max_bytes)
+        {
+            self.try_flush()
+                .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))?;
+        }
+        if max_bytes > 0 && self.buffered_bytes() > max_bytes {
+            let queued = self.buffered_bytes();
+            self.clear_pending();
+            return Err(NonBlockingWriteErr::BufferExceeded {
+                queued,
+                limit: max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Queues a [`RawPacket`] into the bounded outgoing buffer without blocking, using
+    /// zero-copy `try_write` for large passthrough frames when no earlier bytes are pending.
+    pub(crate) fn queue_raw_bounded(
+        &mut self,
+        mut raw: RawPacket,
+        max_bytes: usize,
+    ) -> std::result::Result<(), NonBlockingWriteErr> {
+        if self.can_passthrough(&raw) {
+            if raw.frame.len() >= WRITE_FLUSH_THRESHOLD {
+                if self.has_pending() {
+                    self.try_flush()
+                        .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))?;
+                }
+                if !self.has_pending() {
+                    if let Some(c) = &mut self.cipher {
+                        c.encrypt(&mut raw.frame);
+                    }
+                    let mut written = 0usize;
+                    while written < raw.frame.len() {
+                        match self.inner.try_write(&raw.frame[written..]) {
+                            Ok(0) => {
+                                return Err(NonBlockingWriteErr::Closed(
+                                    "write zero byte into writer".into(),
+                                ));
+                            }
+                            Ok(n) => written += n,
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                let rem = &raw.frame[written..];
+                                if max_bytes > 0 && rem.len() > max_bytes {
+                                    return Err(NonBlockingWriteErr::BufferExceeded {
+                                        queued: rem.len(),
+                                        limit: max_bytes,
+                                    });
+                                }
+                                self.write_buf.extend_from_slice(rem);
+                                self.backpressured = true;
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                return Err(NonBlockingWriteErr::Closed(e.to_string()));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            if max_bytes > 0 && self.buffered_bytes().saturating_add(raw.frame.len()) > max_bytes {
+                self.try_flush()
+                    .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))?;
+                let queued = self.buffered_bytes().saturating_add(raw.frame.len());
+                if queued > max_bytes {
+                    self.clear_pending();
+                    return Err(NonBlockingWriteErr::BufferExceeded {
+                        queued,
+                        limit: max_bytes,
+                    });
+                }
+            }
+            let start = self.write_buf.len();
+            self.write_buf.extend_from_slice(&raw.frame);
+            if let Some(c) = &mut self.cipher {
+                c.encrypt(&mut self.write_buf[start..]);
+            }
+            if self.buffered_bytes() >= WRITE_FLUSH_THRESHOLD {
+                self.try_flush()
+                    .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))?;
+            }
+            return Ok(());
+        }
+
+        if max_bytes > 0 && self.buffered_bytes() >= max_bytes {
+            self.try_flush()
+                .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))?;
+            if self.buffered_bytes() >= max_bytes {
+                let queued = self
+                    .buffered_bytes()
+                    .saturating_add(raw.payload_len.saturating_add(16));
+                self.clear_pending();
+                return Err(NonBlockingWriteErr::BufferExceeded {
+                    queued,
+                    limit: max_bytes,
+                });
+            }
+        }
+        self.encode_raw_non_passthrough_into_write_buf(&raw)
+            .map_err(|e| NonBlockingWriteErr::Closed(format!("{e:#}")))?;
+        if self.buffered_bytes() >= WRITE_FLUSH_THRESHOLD
+            || (max_bytes > 0 && self.buffered_bytes() > max_bytes)
+        {
+            self.try_flush()
+                .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))?;
+        }
+        if max_bytes > 0 && self.buffered_bytes() > max_bytes {
+            let queued = self.buffered_bytes();
+            self.clear_pending();
+            return Err(NonBlockingWriteErr::BufferExceeded {
+                queued,
+                limit: max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Encodes and immediately writes a single packet to the socket.
+    pub async fn write(&mut self, packet: &Packet) -> Result<()> {
+        self.encode_into_write_buf(packet)?;
+        self.flush().await
+    }
+
+    /// Encodes a packet into the outgoing coalescing buffer, flushing automatically
+    /// once the buffer reaches [`WRITE_FLUSH_THRESHOLD`]. Call [`PacketWriter::flush`]
+    /// at the end of a burst to guarantee transmission.
+    pub async fn queue(&mut self, packet: &Packet) -> Result<()> {
+        self.encode_into_write_buf(packet)?;
+        if self.buffered_bytes() >= WRITE_FLUSH_THRESHOLD {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any buffered outgoing frames until drained. Cancel-safe.
+    pub async fn flush(&mut self) -> Result<()> {
+        if !self.has_pending() {
+            return Ok(());
+        }
+        if self.try_flush()? {
+            return Ok(());
+        }
+        while self.has_pending() {
+            self.flush_ready().await?;
+        }
         Ok(())
     }
 
     /// Returns `true` if `raw`'s wire frame can be forwarded verbatim to this writer
     /// without decompressing or recompressing.
+    #[inline]
     pub fn can_passthrough(&self, raw: &RawPacket) -> bool {
         match self.threshold {
             None => !raw.compressed_format,
@@ -364,56 +801,50 @@ impl PacketWriter {
         }
     }
 
-    /// Writes a [`RawPacket`], forwarding the raw framed bytes directly when compression
-    /// settings are compatible, or re-encoding when compression/threshold differs.
-    pub async fn write_raw(&mut self, mut raw: RawPacket) -> Result<()> {
+    /// Queues a [`RawPacket`] into the coalescing buffer (or writes large passthrough
+    /// frames directly after flushing), forwarding raw bytes when compression settings
+    /// are compatible or re-encoding without per-packet allocations otherwise.
+    pub async fn queue_raw(&mut self, mut raw: RawPacket) -> Result<()> {
         if self.can_passthrough(&raw) {
+            if raw.frame.len() >= WRITE_FLUSH_THRESHOLD {
+                self.flush().await?;
+                if let Some(c) = &mut self.cipher {
+                    c.encrypt(&mut raw.frame);
+                }
+                self.inner.write_all(&raw.frame).await?;
+                return Ok(());
+            }
+            let start = self.write_buf.len();
+            self.write_buf.extend_from_slice(&raw.frame);
+            if let Some(c) = &mut self.cipher {
+                c.encrypt(&mut self.write_buf[start..]);
+            }
+        } else {
+            self.encode_raw_non_passthrough_into_write_buf(&raw)?;
+        }
+        if self.buffered_bytes() >= WRITE_FLUSH_THRESHOLD {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Writes a [`RawPacket`] immediately, forwarding raw framed bytes directly when
+    /// compression settings are compatible, or re-encoding when compression/threshold differs.
+    pub async fn write_raw(&mut self, mut raw: RawPacket) -> Result<()> {
+        if self.can_passthrough(&raw) && !self.has_pending() {
             if let Some(c) = &mut self.cipher {
                 c.encrypt(&mut raw.frame);
             }
             self.inner.write_all(&raw.frame).await?;
             return Ok(());
         }
-        if !raw.is_zlib {
-            let body = &raw.frame[raw.header_len + raw.data_len_varint_len..];
-            match self.threshold {
-                None => {
-                    if body.len() > MAX_FRAME {
-                        bail!("packet 0x{:02X} too large ({} bytes)", raw.id, body.len());
-                    }
-                    let mut frame = Vec::with_capacity(body.len() + 3);
-                    write_varint(&mut frame, body.len() as i32);
-                    frame.extend_from_slice(body);
-                    if let Some(c) = &mut self.cipher {
-                        c.encrypt(&mut frame);
-                    }
-                    self.inner.write_all(&frame).await?;
-                    return Ok(());
-                }
-                Some(dst_threshold) if body.len() < dst_threshold => {
-                    let inner_len = body.len() + 1;
-                    if inner_len > MAX_FRAME {
-                        bail!("packet 0x{:02X} too large ({} bytes)", raw.id, inner_len);
-                    }
-                    let mut frame = Vec::with_capacity(inner_len + 3);
-                    write_varint(&mut frame, inner_len as i32);
-                    frame.push(0);
-                    frame.extend_from_slice(body);
-                    if let Some(c) = &mut self.cipher {
-                        c.encrypt(&mut frame);
-                    }
-                    self.inner.write_all(&frame).await?;
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-        let packet = raw.decode()?;
-        self.write(&packet).await
+        self.queue_raw(raw).await?;
+        self.flush().await
     }
 
     #[cfg(test)]
     pub(crate) async fn write_raw_test_bytes(&mut self, bytes: &[u8]) {
+        self.flush().await.unwrap();
         self.inner.write_all(bytes).await.unwrap();
     }
 
@@ -422,40 +853,165 @@ impl PacketWriter {
         self.inner
     }
 
-    fn encode(&self, packet: &Packet) -> Result<Vec<u8>> {
-        let mut body = Vec::with_capacity(packet.data.len() + 5);
-        write_varint(&mut body, packet.id);
-        body.extend_from_slice(&packet.data);
+    fn shrink_scratch(&mut self) {
+        self.scratch.clear();
+        if self.scratch.capacity() > MAX_RETAINED_BUF {
+            self.scratch.shrink_to(MAX_RETAINED_BUF);
+        }
+    }
 
-        let inner = match self.threshold {
-            Some(threshold) if body.len() >= threshold => {
-                let mut out = Vec::with_capacity(body.len() / 2 + 8);
-                write_varint(&mut out, body.len() as i32);
-                // Level 3: much cheaper than the default (6) for a few percent more bytes;
-                // this runs for every compressed packet of every player.
-                let mut enc = ZlibEncoder::new(out, Compression::new(3));
-                enc.write_all(&body)?;
-                enc.finish()?
+    fn encode_raw_non_passthrough_into_write_buf(&mut self, raw: &RawPacket) -> Result<()> {
+        if !raw.is_zlib {
+            let body = &raw.frame[raw.header_len + raw.data_len_varint_len..];
+            return self.encode_uncompressed_body(raw.id, body);
+        }
+        // `raw.is_zlib && !can_passthrough` means the destination expects an
+        // uncompressed frame (`threshold == None` or `uncompressed_len < dst_threshold`).
+        let zlib_data = &raw.frame[raw.header_len + raw.data_len_varint_len..];
+        let dec = self.decompress.get_or_insert_with(|| Decompress::new(true));
+        if let Err(e) =
+            decompress_zlib_exact(dec, zlib_data, raw.uncompressed_len, &mut self.scratch)
+        {
+            self.shrink_scratch();
+            return Err(e);
+        }
+        let body_len = self.scratch.len();
+        let start = self.write_buf.len();
+        match self.threshold {
+            None => {
+                if body_len > MAX_FRAME {
+                    self.shrink_scratch();
+                    bail!("packet 0x{:02X} too large ({body_len} bytes)", raw.id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(body_len as i32);
+                self.write_buf.reserve(fl_len + body_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.extend_from_slice(&self.scratch);
             }
             Some(_) => {
-                let mut out = Vec::with_capacity(body.len() + 1);
-                out.push(0);
-                out.extend_from_slice(&body);
-                out
+                let inner_len = 1 + body_len;
+                if inner_len > MAX_FRAME {
+                    self.shrink_scratch();
+                    bail!("packet 0x{:02X} too large ({inner_len} bytes)", raw.id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(inner_len as i32);
+                self.write_buf.reserve(fl_len + inner_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.push(0);
+                self.write_buf.extend_from_slice(&self.scratch);
             }
-            None => body,
-        };
-        if inner.len() > MAX_FRAME {
-            bail!(
-                "packet 0x{:02X} too large ({} bytes)",
-                packet.id,
-                inner.len()
-            );
         }
-        let mut frame = Vec::with_capacity(inner.len() + 3);
-        write_varint(&mut frame, inner.len() as i32);
-        frame.extend_from_slice(&inner);
-        Ok(frame)
+        self.shrink_scratch();
+        if let Some(c) = &mut self.cipher {
+            c.encrypt(&mut self.write_buf[start..]);
+        }
+        Ok(())
+    }
+
+    /// Encodes an already-assembled `[VarInt: packet_id][payload]` slice into `self.write_buf`
+    /// and encrypts the newly appended frame in-place.
+    fn encode_uncompressed_body(&mut self, id: i32, body: &[u8]) -> Result<()> {
+        let body_len = body.len();
+        let start = self.write_buf.len();
+        match self.threshold {
+            Some(threshold) if body_len >= threshold => {
+                let comp = self
+                    .compress
+                    .get_or_insert_with(|| Compress::new(Compression::new(3), true));
+                compress_two_slices(comp, body, &[], &mut self.scratch)?;
+                let (dl_bytes, dl_len) = encode_varint(body_len as i32);
+                let inner_len = dl_len + self.scratch.len();
+                if inner_len > MAX_FRAME {
+                    self.shrink_scratch();
+                    bail!("packet 0x{:02X} too large ({inner_len} bytes)", id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(inner_len as i32);
+                self.write_buf.reserve(fl_len + inner_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.extend_from_slice(&dl_bytes[..dl_len]);
+                self.write_buf.extend_from_slice(&self.scratch);
+                self.shrink_scratch();
+            }
+            Some(_) => {
+                let inner_len = 1 + body_len;
+                if inner_len > MAX_FRAME {
+                    bail!("packet 0x{:02X} too large ({inner_len} bytes)", id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(inner_len as i32);
+                self.write_buf.reserve(fl_len + inner_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.push(0);
+                self.write_buf.extend_from_slice(body);
+            }
+            None => {
+                if body_len > MAX_FRAME {
+                    bail!("packet 0x{:02X} too large ({body_len} bytes)", id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(body_len as i32);
+                self.write_buf.reserve(fl_len + body_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.extend_from_slice(body);
+            }
+        }
+        if let Some(c) = &mut self.cipher {
+            c.encrypt(&mut self.write_buf[start..]);
+        }
+        Ok(())
+    }
+
+    fn encode_into_write_buf(&mut self, packet: &Packet) -> Result<()> {
+        let (id_bytes, id_len) = encode_varint(packet.id);
+        let body_len = id_len + packet.data.len();
+        let start = self.write_buf.len();
+
+        match self.threshold {
+            Some(threshold) if body_len >= threshold => {
+                // Level 3: much cheaper than the default (6) for a few percent more bytes;
+                // this runs for every compressed packet of every player.
+                let comp = self
+                    .compress
+                    .get_or_insert_with(|| Compress::new(Compression::new(3), true));
+                compress_two_slices(comp, &id_bytes[..id_len], &packet.data, &mut self.scratch)?;
+                let (dl_bytes, dl_len) = encode_varint(body_len as i32);
+                let inner_len = dl_len + self.scratch.len();
+                if inner_len > MAX_FRAME {
+                    self.shrink_scratch();
+                    bail!("packet 0x{:02X} too large ({inner_len} bytes)", packet.id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(inner_len as i32);
+                self.write_buf.reserve(fl_len + inner_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.extend_from_slice(&dl_bytes[..dl_len]);
+                self.write_buf.extend_from_slice(&self.scratch);
+                self.shrink_scratch();
+            }
+            Some(_) => {
+                let inner_len = 1 + body_len;
+                if inner_len > MAX_FRAME {
+                    bail!("packet 0x{:02X} too large ({inner_len} bytes)", packet.id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(inner_len as i32);
+                self.write_buf.reserve(fl_len + inner_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.push(0);
+                self.write_buf.extend_from_slice(&id_bytes[..id_len]);
+                self.write_buf.extend_from_slice(&packet.data);
+            }
+            None => {
+                if body_len > MAX_FRAME {
+                    bail!("packet 0x{:02X} too large ({body_len} bytes)", packet.id);
+                }
+                let (fl_bytes, fl_len) = encode_varint(body_len as i32);
+                self.write_buf.reserve(fl_len + body_len);
+                self.write_buf.extend_from_slice(&fl_bytes[..fl_len]);
+                self.write_buf.extend_from_slice(&id_bytes[..id_len]);
+                self.write_buf.extend_from_slice(&packet.data);
+            }
+        }
+        if let Some(c) = &mut self.cipher {
+            c.encrypt(&mut self.write_buf[start..]);
+        }
+        Ok(())
     }
 }
 
@@ -482,6 +1038,12 @@ impl Conn {
                 inner: w,
                 cipher: None,
                 threshold: None,
+                write_buf: Vec::new(),
+                write_pos: 0,
+                backpressured: false,
+                scratch: Vec::new(),
+                compress: None,
+                decompress: None,
             },
         }
     }
@@ -517,6 +1079,9 @@ impl Conn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::write_varint;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
     use tokio::net::TcpListener;
 
     /// Reference byte-at-a-time CFB8 implementation for bit-exactness verification.
@@ -834,5 +1399,346 @@ mod tests {
             let z = i32::from_be_bytes(prefix[4..8].try_into().unwrap());
             assert_eq!((x, z), (-42, 1337));
         }
+    }
+
+    /// Reference pre-optimization encoder (original `PacketWriter::encode` logic)
+    /// used to verify exact byte-for-byte wire compatibility.
+    fn ref_encode_frame(packet: &Packet, threshold: Option<usize>) -> Vec<u8> {
+        let mut body = Vec::with_capacity(packet.data.len() + 5);
+        write_varint(&mut body, packet.id);
+        body.extend_from_slice(&packet.data);
+
+        let inner = match threshold {
+            Some(threshold) if body.len() >= threshold => {
+                let mut out = Vec::with_capacity(body.len() / 2 + 8);
+                write_varint(&mut out, body.len() as i32);
+                let mut enc = ZlibEncoder::new(out, Compression::new(3));
+                enc.write_all(&body).unwrap();
+                enc.finish().unwrap()
+            }
+            Some(_) => {
+                let mut out = Vec::with_capacity(body.len() + 1);
+                out.push(0);
+                out.extend_from_slice(&body);
+                out
+            }
+            None => body,
+        };
+        let mut frame = Vec::with_capacity(inner.len() + 3);
+        write_varint(&mut frame, inner.len() as i32);
+        frame.extend_from_slice(&inner);
+        frame
+    }
+
+    fn corpus_packets() -> Vec<Packet> {
+        let mut pseudo_random = Vec::with_capacity(1024);
+        let mut state: u32 = 0xDEAD_BEEF;
+        for _ in 0..1024 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pseudo_random.push((state >> 24) as u8);
+        }
+        let mut chunk_like = Vec::with_capacity(24 * 1024);
+        chunk_like.extend_from_slice(&(-17i32).to_be_bytes());
+        chunk_like.extend_from_slice(&42i32.to_be_bytes());
+        for i in 8..24 * 1024 {
+            chunk_like.push(((i / 11) ^ (i % 13)) as u8);
+        }
+        vec![
+            Packet::new(0x00, vec![]),
+            Packet::new(0x12, vec![1, 2, 3]),
+            Packet::new(0x2E, vec![0x42; 254]), // body_len = 255 (< 256)
+            Packet::new(0x2E, vec![0x43; 255]), // body_len = 256 (== 256, compressed!)
+            Packet::new(0x7F, vec![0x11; 64]),
+            Packet::new(0x80, vec![0x22; 253]), // 2-byte id -> body_len = 255 (< 256)
+            Packet::new(0x80, vec![0x23; 254]), // 2-byte id -> body_len = 256 (== 256)
+            Packet::new(0x3FFF, vec![0x77; 12]),
+            Packet::new(0x27, chunk_like),
+            Packet::new(0x55, pseudo_random),
+        ]
+    }
+
+    #[tokio::test]
+    async fn encode_and_queue_byte_identical_to_reference_plain_and_encrypted() {
+        let corpus = corpus_packets();
+        let key: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ];
+
+        for &threshold in &[-1i32, 0, 64, 256] {
+            for &encrypted in &[false, true] {
+                let thresh_opt = (threshold >= 0).then_some(threshold as usize);
+                let mut expected_wire = Vec::new();
+                for pkt in &corpus {
+                    expected_wire.extend_from_slice(&ref_encode_frame(pkt, thresh_opt));
+                }
+                if encrypted {
+                    RefCfb8::new(&key, key).encrypt(&mut expected_wire);
+                }
+
+                // Test both immediate `write` and coalesced `queue` + `flush`.
+                for &batched in &[false, true] {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let (a, b) = tokio::join!(TcpStream::connect(addr), listener.accept());
+                    let mut sender = Conn::new(a.unwrap());
+                    let mut raw_rx = b.unwrap().0;
+                    sender.set_compression(threshold);
+                    if encrypted {
+                        sender.enable_encryption(&key);
+                    }
+
+                    let expected_len = expected_wire.len();
+                    let read_task = tokio::spawn(async move {
+                        let mut got = vec![0u8; expected_len];
+                        raw_rx.read_exact(&mut got).await.unwrap();
+                        got
+                    });
+
+                    for pkt in &corpus {
+                        if batched {
+                            sender.writer.queue(pkt).await.unwrap();
+                        } else {
+                            sender.writer.write(pkt).await.unwrap();
+                        }
+                    }
+                    if batched {
+                        sender.writer.flush().await.unwrap();
+                    }
+
+                    let got = read_task.await.unwrap();
+                    assert_eq!(
+                        got, expected_wire,
+                        "wire bytes diverged for threshold={threshold}, encrypted={encrypted}, batched={batched}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_raw_byte_identical_across_threshold_combinations_and_encryption() {
+        let corpus = corpus_packets();
+        let key_in = [0x33u8; 16];
+        let key_out = [0x77u8; 16];
+        let combos = [
+            (-1, -1),
+            (256, 256),
+            (64, 256),
+            (256, 64),
+            (-1, 256),
+            (256, -1),
+        ];
+
+        for &(src_thresh, dst_thresh) in &combos {
+            for &encrypted in &[false, true] {
+                let dst_opt = (dst_thresh >= 0).then_some(dst_thresh as usize);
+                let mut expected_wire = Vec::new();
+                for pkt in &corpus {
+                    expected_wire.extend_from_slice(&ref_encode_frame(pkt, dst_opt));
+                }
+                if encrypted {
+                    RefCfb8::new(&key_out, key_out).encrypt(&mut expected_wire);
+                }
+
+                let (mut sender, mut proxy_in) = tcp_pair().await;
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (out_sock, rx_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+                let mut proxy_out = Conn::new(out_sock.unwrap());
+                let mut raw_rx = rx_res.unwrap().0;
+
+                sender.set_compression(src_thresh);
+                proxy_in.set_compression(src_thresh);
+                proxy_out.set_compression(dst_thresh);
+                if encrypted {
+                    sender.enable_encryption(&key_in);
+                    proxy_in.enable_encryption(&key_in);
+                    proxy_out.enable_encryption(&key_out);
+                }
+
+                let expected_len = expected_wire.len();
+                let rx_task = tokio::spawn(async move {
+                    let mut got = vec![0u8; expected_len];
+                    raw_rx.read_exact(&mut got).await.unwrap();
+                    got
+                });
+
+                let corpus_clone = corpus.clone();
+                let tx_task = tokio::spawn(async move {
+                    for pkt in &corpus_clone {
+                        sender.writer.queue(pkt).await.unwrap();
+                    }
+                    sender.writer.flush().await.unwrap();
+                });
+
+                for _ in 0..corpus.len() {
+                    let raw = proxy_in.reader.read_raw().await.unwrap().unwrap();
+                    proxy_out.writer.queue_raw(raw).await.unwrap();
+                }
+                proxy_out.writer.flush().await.unwrap();
+
+                tx_task.await.unwrap();
+                let got = rx_task.await.unwrap();
+                assert_eq!(
+                    got, expected_wire,
+                    "forwarded wire bytes diverged for src={src_thresh}, dst={dst_thresh}, enc={encrypted}"
+                );
+                // Verify retained scratch/write buffers stay bounded after a 24 KiB chunk.
+                assert!(proxy_out.writer.write_buf.capacity() <= MAX_RETAINED_BUF);
+                assert!(proxy_out.writer.scratch.capacity() <= MAX_RETAINED_BUF);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_packet_decode_with_peek_and_malformed_inputs() {
+        // 1. Valid compressed packets: tiny (threshold=0) and large (peek <= 16 inline and > 16 fallback).
+        let (mut sender, mut reader_conn) = tcp_pair().await;
+        sender.set_compression(0);
+        reader_conn.set_compression(0);
+
+        let tiny = Packet::new(0x05, vec![0xAA, 0xBB, 0xCC]);
+        let large_payload: Vec<u8> = (0..512).map(|i| (i & 0xFF) as u8).collect();
+        let large = Packet::new(0x28, large_payload.clone());
+
+        sender.send(&tiny).await.unwrap();
+        sender.send(&large).await.unwrap();
+
+        let mut dec = Decompress::new(true);
+        let mut scratch = Vec::new();
+
+        let raw_tiny = reader_conn.reader.read_raw().await.unwrap().unwrap();
+        assert!(raw_tiny.is_zlib());
+        assert!(raw_tiny.uncompressed_payload().is_none());
+        assert_eq!(raw_tiny.peek_payload::<3>().unwrap(), [0xAA, 0xBB, 0xCC]);
+        assert!(raw_tiny.peek_payload::<4>().is_err());
+        let decoded_tiny = raw_tiny
+            .decode_with_scratch(&mut dec, &mut scratch)
+            .unwrap();
+        assert_eq!((decoded_tiny.id, decoded_tiny.data), (tiny.id, tiny.data));
+
+        let raw_large = reader_conn.reader.read_raw().await.unwrap().unwrap();
+        assert_eq!(raw_large.peek_payload::<16>().unwrap(), large_payload[..16]);
+        assert_eq!(raw_large.peek_payload::<24>().unwrap(), large_payload[..24]);
+        let decoded_large = raw_large
+            .decode_with_scratch(&mut dec, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            (decoded_large.id, decoded_large.data),
+            (large.id, large.data)
+        );
+
+        // 2. Malformed zlib stream and uncompressed-length mismatch must error cleanly without panic.
+        let (mut bad_tx, mut bad_rx) = tcp_pair().await;
+        bad_rx.set_compression(0);
+        // Craft a frame claiming data_len=100 but containing valid zlib for only 10 bytes.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&[0x01, 1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
+        let zbytes = enc.finish().unwrap();
+        let mut inner = Vec::new();
+        write_varint(&mut inner, 100);
+        inner.extend_from_slice(&zbytes);
+        let mut wire = Vec::new();
+        write_varint(&mut wire, inner.len() as i32);
+        wire.extend_from_slice(&inner);
+        bad_tx.writer.write_raw_test_bytes(&wire).await;
+
+        let raw_mismatch = bad_rx.reader.read_raw().await.unwrap().unwrap();
+        assert!(raw_mismatch.decode().is_err());
+        assert!(raw_mismatch.decode_with(&mut dec).is_err());
+
+        // Craft a frame claiming data_len=4 (smaller than actual 10-byte zlib stream: zip-bomb guard).
+        let mut inner2 = Vec::new();
+        write_varint(&mut inner2, 4);
+        inner2.extend_from_slice(&zbytes);
+        let mut wire2 = Vec::new();
+        write_varint(&mut wire2, inner2.len() as i32);
+        wire2.extend_from_slice(&inner2);
+        bad_tx.writer.write_raw_test_bytes(&wire2).await;
+
+        let raw_bomb = bad_rx.reader.read_raw().await.unwrap().unwrap();
+        assert!(raw_bomb.decode().is_err());
+        assert!(raw_bomb.decode_with(&mut dec).is_err());
+    }
+
+    #[tokio::test]
+    async fn queue_bounded_enforces_limit_and_drains_when_peer_reads() {
+        let (mut sender, receiver) = tcp_pair().await;
+        let max_bytes = 32 * 1024;
+        let pkt = Packet::new(0x55, vec![0xAB; 4096]);
+
+        // Fill kernel send buffer + userspace bounded buffer without reading on receiver.
+        let mut hit_exceeded = false;
+        for _ in 0..512 {
+            match sender.writer.queue_bounded(&pkt, max_bytes) {
+                Ok(()) => assert!(sender.writer.buffered_bytes() <= max_bytes),
+                Err(NonBlockingWriteErr::BufferExceeded { queued, limit }) => {
+                    assert!(queued > limit);
+                    assert_eq!(limit, max_bytes);
+                    assert_eq!(sender.writer.buffered_bytes(), 0);
+                    hit_exceeded = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert!(hit_exceeded, "expected BufferExceeded against stalled peer");
+
+        // Now verify transient backpressure drains cleanly via `flush_ready` once peer reads.
+        let (mut tx, mut rx) = tcp_pair().await;
+        let mut queued_count = 0usize;
+        for _ in 0..512 {
+            tx.writer.queue_bounded(&pkt, 256 * 1024).unwrap();
+            queued_count += 1;
+            if tx.writer.has_pending() {
+                break;
+            }
+        }
+        assert!(tx.writer.has_pending(), "expected WouldBlock backpressure");
+
+        let rx_task = tokio::spawn(async move {
+            for _ in 0..queued_count {
+                let got = rx.read().await.unwrap();
+                assert_eq!(got.id, 0x55);
+                assert_eq!(got.data.len(), 4096);
+            }
+        });
+
+        while tx.writer.has_pending() {
+            tx.writer.flush_ready().await.unwrap();
+        }
+        rx_task.await.unwrap();
+        assert!(!tx.writer.has_pending());
+        assert!(!tx.writer.is_backpressured());
+        assert!(tx.writer.write_buf.capacity() <= MAX_RETAINED_BUF);
+        drop(receiver);
+
+        // Coalesced small `queue_raw_bounded` frames (< WRITE_FLUSH_THRESHOLD) must also count
+        // toward `max_bytes` and trip `BufferExceeded` once the stalled socket fills.
+        let (mut src_tx, mut proxy_in) = tcp_pair().await;
+        let (mut proxy_out, _stalled_rx) = tcp_pair().await;
+        let small_pkt = Packet::new(0x10, vec![0xCD; 2048]);
+        let small_limit = 8 * 1024;
+        let mut raw_exceeded = false;
+        for _ in 0..1024 {
+            src_tx.send(&small_pkt).await.unwrap();
+            let raw = proxy_in.reader.read_raw().await.unwrap().unwrap();
+            match proxy_out.writer.queue_raw_bounded(raw, small_limit) {
+                Ok(()) => assert!(proxy_out.writer.buffered_bytes() <= small_limit),
+                Err(NonBlockingWriteErr::BufferExceeded { queued, limit }) => {
+                    assert!(queued > limit);
+                    assert_eq!(limit, small_limit);
+                    assert_eq!(proxy_out.writer.buffered_bytes(), 0);
+                    raw_exceeded = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert!(
+            raw_exceeded,
+            "coalesced queue_raw_bounded frames must enforce max_bytes against a stalled peer"
+        );
     }
 }

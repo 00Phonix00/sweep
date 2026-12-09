@@ -40,3 +40,7 @@ wat = "1.264.0"
 [[bench]]
 name = "codec_packets"
 harness = false
+
+[[bench]]
+name = "hot_path"
+harness = false

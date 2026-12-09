@@ -334,3 +334,14 @@ Configures Sweep's integrated, lightweight proxy-level anti-cheat (see [Anti-Che
 | `max_reach` | `3.4` | Maximum allowed eye-to-hitbox melee attack reach in blocks. |
 | `killaura` | `true` | Drop and flag multi-target aura (`>= 3` distinct entities attacked within `100ms`) and back-attacks clearly behind the player's look direction. |
 | `hitboxes` | `true` | Drop and flag melee attacks whose look ray misses the target entity's generously expanded hitbox across recent positions. |
+
+## `[vanish]`
+
+Integrated proxy-level `/vanish` (see [Vanish](./vanish.md)). When nobody is vanished, packet filtering has zero cost.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `enabled` | `true` | Enable or disable `/vanish` and vanish filtering. |
+| `auto_vanish_permission` | `"sweep.vanish.auto"` | Permission that automatically vanishes players on join (`""` disables). |
+| `actionbar` | `"&7You are vanished"` | Action bar reminder sent every 2 seconds while vanished (`""` disables). |
+| `storage_file` | `"vanish.json"` | JSON file relative to `sweep.toml` storing persisted vanished UUIDs (`""` disables disk persistence). |

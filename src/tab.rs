@@ -462,6 +462,32 @@ impl View {
         self.backend_tab.contains(&uuid) || self.global_tab.contains_key(&uuid)
     }
 
+    /// Whether this client has `uuid` in its backend-owned tab list.
+    pub fn has_backend_tab(&self, uuid: Uuid) -> bool {
+        self.backend_tab.contains(&uuid)
+    }
+
+    /// Records that `uuid` was re-added to the backend-owned tab list (e.g. on unvanish).
+    pub fn note_backend_tab_added(&mut self, uuid: Uuid) {
+        self.backend_tab.insert(uuid);
+    }
+
+    /// Hides `uuid` from this client's tab list and proxy nametag teams (e.g. when the player
+    /// vanishes). Emits `player_info_remove` if the client knew `uuid`, plus a team removal
+    /// packet if a proxy nametag team was active for `uuid`.
+    pub fn hide_player_tab(&mut self, uuid: Uuid) -> Vec<Packet> {
+        let mut out = Vec::new();
+        let was_backend = self.backend_tab.remove(&uuid);
+        let was_global = self.global_tab.remove(&uuid).is_some();
+        if was_backend || was_global {
+            out.push(player_info_remove_packet(&self.ids, &[uuid]));
+        }
+        if let Some(old) = self.teams.remove(&uuid) {
+            out.push(teams::remove_packet(&self.ids, &old.team_name));
+        }
+        out
+    }
+
     /// Shows, updates (`Some`) or removes (`None`) boss bar `key` (unique per plugin+id; the
     /// implementation picks a stable random UUID per key). Sends only what changed (text,
     /// progress, style/color use the boss bar update actions).
@@ -930,7 +956,7 @@ fn header_footer_packet(protocol: i32, ids: &Ids, header: &Text, footer: &Text) 
     w.packet(ids.play_cb_header_footer)
 }
 
-fn player_info_remove_packet(ids: &Ids, uuids: &[Uuid]) -> Packet {
+pub(crate) fn player_info_remove_packet(ids: &Ids, uuids: &[Uuid]) -> Packet {
     let mut w = Writer::new();
     w.varint(uuids.len() as i32);
     for u in uuids {
@@ -939,7 +965,7 @@ fn player_info_remove_packet(ids: &Ids, uuids: &[Uuid]) -> Packet {
     w.packet(ids.play_cb_player_info_remove)
 }
 
-fn player_info_add_packet(protocol: i32, ids: &Ids, entries: &[&Entry]) -> Packet {
+pub(crate) fn player_info_add_packet(protocol: i32, ids: &Ids, entries: &[&Entry]) -> Packet {
     let has_order = protocol >= p::V1_21_2;
     let actions = ACT_ADD_PLAYER
         | ACT_GAME_MODE

@@ -7,6 +7,7 @@
 - [Integrated Limbo](./limbo.md)
 - [Bedrock (Geyser + Floodgate)](./bedrock.md)
 - [Anti-Cheat](./anticheat.md)
+- [Vanish](./vanish.md)
 - [Commands](./commands.md)
 - [Permissions](./permissions.md)
 - [Plugins](./plugins.md)

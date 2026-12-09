@@ -44,6 +44,9 @@ pub struct Player {
     /// Bedrock metadata from Floodgate, or `None` for Java players (added in 1.7).
     #[serde(default)]
     pub bedrock: Option<BedrockInfo>,
+    /// Whether the player is currently vanished via Sweep's `/vanish` (added in 1.10).
+    #[serde(default)]
+    pub vanished: bool,
 }
 
 /// Status of a backend server configured in Sweep.
@@ -93,6 +96,7 @@ pub enum EventKind {
     ServerStatus,
     PlayerCommand,
     AnticheatFlag,
+    Vanish,
 }
 
 impl EventKind {
@@ -120,6 +124,7 @@ impl EventKind {
             EventKind::ServerStatus => "server_status",
             EventKind::PlayerCommand => "player_command",
             EventKind::AnticheatFlag => "anticheat_flag",
+            EventKind::Vanish => "vanish",
         }
     }
 }
@@ -468,6 +473,11 @@ pub enum Event {
         vl: u32,
         detail: String,
         server: String,
+    },
+    /// Fired when a player's vanish state changes (added in 1.10).
+    Vanish {
+        player: Player,
+        vanished: bool,
     },
 }
 

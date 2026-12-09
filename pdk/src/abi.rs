@@ -10,7 +10,7 @@ use serde_json::Value;
 pub const ABI_VERSION: u32 = 1;
 
 /// Plugin API version implemented by this PDK.
-pub const API_VERSION: &str = "1.9";
+pub const API_VERSION: &str = "1.10";
 
 /// Errors returned by `sweep-pdk` host calls and serialization helpers.
 #[derive(Debug)]

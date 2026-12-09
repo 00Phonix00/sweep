@@ -113,6 +113,9 @@ pub struct Config {
     /// Integrated proxy-level anti-cheat.
     #[serde(default)]
     pub anticheat: AntiCheatConfig,
+    /// Integrated proxy-level `/vanish`.
+    #[serde(default)]
+    pub vanish: crate::vanish::VanishConfig,
     /// The favicon as a data URL, read from `favicon` when loading.
     #[serde(skip)]
     pub favicon_data: Option<String>,
@@ -327,6 +330,13 @@ multi_interact = true
 # vl_setback = 2
 # punish_vl = 20
 # weight = 1.0
+
+# Integrated proxy-level /vanish (hides vanished players from viewers lacking sweep.vanish.see).
+[vanish]
+enabled = true
+auto_vanish_permission = "sweep.vanish.auto"
+actionbar = "&7You are vanished"
+storage_file = "vanish.json"
 "#
     )
 }

@@ -12,8 +12,8 @@ For TypeScript (via [AssemblyScript](https://www.assemblyscript.org/)), there is
 plugin kit, `@sweep/pdk` (in `pdk-ts/`), providing typed events, responses, and host
 helpers for this ABI.
 
-This page is the contract between Sweep and plugins (ABI version **1**, API **1.9**).
-All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6**, **1.7**, **1.8** or **1.9** are optional; existing ABI 1 plugins keep working unchanged.
+This page is the contract between Sweep and plugins (ABI version **1**, API **1.10**).
+All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6**, **1.7**, **1.8**, **1.9** or **1.10** are optional; existing ABI 1 plugins keep working unchanged.
 
 ## Conventions
 
@@ -58,7 +58,7 @@ All features marked **added in 1.1**, **1.2**, **1.3**, **1.4**, **1.5**, **1.6*
   1.8)* is an optional array of alternate command names routed to the same canonical
   `command` name in `command` and `tab_complete` events. Names and aliases must not clash
   with Sweep's own commands (`server`, `send`, `glist`, `alert`, `kick`, `reload`, `perm`,
-  `plugin`, `restart`) or another plugin's; a clashing command or alias is skipped with a
+  `plugin`, `restart`, `ac`, `anticheat`, `vanish`, `v`) or another plugin's; a clashing command or alias is skipped with a
   warning.
 - `channels` *(added in 1.1)*: optional array of Minecraft plugin-message channel names
   matching `[a-z0-9_.-]+:[a-z0-9_/.-]+` (for example `["myplugin:main"]`). Sweep
@@ -97,7 +97,7 @@ Wherever a player appears it is this object:
 { "uuid": "069a79f4-44e9-4726-a5be-fca90e38aaf5", "name": "Notch", "ip": "203.0.113.7",
   "server": "lobby", "protocol": 774,
   "ping": 23, "group": "admin", "prefix": "&c[Admin] ", "suffix": null, "weight": 100,
-  "bedrock": null }
+  "bedrock": null, "vanished": false }
 ```
 
 `server` is `null` while the player is still joining.
@@ -123,6 +123,10 @@ Wherever a player appears it is this object:
   (`xuid` Xbox XUID string, `gamertag` raw Bedrock gamertag, `version` Bedrock client version,
   `device_os` / `ui_profile` / `input_mode` Floodgate integer codes, `language` locale
   string, `linked` whether the player is linked to a Java account).
+
+*Added in 1.10:*
+
+- `vanished`: boolean indicating whether the player is currently vanished via Sweep's integrated `/vanish`.
 
 ## Events (`sweep_event` input)
 
@@ -153,6 +157,7 @@ file names and the **first** one that sets a field wins.
 | `server_status` *(added in 1.8)* | `server`, `online` (boolean), `players` (number) | none |
 | `player_command` *(added in 1.8)* | `player`, `command` (lowercased, without leading `/`), `args` (array of strings) | `{"cancel": true}` or `{"cancel": "message"}` stops forwarding the command to the backend. |
 | `anticheat_flag` *(added in 1.9)* | `player`, `check` (string), `vl` (number, per-check VL), `detail` (string), `server` (string) | `{"cancel": true}` suppresses the staff alert, punishment, and action for this flag. |
+| `vanish` *(added in 1.10)* | `player`, `vanished` (boolean) | none |
 
 Notes on events:
 
@@ -194,6 +199,8 @@ Notes on events:
   non-exempt player. Returning `{"cancel": true}` suppresses alerts, logging, setbacks,
   and punishments for that flag (useful when a plugin implements custom movement abilities
   or minigame mechanics). See [Anticheat](#anticheat-added-in-19).
+- `vanish` *(added in 1.10)* fires whenever a player's vanish state changes via `/vanish`,
+  the console, or the `vanish` host operation. See [Vanish](#vanish-added-in-110).
 - `npc_click` *(added in 1.6)* is sent only to the plugin that owns the NPC, provided it
   lists `"npc_click"` in `events`. Right clicks fire once per click (main hand only), and
   clicks on proxy NPCs are never forwarded to the backend.
@@ -204,7 +211,7 @@ Every request has an `"op"` field.
 
 | Request | Result |
 | --- | --- |
-| `{"op": "players"}` | array of players |
+| `{"op": "players"}` (optional `"include_vanished": false` *(added in 1.10)*) | array of players (each includes `"vanished": bool`; pass `"include_vanished": false` to omit vanished players) |
 | `{"op": "player", "name": "Notch"}` (name or UUID) | a player or `null` |
 | `{"op": "servers"}` | `[{"name": "lobby", "address": "127.0.0.1:30066", "online": true, "players": 3}]` (`online` is `null` before the first ping; `players` counts players on it through Sweep). While limbo is active, an extra entry is included with `"address": ""`, `"online": true`, `"players": N`, and `"limbo": true` *(added in 1.7)*. |
 | `{"op": "message", "player": "Notch", "text": "&aHi"}` or `"component": {...}` *(added in 1.8)* (`"player": "*"` for everyone; optional `"server"` and `"permission"` filters with `"*"` *(added in 1.5)*) | `{"ok": true}` for a single player (`false` if not online), or `{"ok": true, "sent": N}` for `"*"` *(added in 1.5)*. See [Chat](#chat-added-in-15) and [Rich text](#rich-text-added-in-18). |
@@ -248,6 +255,8 @@ Every request has an `"op"` field.
 | `{"op": "anticheat_info", "player": "Notch"}` *(added in 1.9)* | `{"total": 7, "checks": {"speed": 4, "fly": 3}, "exempt": false}` or `null` if the player is offline. See [Anticheat](#anticheat-added-in-19). |
 | `{"op": "anticheat_exempt", "player": "Notch", "seconds": 30, "check": "fly"}` *(added in 1.9)* | `{"ok": true}` (`false` if offline). `seconds` omitted or `0` clears the exemption; `check` omitted applies to all checks. |
 | `{"op": "anticheat_reset", "player": "Notch", "check": "speed"}` *(added in 1.9)* | `{"ok": true}` (`false` if offline). `check` is optional; omit to reset all checks. |
+| `{"op": "vanish", "player": "Notch", "vanished": true}` *(added in 1.10)* | `{"ok": true}` (`false` if offline). Sets the player's vanish state across the proxy. See [Vanish](#vanish-added-in-110). |
+| `{"op": "is_vanished", "player": "Notch"}` *(added in 1.10)* | `true` / `false`. Queries whether the player (name or UUID) is vanished. |
 | `{"op": "console", "command": "..."}` *(added in 1.1)* | `{"queued": true}` (queues the Sweep console command to run asynchronously on the proxy without blocking the calling plugin runtime). Requires `"console": true` in the manifest; otherwise returns `{"error": "..."}`. |
 
 Wherever an operation takes `"player"`, a name (case-insensitive) or a UUID works.
@@ -732,6 +741,22 @@ Plugins can integrate with Sweep's proxy-level anti-cheat by subscribing to `"an
 - **`anticheat_info`:** `{"op": "anticheat_info", "player": "Notch"}` returns `{"total": <u32>, "checks": {"<check>": <vl>, ...}, "exempt": <bool>}` (or `null` when the player is offline). `exempt` is `true` when the player holds `anticheat.bypass_permission` or has any active temporary exemption.
 - **`anticheat_exempt`:** `{"op": "anticheat_exempt", "player": "Notch", "seconds": 30, "check": "fly"}` grants a temporary in-memory exemption for `seconds` (omit `seconds` or pass `0` to clear it; omit `check` to cover all checks). Unknown check names return `{"error": "..."}`.
 - **`anticheat_reset`:** `{"op": "anticheat_reset", "player": "Notch"}` (or with optional `"check": "speed"`) resets the player's violation levels and punishment crossing state.
+
+## Vanish *(added in 1.10)*
+
+Plugins can inspect and toggle Sweep's proxy-level `/vanish` state:
+
+- **`vanished` field on player objects:** Every `player` JSON object includes `"vanished": true | false`. `{"op": "players"}` returns all online players so plugins can check `player.vanished` directly (or pass `"include_vanished": false` to omit vanished players). Public counts returned by `proxy` (`online`) and `servers` (`players`) exclude vanished players automatically.
+- **`vanish` event:** Fired whenever a player's vanish state changes:
+  ```json
+  {
+    "event": "vanish",
+    "player": { "...": "...", "vanished": true },
+    "vanished": true
+  }
+  ```
+- **`vanish` op:** `{"op": "vanish", "player": "Notch", "vanished": true}` sets an online player's vanish state (updating viewers' tab lists, entities, HUD counts, and `vanish.json` persistence) and returns `{"ok": true}` (or `{"ok": false}` if the player is offline).
+- **`is_vanished` op:** `{"op": "is_vanished", "player": "Notch"}` (name or UUID) returns `true` or `false`.
 
 ## Limits
 

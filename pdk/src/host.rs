@@ -1046,6 +1046,38 @@ pub fn anticheat_reset(player: &str, check: Option<&str>) -> Result<bool, Error>
     parse_ok(host_call(&anticheat_reset_request(player, check))?)
 }
 
+// ---------------------------------------------------------------- added in 1.10
+
+fn vanish_request(player: &str, vanished: bool) -> Value {
+    json!({
+        "op": "vanish",
+        "player": player,
+        "vanished": vanished,
+    })
+}
+
+fn is_vanished_request(player: &str) -> Value {
+    json!({
+        "op": "is_vanished",
+        "player": player,
+    })
+}
+
+/// Sets whether `player` (name or UUID) is vanished (added in 1.10).
+///
+/// Returns `Ok(true)` if the player is online and the state was applied, `Ok(false)` if offline.
+pub fn vanish(player: &str, vanished: bool) -> Result<bool, Error> {
+    parse_ok(host_call(&vanish_request(player, vanished))?)
+}
+
+/// Queries whether `player` (name or UUID) is currently vanished (added in 1.10).
+pub fn is_vanished(player: &str) -> Result<bool, Error> {
+    let val = host_call(&is_vanished_request(player))?;
+    check_host_error(&val)?;
+    val.as_bool()
+        .ok_or(Error::UnexpectedResponse("boolean vanish result"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,6 +1513,33 @@ mod tests {
                 "op": "anticheat_reset",
                 "player": "Notch",
                 "check": "speed"
+            })
+        );
+    }
+
+    #[test]
+    fn v1_10_vanish_requests_match_abi_shape() {
+        assert_eq!(
+            vanish_request("Notch", true),
+            json!({
+                "op": "vanish",
+                "player": "Notch",
+                "vanished": true
+            })
+        );
+        assert_eq!(
+            vanish_request("Notch", false),
+            json!({
+                "op": "vanish",
+                "player": "Notch",
+                "vanished": false
+            })
+        );
+        assert_eq!(
+            is_vanished_request("Notch"),
+            json!({
+                "op": "is_vanished",
+                "player": "Notch"
             })
         );
     }

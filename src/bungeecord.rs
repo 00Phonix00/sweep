@@ -58,6 +58,11 @@ pub trait Network {
     /// All currently online players.
     fn players(&self) -> Vec<PlayerInfo>;
 
+    /// Publicly visible online players (excludes vanished players).
+    fn visible_players(&self) -> Vec<PlayerInfo> {
+        self.players()
+    }
+
     /// All registered backend servers.
     fn servers(&self) -> Vec<ServerInfo>;
 
@@ -66,9 +71,22 @@ pub trait Network {
         self.players().len()
     }
 
+    /// Publicly visible online player count across the proxy (excludes vanished players).
+    fn visible_total_player_count(&self) -> usize {
+        self.visible_players().len()
+    }
+
     /// Number of online players on `server` (case-insensitive).
     fn server_player_count(&self, server: &str) -> usize {
         self.players()
+            .into_iter()
+            .filter(|p| p.server.eq_ignore_ascii_case(server))
+            .count()
+    }
+
+    /// Publicly visible online player count on `server` (case-insensitive, excludes vanished).
+    fn visible_server_player_count(&self, server: &str) -> usize {
+        self.visible_players()
             .into_iter()
             .filter(|p| p.server.eq_ignore_ascii_case(server))
             .count()
@@ -442,7 +460,7 @@ pub fn handle(request: Request, sender: &SenderInfo, net: &dyn Network) -> Vec<A
 
 fn handle_player_count(server: &str, net: &dyn Network) -> Vec<Action> {
     if server == "ALL" {
-        let count = i32::try_from(net.total_player_count()).unwrap_or(i32::MAX);
+        let count = i32::try_from(net.visible_total_player_count()).unwrap_or(i32::MAX);
         return reply(|buf| {
             write_utf(buf, "PlayerCount")?;
             write_utf(buf, "ALL")?;
@@ -453,7 +471,7 @@ fn handle_player_count(server: &str, net: &dyn Network) -> Vec<Action> {
     let Some(info) = net.server(server) else {
         return Vec::new();
     };
-    let count = i32::try_from(net.server_player_count(&info.name)).unwrap_or(i32::MAX);
+    let count = i32::try_from(net.visible_server_player_count(&info.name)).unwrap_or(i32::MAX);
     reply(|buf| {
         write_utf(buf, "PlayerCount")?;
         write_utf(buf, &info.name)?;
@@ -464,7 +482,7 @@ fn handle_player_count(server: &str, net: &dyn Network) -> Vec<Action> {
 
 fn handle_player_list(server: &str, net: &dyn Network) -> Vec<Action> {
     if server == "ALL" {
-        let names: Vec<String> = net.players().into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = net.visible_players().into_iter().map(|p| p.name).collect();
         return reply(|buf| {
             write_utf(buf, "PlayerList")?;
             write_utf(buf, "ALL")?;
@@ -476,7 +494,7 @@ fn handle_player_list(server: &str, net: &dyn Network) -> Vec<Action> {
         return Vec::new();
     };
     let names: Vec<String> = net
-        .players()
+        .visible_players()
         .into_iter()
         .filter(|p| p.server.eq_ignore_ascii_case(&info.name))
         .map(|p| p.name)

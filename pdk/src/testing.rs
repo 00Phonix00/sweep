@@ -568,6 +568,32 @@ impl MockHost {
             }
             "npc_list" => json!([]),
             "player_position" | "anticheat_info" => Value::Null,
+            "is_vanished" => {
+                let target = request.get("player").and_then(Value::as_str).unwrap_or("");
+                let vanished = self
+                    .players
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(target) || p.uuid == target)
+                    .is_some_and(|p| p.vanished);
+                Value::Bool(vanished)
+            }
+            "vanish" => {
+                let target = request.get("player").and_then(Value::as_str).unwrap_or("");
+                let vanished = request
+                    .get("vanished")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(p) = self
+                    .players
+                    .iter_mut()
+                    .find(|p| p.name.eq_ignore_ascii_case(target) || p.uuid == target)
+                {
+                    p.vanished = vanished;
+                    json!({ "ok": true })
+                } else {
+                    json!({ "ok": false })
+                }
+            }
             _ => json!({ "ok": true }),
         }
     }
@@ -601,6 +627,7 @@ pub fn test_player(name: impl Into<String>) -> Player {
         suffix: None,
         weight: 0,
         bedrock: None,
+        vanished: false,
     }
 }
 

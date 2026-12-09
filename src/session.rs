@@ -49,6 +49,7 @@ use crate::protocol::{Packet, Reader, Writer};
 use crate::proxy_protocol;
 use crate::seamless::{self as swap, EntityMap, LayoutTable, WorldTracker};
 use crate::tab;
+use crate::vanish;
 use crate::versions::{self, Ids, p};
 use crate::world::Leftovers;
 
@@ -116,6 +117,8 @@ pub struct Proxy {
     ac_logger: anticheat::AcLogger,
     ac_log_rx: Mutex<Option<mpsc::Receiver<(PathBuf, anticheat::AcLogEntry)>>>,
     perm_epoch: AtomicU64,
+    pub vanish: vanish::VanishStore,
+    last_vanish_actionbar: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Debug)]
@@ -361,6 +364,12 @@ pub enum Control {
         until: Option<Instant>,
         check: Option<String>,
     },
+    VanishChanged {
+        uuid: Uuid,
+        vanished: bool,
+        profile: vanish::VanishPlayerProfile,
+    },
+    VanishPlayerLeft(Uuid),
 }
 
 impl Proxy {
@@ -372,6 +381,25 @@ impl Proxy {
         let (ac_logger, ac_log_rx) =
             anticheat::AcLogger::new(anticheat::staff::AC_LOG_CHANNEL_CAPACITY);
         let (restarting_watch, _) = tokio::sync::watch::channel(false);
+        let vanish_path = if cfg.vanish.storage_file.trim().is_empty() {
+            None
+        } else {
+            let base = match config_path.as_deref().and_then(Path::parent) {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => {
+                    let p = Path::new(&cfg.plugins_dir);
+                    if p.is_absolute()
+                        && let Some(parent) = p.parent()
+                    {
+                        parent.to_path_buf()
+                    } else {
+                        PathBuf::from(".")
+                    }
+                }
+            };
+            Some(base.join(&cfg.vanish.storage_file))
+        };
+        let vanish = vanish::VanishStore::open(vanish_path);
         let proxy = Self {
             cfg: std::sync::RwLock::new(Arc::new(cfg)),
             config_path,
@@ -436,6 +464,8 @@ impl Proxy {
             ac_logger,
             ac_log_rx: Mutex::new(Some(ac_log_rx)),
             perm_epoch: AtomicU64::new(0),
+            vanish,
+            last_vanish_actionbar: Mutex::new(None),
         };
         proxy.limbo.load_from_dir(&proxy.limbo_dir());
         Ok(proxy)
@@ -1131,6 +1161,7 @@ impl Proxy {
                 timer_proxy.tick_timers(now);
                 timer_proxy.tick_hud(now);
                 timer_proxy.tick_global(now);
+                timer_proxy.tick_vanish_actionbar(now);
             }
         });
 
@@ -1304,6 +1335,18 @@ impl Proxy {
         self.players.lock().unwrap().len()
     }
 
+    pub fn visible_online(&self) -> usize {
+        if !self.vanish.has_online_vanished() {
+            return self.online();
+        }
+        self.players
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|&&u| !self.vanish.is_online_vanished(u))
+            .count()
+    }
+
     pub fn player_list(&self) -> Vec<(String, String)> {
         let mut list: Vec<(String, String)> = self
             .players
@@ -1316,6 +1359,22 @@ impl Proxy {
         list
     }
 
+    pub fn visible_player_list(&self) -> Vec<(String, String)> {
+        if !self.vanish.has_online_vanished() {
+            return self.player_list();
+        }
+        let mut list: Vec<(String, String)> = self
+            .players
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(u, _)| !self.vanish.is_online_vanished(**u))
+            .map(|(_, p)| (p.name.clone(), p.server.clone()))
+            .collect();
+        list.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        list
+    }
+
     pub fn server_players(&self, server: &str) -> usize {
         self.players
             .lock()
@@ -1323,6 +1382,289 @@ impl Proxy {
             .values()
             .filter(|p| p.server == server)
             .count()
+    }
+
+    pub fn visible_server_players(&self, server: &str) -> usize {
+        if !self.vanish.has_online_vanished() {
+            return self.server_players(server);
+        }
+        self.players
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(u, p)| p.server == server && !self.vanish.is_online_vanished(**u))
+            .count()
+    }
+
+    pub fn is_vanished(&self, uuid: Uuid) -> bool {
+        self.vanish.is_vanished(uuid)
+    }
+
+    pub fn on_vanish_player_join(&self, uuid: Uuid, name: &str) -> bool {
+        let cfg = self.cfg();
+        if !cfg.vanish.enabled {
+            return false;
+        }
+        let auto = !cfg.vanish.auto_vanish_permission.is_empty()
+            && self
+                .perms
+                .check(uuid, &cfg.vanish.auto_vanish_permission, None)
+                .or(false);
+        self.vanish.on_player_join(uuid, name, auto)
+    }
+
+    fn on_vanish_player_leave(&self, uuid: Uuid) {
+        if self.vanish.on_player_leave(uuid) {
+            let controls: Vec<mpsc::UnboundedSender<Control>> = self
+                .players
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(u, _)| **u != uuid)
+                .map(|(_, p)| p.control.clone())
+                .collect();
+            for tx in controls {
+                let _ = tx.send(Control::VanishPlayerLeft(uuid));
+            }
+        }
+    }
+
+    /// Sets vanish state for an online player `uuid`, notifying viewers, updating tab/HUD,
+    /// persisting `vanish.json`, and dispatching `Event::Vanish`. Returns `false` if offline.
+    pub fn set_vanish_online(
+        &self,
+        uuid: Uuid,
+        vanished: bool,
+        notify_player: bool,
+        from_plugin: bool,
+    ) -> bool {
+        let snap = {
+            let players = self.players.lock().unwrap();
+            let Some(p) = players.get(&uuid) else {
+                return false;
+            };
+            let pos = p
+                .position
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|t| (t.x, t.y, t.z, t.yaw, t.pitch));
+            let ping_raw = p.ping.load(Ordering::Relaxed);
+            let latency = if ping_raw == u32::MAX {
+                0
+            } else {
+                ping_raw.min(i32::MAX as u32) as i32
+            };
+            let profile = vanish::VanishPlayerProfile {
+                name: p.name.clone(),
+                properties: Arc::clone(&p.properties),
+                latency,
+                server: p.server.clone(),
+                pos,
+            };
+            let self_ctrl = p.control.clone();
+            let other_ctrls: Vec<mpsc::UnboundedSender<Control>> = players
+                .iter()
+                .filter(|(u, _)| **u != uuid)
+                .map(|(_, other)| other.control.clone())
+                .collect();
+            let ip = p.ip.clone();
+            let protocol = p.protocol;
+            let bedrock = p.bedrock.clone();
+            (
+                profile,
+                self_ctrl,
+                other_ctrls,
+                ip,
+                protocol,
+                ping_raw,
+                bedrock,
+            )
+        };
+        let (profile, self_ctrl, other_ctrls, ip, protocol, ping_raw, bedrock) = snap;
+        let changed = self
+            .vanish
+            .set_vanished(uuid, Some(&profile.name), vanished);
+        if !changed {
+            return true;
+        }
+        for tx in other_ctrls {
+            let _ = tx.send(Control::VanishChanged {
+                uuid,
+                vanished,
+                profile: profile.clone(),
+            });
+        }
+        if notify_player {
+            let msg = if vanished {
+                messages::legacy("&7You are now &cvanished")
+            } else {
+                messages::legacy("&7You are now &avisible")
+            };
+            let _ = self_ctrl.send(Control::Message(msg));
+        }
+        let ab_cfg = self.cfg().vanish.actionbar.clone();
+        if vanished && !ab_cfg.is_empty() {
+            let _ = self_ctrl.send(Control::ActionBar(messages::legacy(&ab_cfg)));
+        } else if !vanished && !ab_cfg.is_empty() {
+            let _ = self_ctrl.send(Control::ActionBar(Text::new()));
+        }
+        self.mark_global_dirty();
+        self.mark_hud_dirty();
+
+        let player_json = self.make_player_json(
+            uuid,
+            &profile.name,
+            &ip,
+            Some(&profile.server),
+            protocol,
+            ping_raw,
+            bedrock.as_ref(),
+        );
+        let ev = Event::Vanish {
+            player: player_json,
+            vanished,
+        };
+        if from_plugin {
+            if let Some(proxy_arc) = self.self_ref.get().and_then(Weak::upgrade)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    proxy_arc.plugins().dispatch(&ev, proxy_arc.as_ref());
+                });
+            }
+        } else {
+            self.plugins().dispatch(&ev, self);
+        }
+        true
+    }
+
+    /// Toggles (or sets) vanish for `target` (name or UUID). Returns `Ok((display_name, new_state, is_online))`.
+    pub fn toggle_vanish_target(
+        &self,
+        target: &str,
+        explicit: Option<bool>,
+        notify_player: bool,
+    ) -> std::result::Result<(String, bool, bool), String> {
+        let online = {
+            let players = self.players.lock().unwrap();
+            find_player_with_uuid(&players, target).map(|(u, p)| (u, p.name.clone()))
+        };
+        if let Some((uuid, name)) = online {
+            let next = explicit.unwrap_or_else(|| !self.is_vanished(uuid));
+            self.set_vanish_online(uuid, next, notify_player, false);
+            return Ok((name, next, true));
+        }
+        if let Ok(uuid) = Uuid::parse_str(target) {
+            let next = explicit.unwrap_or_else(|| !self.is_vanished(uuid));
+            self.vanish.set_vanished(uuid, None, next);
+            return Ok((uuid.to_string(), next, false));
+        }
+        Err(format!("{target} is not online"))
+    }
+
+    pub fn vanish_list_lines(&self) -> Vec<String> {
+        let online_vanished = self.vanish.online_list();
+        let persisted = self.vanish.persisted_uuids();
+        let online_set: HashSet<Uuid> = online_vanished.iter().map(|(u, _)| *u).collect();
+        let offline: Vec<Uuid> = persisted
+            .into_iter()
+            .filter(|u| !online_set.contains(u))
+            .collect();
+        if online_vanished.is_empty() && offline.is_empty() {
+            return vec!["no players are vanished".into()];
+        }
+        let server_by_uuid: HashMap<Uuid, String> = {
+            let players = self.players.lock().unwrap();
+            online_vanished
+                .iter()
+                .filter_map(|(u, _)| players.get(u).map(|p| (*u, p.server.clone())))
+                .collect()
+        };
+        let total = online_vanished.len() + offline.len();
+        let mut lines = vec![format!(
+            "{total} vanished player(s) ({} online)",
+            online_vanished.len()
+        )];
+        for (u, name) in online_vanished {
+            let srv = server_by_uuid
+                .get(&u)
+                .filter(|s| !s.is_empty())
+                .map(String::as_str)
+                .unwrap_or("(connecting)");
+            lines.push(format!("  {name} ({srv}) [online]"));
+        }
+        for u in offline {
+            lines.push(format!("  {u} [offline]"));
+        }
+        lines
+    }
+
+    pub fn tick_vanish_actionbar(&self, now: Instant) {
+        if !self.vanish.has_online_vanished() {
+            return;
+        }
+        let due = {
+            let last = *self.last_vanish_actionbar.lock().unwrap();
+            last.is_none_or(|t| now.saturating_duration_since(t) >= vanish::ACTIONBAR_INTERVAL)
+        };
+        if !due {
+            return;
+        }
+        *self.last_vanish_actionbar.lock().unwrap() = Some(now);
+        let cfg = self.cfg();
+        if !cfg.vanish.enabled || cfg.vanish.actionbar.is_empty() {
+            return;
+        }
+        let text = messages::legacy(&cfg.vanish.actionbar);
+        let targets: Vec<mpsc::UnboundedSender<Control>> = {
+            let players = self.players.lock().unwrap();
+            players
+                .iter()
+                .filter(|(u, p)| {
+                    p.in_play.load(Ordering::Acquire) && self.vanish.is_online_vanished(**u)
+                })
+                .map(|(_, p)| p.control.clone())
+                .collect()
+        };
+        for tx in targets {
+            let _ = tx.send(Control::ActionBar(text.clone()));
+        }
+    }
+
+    fn op_vanish(&self, request: &Value) -> Value {
+        let Some(target) = request.get("player").and_then(Value::as_str) else {
+            return err_json("missing 'player'");
+        };
+        let Some(vanished) = request.get("vanished").and_then(Value::as_bool) else {
+            return err_json("missing or invalid 'vanished'");
+        };
+        let found = {
+            let players = self.players.lock().unwrap();
+            find_player_with_uuid(&players, target).map(|(u, _)| u)
+        };
+        let Some(uuid) = found else {
+            return serde_json::json!({"ok": false});
+        };
+        let ok = self.set_vanish_online(uuid, vanished, false, true);
+        serde_json::json!({"ok": ok})
+    }
+
+    fn op_is_vanished(&self, request: &Value) -> Value {
+        let Some(target) = request.get("player").and_then(Value::as_str) else {
+            return err_json("missing 'player'");
+        };
+        let found = {
+            let players = self.players.lock().unwrap();
+            find_player_with_uuid(&players, target).map(|(u, _)| u)
+        };
+        if let Some(uuid) = found {
+            return Value::Bool(self.is_vanished(uuid));
+        }
+        if let Ok(uuid) = Uuid::parse_str(target) {
+            return Value::Bool(self.is_vanished(uuid));
+        }
+        Value::Bool(false)
     }
 
     pub fn control(&self, name: &str, c: Control) -> bool {
@@ -1565,10 +1907,12 @@ impl Proxy {
     }
 
     fn sample_players(&self) -> Vec<serde_json::Value> {
+        let hide = self.vanish.has_online_vanished();
         self.players
             .lock()
             .unwrap()
             .iter()
+            .filter(|(uuid, _)| !hide || !self.vanish.is_online_vanished(**uuid))
             .take(12)
             .map(|(uuid, p)| {
                 serde_json::json!({
@@ -1830,12 +2174,18 @@ impl Proxy {
     }
 
     fn snapshot_players(&self) -> (usize, HashMap<String, usize>, Vec<PlayerSnap>) {
+        let hide = self.vanish.has_online_vanished();
         let players = self.players.lock().unwrap();
+        let mut visible_online = 0usize;
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut list = Vec::with_capacity(players.len());
         for (&uuid, p) in players.iter() {
-            if !p.server.is_empty() {
-                *counts.entry(p.server.clone()).or_insert(0) += 1;
+            let vanished = hide && self.vanish.is_online_vanished(uuid);
+            if !vanished {
+                visible_online += 1;
+                if !p.server.is_empty() {
+                    *counts.entry(p.server.clone()).or_insert(0) += 1;
+                }
             }
             list.push(PlayerSnap {
                 uuid,
@@ -1851,7 +2201,7 @@ impl Proxy {
                 control: p.control.clone(),
             });
         }
-        (players.len(), counts, list)
+        (visible_online, counts, list)
     }
 
     fn resolve_player_meta(&self, s: &PlayerSnap) -> (String, crate::perms::Meta) {
@@ -2075,12 +2425,23 @@ impl Proxy {
         cache.retain(|uuid, _| online.contains(uuid));
         drop(cache);
 
+        let any_vanished = self.vanish.has_online_vanished();
         for viewer in &viewers {
+            let viewer_can_see = !any_vanished
+                || self
+                    .perms
+                    .check(
+                        viewer.uuid,
+                        vanish::PERM_SEE,
+                        (!viewer.server.is_empty()).then_some(viewer.server.as_str()),
+                    )
+                    .or(false);
             let wanted: Vec<Arc<tab::Entry>> = viewers
                 .iter()
                 .filter(|other| {
                     other.uuid != viewer.uuid
                         && shares_group(&groups, &viewer.server, &other.server)
+                        && (viewer_can_see || !self.vanish.is_online_vanished(other.uuid))
                 })
                 .map(|other| Arc::clone(&other.entry))
                 .collect();
@@ -2153,6 +2514,7 @@ impl Proxy {
             "suffix": meta.suffix,
             "weight": meta.weight,
             "bedrock": bedrock_json,
+            "vanished": self.vanish.is_vanished(uuid),
         })
     }
 
@@ -4057,6 +4419,10 @@ impl Host for Proxy {
         };
         match op {
             "players" => {
+                let include_vanished = request
+                    .get("include_vanished")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 struct Snap {
                     uuid: Uuid,
                     name: String,
@@ -4071,6 +4437,7 @@ impl Host for Proxy {
                     .lock()
                     .unwrap()
                     .iter()
+                    .filter(|(uuid, _)| include_vanished || !self.vanish.is_online_vanished(**uuid))
                     .map(|(uuid, p)| Snap {
                         uuid: *uuid,
                         name: p.name.clone(),
@@ -4170,11 +4537,13 @@ impl Host for Proxy {
             }
             "servers" => {
                 let cfg = self.cfg();
+                let hide = self.vanish.has_online_vanished();
                 let counts: HashMap<String, usize> = {
                     let players = self.players.lock().unwrap();
                     let mut map = HashMap::new();
-                    for p in players.values() {
-                        if !p.server.is_empty() {
+                    for (&uuid, p) in players.iter() {
+                        if !p.server.is_empty() && (!hide || !self.vanish.is_online_vanished(uuid))
+                        {
                             *map.entry(p.server.clone()).or_insert(0) += 1;
                         }
                     }
@@ -4450,7 +4819,7 @@ impl Host for Proxy {
                 serde_json::json!({"ok": ok})
             }
             "proxy" => serde_json::json!({
-                "online": self.online(),
+                "online": self.visible_online(),
                 "max": self.cfg().max_players.max(0),
                 "version": env!("CARGO_PKG_VERSION"),
             }),
@@ -4510,6 +4879,8 @@ impl Host for Proxy {
             "anticheat_info" => self.op_anticheat_info(request),
             "anticheat_exempt" => self.op_anticheat_exempt(request),
             "anticheat_reset" => self.op_anticheat_reset(request),
+            "vanish" => self.op_vanish(request),
+            "is_vanished" => self.op_is_vanished(request),
             other => err_json(&format!("unknown op '{other}'")),
         }
     }
@@ -4570,6 +4941,22 @@ impl bungeecord::Network for Proxy {
             .lock()
             .unwrap()
             .iter()
+            .map(|(uuid, p)| bungeecord::PlayerInfo {
+                name: p.name.clone(),
+                uuid: *uuid,
+                addr: p.addr,
+                server: p.server.clone(),
+            })
+            .collect()
+    }
+
+    fn visible_players(&self) -> Vec<bungeecord::PlayerInfo> {
+        let hide = self.vanish.has_online_vanished();
+        self.players
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(uuid, _)| !hide || !self.vanish.is_online_vanished(**uuid))
             .map(|(uuid, p)| bungeecord::PlayerInfo {
                 name: p.name.clone(),
                 uuid: *uuid,
@@ -4824,6 +5211,9 @@ impl Drop for OnlineGuard<'_> {
                 false
             }
         };
+        if removed_current {
+            self.0.on_vanish_player_leave(self.1);
+        }
         if removed_current && self.0.looks.set(self.1, tab::Look::default()) {
             let controls: Vec<mpsc::UnboundedSender<Control>> = self
                 .0
@@ -5244,7 +5634,8 @@ async fn status(
                         if pass_all {
                             match &passthrough {
                                 Some(ping::Status::Online { players, .. }) => {
-                                    Some(i64::from(*players))
+                                    let vanished_n = proxy.vanish.online_count() as i64;
+                                    Some((i64::from(*players) - vanished_n).max(0))
                                 }
                                 _ => None,
                             }
@@ -5252,7 +5643,7 @@ async fn status(
                             None
                         }
                     })
-                    .unwrap_or_else(|| proxy.online() as i64);
+                    .unwrap_or_else(|| proxy.visible_online() as i64);
                 let sample = match resp.players {
                     Some(lines) => lines
                         .into_iter()
@@ -5265,7 +5656,26 @@ async fn status(
                         })
                         .collect(),
                     None if pass_all => match &passthrough {
-                        Some(ping::Status::Online { sample, .. }) => sample.clone(),
+                        Some(ping::Status::Online { sample, .. }) => {
+                            if proxy.vanish.has_online_vanished() {
+                                sample
+                                    .iter()
+                                    .filter(|entry| {
+                                        let by_id = entry["id"]
+                                            .as_str()
+                                            .and_then(|s| Uuid::parse_str(s).ok())
+                                            .is_some_and(|u| proxy.vanish.is_online_vanished(u));
+                                        let by_name = entry["name"].as_str().is_some_and(|n| {
+                                            proxy.vanish.is_online_vanished_name(n)
+                                        });
+                                        !by_id && !by_name
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                sample.clone()
+                            }
+                        }
                         _ => proxy.sample_players(),
                     },
                     None => proxy.sample_players(),
@@ -5666,6 +6076,7 @@ async fn login_inner<'a>(
     }
     let online_guard = OnlineGuard(proxy, profile.uuid, session_seq);
     joining_guard.disarm();
+    proxy.on_vanish_player_join(profile.uuid, &profile.name);
 
     let mut resume_server = None;
     if is_transfer
@@ -5812,6 +6223,7 @@ async fn login(
         addr,
         versions::name(protocol)
     );
+    let player_uuid = profile.uuid;
     let player = Player {
         profile,
         addr,
@@ -5885,6 +6297,7 @@ async fn login(
         ac_snapshot,
         ac_alerts: anticheat::AlertLimiter::new(),
         ac_bypass_cache: std::cell::Cell::new(None),
+        vanish_view: vanish::VanishView::new(player_uuid, protocol, ids),
     };
     let result = session.run().await;
     let name = session.player.profile.name.clone();
@@ -6016,6 +6429,12 @@ enum Flow {
     Stop,
 }
 
+enum BackendPlay {
+    Continue,
+    Swapped,
+    Dropped,
+}
+
 enum AntiCheatAction {
     Allow,
     Drop,
@@ -6131,6 +6550,8 @@ struct Session<'a> {
     ac_alerts: anticheat::AlertLimiter,
     /// 5-second cache of the `bypass_permission` check for `anticheat_active`.
     ac_bypass_cache: std::cell::Cell<Option<AcBypassCache>>,
+    /// Per-viewer vanish filtering, permission cache, and unvanish replay state.
+    vanish_view: vanish::VanishView,
 }
 
 #[derive(Clone, Copy)]
@@ -6678,7 +7099,8 @@ impl Session<'_> {
             self.send_client(&pkt).await?;
         }
         self.flush_pending_hud().await?;
-        for pkt in self.view.set_all_looks(&self.proxy.looks.all()) {
+        let looks = self.visible_looks();
+        for pkt in self.view.set_all_looks(&looks) {
             self.send_client(&pkt).await?;
         }
         self.can_receive_chat = true;
@@ -6781,6 +7203,12 @@ impl Session<'_> {
                 Ok(Flow::Continue)
             }
             Control::LookChanged(uuid, look) => {
+                if uuid != self.player.profile.uuid
+                    && self.proxy.vanish.is_online_vanished(uuid)
+                    && !self.can_see_vanished()
+                {
+                    return Ok(Flow::Continue);
+                }
                 if self.state == State::Play {
                     for pkt in self.view.look_changed(uuid, &look) {
                         self.send_client(&pkt).await?;
@@ -7091,6 +7519,76 @@ impl Session<'_> {
                     .lock()
                     .unwrap()
                     .set_exempt(check.as_deref(), until);
+                Ok(Flow::Continue)
+            }
+            Control::VanishChanged {
+                uuid,
+                vanished,
+                profile,
+            } => {
+                if self.state == State::Play
+                    && uuid != self.player.profile.uuid
+                    && !self.can_see_vanished()
+                {
+                    if vanished {
+                        let was_backend_tab = self.view.has_backend_tab(uuid);
+                        for pkt in self.view.hide_player_tab(uuid) {
+                            self.leftovers
+                                .observe(&self.ids, self.player.protocol, &pkt);
+                            self.send_client(&pkt).await?;
+                        }
+                        for pkt in
+                            self.vanish_view
+                                .on_player_vanished(uuid, &profile, was_backend_tab)
+                        {
+                            if let Some(t) = &self.play {
+                                self.world.observe(
+                                    t.pp,
+                                    self.player.protocol,
+                                    self.entity_map.client,
+                                    &pkt,
+                                );
+                            }
+                            self.send_client(&pkt).await?;
+                        }
+                    } else {
+                        let same_server =
+                            !profile.server.is_empty() && profile.server == self.current_str();
+                        let look = self.proxy.looks.get(uuid);
+                        let replay = self.vanish_view.on_player_unvanished(
+                            uuid,
+                            &profile,
+                            same_server,
+                            look.as_ref(),
+                        );
+                        if let Some(tab_pkt) = replay.tab_packet {
+                            self.leftovers
+                                .observe(&self.ids, self.player.protocol, &tab_pkt);
+                            self.view.note_backend_tab_added(uuid);
+                            self.send_client(&tab_pkt).await?;
+                        }
+                        if let Some(look) = look {
+                            for pkt in self.view.look_changed(uuid, &look) {
+                                self.send_client(&pkt).await?;
+                            }
+                        }
+                        for pkt in replay.entity_packets {
+                            if let Some(t) = &self.play {
+                                self.world.observe(
+                                    t.pp,
+                                    self.player.protocol,
+                                    self.entity_map.client,
+                                    &pkt,
+                                );
+                            }
+                            self.send_client(&pkt).await?;
+                        }
+                    }
+                }
+                Ok(Flow::Continue)
+            }
+            Control::VanishPlayerLeft(uuid) => {
+                self.vanish_view.on_vanished_player_left(uuid);
                 Ok(Flow::Continue)
             }
         }
@@ -7925,7 +8423,8 @@ impl Session<'_> {
                         self.send_client(&pkt).await?;
                     }
                     self.flush_pending_hud().await?;
-                    for pkt in self.view.set_all_looks(&self.proxy.looks.all()) {
+                    let looks = self.visible_looks();
+                    for pkt in self.view.set_all_looks(&looks) {
                         self.send_client(&pkt).await?;
                     }
                 }
@@ -8305,6 +8804,11 @@ impl Session<'_> {
             if !self.entity_map.is_identity() && t.cb.get(id).is_some() {
                 return true;
             }
+            if self.vanish_filter_active()
+                && (id == ids.play_cb_suggestions || t.cb.get(id).is_some())
+            {
+                return true;
+            }
         }
         false
     }
@@ -8413,10 +8917,14 @@ impl Session<'_> {
                 if self.anticheat_active() {
                     self.observe_backend_anticheat(&p);
                 }
-                if self.play_packet_from_backend(&mut p).await? {
-                    // A Login turned into a world swap: the client is in the new world now.
-                    self.flush_pending_effects().await?;
-                    return Ok(Flow::Continue);
+                match self.play_packet_from_backend(&mut p).await? {
+                    BackendPlay::Swapped => {
+                        // A Login turned into a world swap: the client is in the new world now.
+                        self.flush_pending_effects().await?;
+                        return Ok(Flow::Continue);
+                    }
+                    BackendPlay::Dropped => return Ok(Flow::Continue),
+                    BackendPlay::Continue => {}
                 }
                 if p.id == self.ids.play_cb_open_screen {
                     if let Ok(wid) = p.reader().varint() {
@@ -8566,6 +9074,16 @@ impl Session<'_> {
             for text in std::mem::take(&mut self.pending_messages) {
                 self.write_chat(&text).await?;
             }
+            if self.proxy.is_vanished(self.player.profile.uuid) {
+                let ab = self.proxy.cfg().vanish.actionbar.clone();
+                if !ab.is_empty() {
+                    let pkt = Packet::new(
+                        self.ids.play_cb_action_bar,
+                        messages::legacy(&ab).encode(self.player.protocol),
+                    );
+                    self.send_client(&pkt).await?;
+                }
+            }
             return Ok(Flow::Continue);
         } else if self.state == State::Config && p.id == self.ids.cfg_cb_disconnect {
             if self.has_been_in_play
@@ -8605,6 +9123,9 @@ impl Session<'_> {
             if is_login || is_respawn {
                 self.spawned_npcs.clear();
                 self.clear_pos();
+                if is_respawn {
+                    self.vanish_view.on_world_reset(false);
+                }
             }
             if self.awaiting_login {
                 self.flush_pending_effects().await?;
@@ -8852,13 +9373,93 @@ impl Session<'_> {
 
     /// Entity id rewriting and world tracking for a clientbound play packet.
     /// Returns true if the packet was consumed (a Login turned into a world swap).
-    async fn play_packet_from_backend(&mut self, p: &mut Packet) -> Result<bool> {
+    #[inline]
+    fn vanish_filter_active(&self) -> bool {
+        self.proxy.vanish.has_online_vanished() || self.vanish_view.has_hidden()
+    }
+
+    fn can_see_vanished(&mut self) -> bool {
+        let server = self.current();
+        let epoch = self.proxy.perm_epoch();
+        let uuid = self.player.profile.uuid;
+        let perms = &self.proxy.perms;
+        self.vanish_view
+            .can_see_cached(Instant::now(), epoch, &server, || {
+                let srv_opt = (!server.is_empty()).then_some(server.as_str());
+                perms.check(uuid, vanish::PERM_SEE, srv_opt).or(false)
+            })
+    }
+
+    fn visible_looks(&mut self) -> Vec<(Uuid, tab::Look)> {
+        let all = self.proxy.looks.all();
+        if !self.proxy.vanish.has_online_vanished() || self.can_see_vanished() {
+            return all;
+        }
+        let me = self.player.profile.uuid;
+        all.into_iter()
+            .filter(|(u, _)| *u == me || !self.proxy.vanish.is_online_vanished(*u))
+            .collect()
+    }
+
+    fn filter_vanish_backend_packet(
+        &mut self,
+        p: &mut Packet,
+        layout: Option<packets::Layout>,
+    ) -> bool {
+        let player_entity_type = npc::entity_data(self.player.protocol).map(|d| d.player_type);
+        if !self.vanish_filter_active() || self.can_see_vanished() {
+            if p.id == self.ids.play_cb_spawn_entity {
+                let view = &self.view;
+                self.vanish_view.observe_visible_spawn(p, |u| {
+                    view.knows(u)
+                        || player_entity_type.is_some_and(|pt| {
+                            vanish::parse_spawn_entity(&p.data, self.player.protocol)
+                                .is_some_and(|e| e.entity_type == pt)
+                        })
+                });
+            } else if p.id == self.ids.play_cb_remove_entities {
+                self.vanish_view.observe_visible_destroy(p);
+            }
+            return false;
+        }
+        let vanish_store = &self.proxy.vanish;
+        let view = &self.view;
+        let protocol = self.player.protocol;
+        match self.vanish_view.filter_backend(
+            p,
+            layout,
+            &|u| vanish_store.is_online_vanished(u),
+            &|n| vanish_store.is_online_vanished_name(n),
+            &|u| {
+                view.knows(u)
+                    || player_entity_type.is_some_and(|pt| {
+                        vanish::parse_spawn_entity(&p.data, protocol)
+                            .is_some_and(|e| e.entity_type == pt)
+                    })
+            },
+        ) {
+            vanish::VanishFilter::Pass => false,
+            vanish::VanishFilter::Drop => true,
+            vanish::VanishFilter::Replace(new_pkt) => {
+                *p = new_pkt;
+                false
+            }
+        }
+    }
+
+    async fn play_packet_from_backend(&mut self, p: &mut Packet) -> Result<BackendPlay> {
         let Some(t) = &self.play else {
-            return Ok(false);
+            return Ok(if self.filter_vanish_backend_packet(p, None) {
+                BackendPlay::Dropped
+            } else {
+                BackendPlay::Continue
+            });
         };
         let pp = t.pp;
+        let layout = t.cb.get(p.id);
         let protocol = self.player.protocol;
         if Some(p.id) == pp.cb_login {
+            self.vanish_view.on_world_reset(true);
             let login = swap::parse_login(&p.data, protocol)?;
             if std::mem::take(&mut self.swap_pending) {
                 let client_id = self.entity_map.client;
@@ -8882,7 +9483,7 @@ impl Session<'_> {
                         login.entity_id,
                         client_id
                     );
-                    return Ok(true);
+                    return Ok(BackendPlay::Swapped);
                 }
                 if let Some(pkts) = self
                     .world
@@ -8907,7 +9508,7 @@ impl Session<'_> {
                         login.entity_id,
                         client_id
                     );
-                    return Ok(true);
+                    return Ok(BackendPlay::Swapped);
                 }
                 // Fallback if Login payload lacked full CommonPlayerSpawnInfo: still clear
                 // tracked scoreboards/teams before forwarding Login in Play state.
@@ -8920,11 +9521,16 @@ impl Session<'_> {
             }
             // A real Login reaches the client: it now uses the server's id.
             self.entity_map = EntityMap::identity(login.entity_id);
-        } else if let Some(layout) = t.cb.get(p.id) {
-            swap::rewrite(p, layout, &self.entity_map);
+        } else {
+            if let Some(layout) = layout {
+                swap::rewrite(p, layout, &self.entity_map);
+            }
+            if self.filter_vanish_backend_packet(p, layout) {
+                return Ok(BackendPlay::Dropped);
+            }
         }
         self.world.observe(pp, protocol, self.entity_map.client, p);
-        Ok(false)
+        Ok(BackendPlay::Continue)
     }
 
     async fn on_backend_closed(&mut self) -> Result<Flow> {
@@ -9098,6 +9704,7 @@ impl Session<'_> {
         self.keepalives.clear();
         self.clear_pos();
         self.last_right_click = None;
+        self.vanish_view.on_world_reset(true);
         let client_in_play = self.state == State::Play;
         self.clear_gui_on_switch(client_in_play).await?;
         for p in self.leftovers.cleanup(&self.ids, self.player.protocol) {
@@ -9388,6 +9995,10 @@ impl Session<'_> {
             cmds.push("ac".into());
             cmds.push("anticheat".into());
         }
+        if self.proxy.cfg().vanish.enabled && self.has_perm(vanish::PERM_COMMAND, false) {
+            cmds.push("vanish".into());
+            cmds.push("v".into());
+        }
         if self.has_perm("sweep.command.restart", false) {
             cmds.push("restart".into());
         }
@@ -9425,6 +10036,7 @@ impl Session<'_> {
             Perm,
             PluginAdmin,
             AntiCheat,
+            Vanish,
             Restart,
             Plugin(crate::plugins::CommandInfo),
         }
@@ -9439,6 +10051,7 @@ impl Session<'_> {
             "perm" => Kind::Perm,
             "plugin" => Kind::PluginAdmin,
             "ac" | "anticheat" => Kind::AntiCheat,
+            "vanish" | "v" => Kind::Vanish,
             "restart" => Kind::Restart,
             _ => match self
                 .proxy
@@ -9488,6 +10101,7 @@ impl Session<'_> {
                         self.switch_to(&picked).await?;
                     }
                     None => {
+                        let can_see = self.can_see_vanished();
                         let cfg = self.proxy.cfg();
                         let mut entries: Vec<messages::ServerEntry<'_>> = cfg
                             .servers
@@ -9495,7 +10109,11 @@ impl Session<'_> {
                             .filter(|name| self.has_perm(&format!("sweep.server.{name}"), true))
                             .map(|name| messages::ServerEntry {
                                 name,
-                                players: self.proxy.server_players(name),
+                                players: if can_see {
+                                    self.proxy.server_players(name)
+                                } else {
+                                    self.proxy.visible_server_players(name)
+                                },
                                 offline: self.proxy.status(name).is_some_and(|s| s.is_offline()),
                             })
                             .collect();
@@ -9505,7 +10123,11 @@ impl Session<'_> {
                         {
                             entries.push(messages::ServerEntry {
                                 name: &cfg.limbo.name,
-                                players: self.proxy.server_players(&cfg.limbo.name),
+                                players: if can_see {
+                                    self.proxy.server_players(&cfg.limbo.name)
+                                } else {
+                                    self.proxy.visible_server_players(&cfg.limbo.name)
+                                },
                                 offline: false,
                             });
                         }
@@ -9529,7 +10151,8 @@ impl Session<'_> {
                     self.message(&messages::no_permission()).await?;
                     return Ok(true);
                 }
-                let lines = console::cmd_list(self.proxy);
+                let can_see = self.can_see_vanished();
+                let lines = console::cmd_list_for(self.proxy, can_see);
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
                 }
@@ -9598,6 +10221,56 @@ impl Session<'_> {
                     anticheat::staff::ac_command(self.proxy, &args, Some(self.player.profile.uuid));
                 if !lines.is_empty() {
                     self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
+            Kind::Vanish => {
+                if !self.proxy.cfg().vanish.enabled {
+                    self.message(&messages::legacy("&cVanish is disabled."))
+                        .await?;
+                    return Ok(true);
+                }
+                if !self.has_perm(vanish::PERM_COMMAND, false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let args: Vec<&str> = rest.split_whitespace().collect();
+                match args.as_slice() {
+                    [] => {
+                        let me = self.player.profile.uuid;
+                        let next = !self.proxy.is_vanished(me);
+                        self.proxy.set_vanish_online(me, next, true, false);
+                    }
+                    [target] => {
+                        let is_self = target.eq_ignore_ascii_case(&self.player.profile.name)
+                            || Uuid::parse_str(target).is_ok_and(|u| u == self.player.profile.uuid);
+                        if is_self {
+                            let me = self.player.profile.uuid;
+                            let next = !self.proxy.is_vanished(me);
+                            self.proxy.set_vanish_online(me, next, true, false);
+                        } else {
+                            if !self.has_perm(vanish::PERM_COMMAND_OTHERS, false) {
+                                self.message(&messages::no_permission()).await?;
+                                return Ok(true);
+                            }
+                            match self.proxy.toggle_vanish_target(target, None, true) {
+                                Ok((name, vanished, _)) => {
+                                    let msg = if vanished {
+                                        format!("&7{name} is now &cvanished")
+                                    } else {
+                                        format!("&7{name} is now &avisible")
+                                    };
+                                    self.message(&messages::legacy(&msg)).await?;
+                                }
+                                Err(err) => {
+                                    self.message(&messages::legacy(&format!("&c{err}"))).await?;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        self.message(&messages::legacy("&7Usage: /vanish [player]"))
+                            .await?;
+                    }
                 }
             }
             Kind::Restart => {
@@ -9728,12 +10401,14 @@ impl Session<'_> {
                 let prefix = args.last().copied().unwrap_or("").to_ascii_lowercase();
                 let list = match args.len() {
                     1 => {
-                        let mut candidates: Vec<String> = self
-                            .proxy
-                            .player_list()
-                            .into_iter()
-                            .map(|(n, _)| n)
-                            .collect();
+                        let can_see = self.can_see_vanished();
+                        let players = if can_see {
+                            self.proxy.player_list()
+                        } else {
+                            self.proxy.visible_player_list()
+                        };
+                        let mut candidates: Vec<String> =
+                            players.into_iter().map(|(n, _)| n).collect();
                         candidates.push("all".into());
                         candidates.sort();
                         candidates.dedup();
@@ -9767,12 +10442,13 @@ impl Session<'_> {
                 if !self.has_perm("sweep.command.perm", false) {
                     return Ok(false);
                 }
-                let online: Vec<String> = self
-                    .proxy
-                    .player_list()
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .collect();
+                let can_see = self.can_see_vanished();
+                let players = if can_see {
+                    self.proxy.player_list()
+                } else {
+                    self.proxy.visible_player_list()
+                };
+                let online: Vec<String> = players.into_iter().map(|(n, _)| n).collect();
                 Some(admin::perm_suggestions(&self.proxy.perms, &online, &args))
             }
             "plugin" => {
@@ -9794,12 +10470,14 @@ impl Session<'_> {
                 let prefix = args.last().copied().unwrap_or("").to_ascii_lowercase();
                 let list = match args.len() {
                     1 => {
-                        let mut candidates: Vec<String> = self
-                            .proxy
-                            .player_list()
-                            .into_iter()
-                            .map(|(n, _)| n)
-                            .collect();
+                        let can_see = self.can_see_vanished();
+                        let players = if can_see {
+                            self.proxy.player_list()
+                        } else {
+                            self.proxy.visible_player_list()
+                        };
+                        let mut candidates: Vec<String> =
+                            players.into_iter().map(|(n, _)| n).collect();
                         candidates.sort();
                         candidates.dedup();
                         candidates
@@ -9808,6 +10486,29 @@ impl Session<'_> {
                             .collect()
                     }
                     _ => Vec::new(),
+                };
+                Some(list)
+            }
+            "vanish" | "v" => {
+                if !self.proxy.cfg().vanish.enabled || !self.has_perm(vanish::PERM_COMMAND, false) {
+                    return Ok(false);
+                }
+                let list = if args.len() == 1 && self.has_perm(vanish::PERM_COMMAND_OTHERS, false) {
+                    let prefix = args[0].to_ascii_lowercase();
+                    let mut candidates: Vec<String> = self
+                        .proxy
+                        .player_list()
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .collect();
+                    candidates.sort();
+                    candidates.dedup();
+                    candidates
+                        .into_iter()
+                        .filter(|c| c.to_ascii_lowercase().starts_with(&prefix))
+                        .collect()
+                } else {
+                    Vec::new()
                 };
                 Some(list)
             }
@@ -10046,6 +10747,7 @@ mod limbo_reconnect_tests {
             limbo: Default::default(),
             floodgate: Default::default(),
             anticheat: Default::default(),
+            vanish: Default::default(),
             favicon_data: None,
         }
     }

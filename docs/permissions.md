@@ -61,6 +61,10 @@ Like LuckPerms, meta is stored as ordinary permission nodes in the same tables:
 | `sweep.anticheat.bypass` | Bypass all integrated anti-cheat checks (configurable via `anticheat.bypass_permission`) | Denied unless granted |
 | `sweep.anticheat.alerts` | Receive in-game anti-cheat flag alerts (configurable via `anticheat.alert_permission`) | Denied unless granted |
 | `sweep.command.anticheat` | Use `/ac` (alias `/anticheat`) staff anti-cheat commands | Denied unless granted |
+| `sweep.command.vanish` | Use `/vanish` (alias `/v`) to toggle your own vanish state | Denied unless granted |
+| `sweep.command.vanish.others` | Use `/vanish <player>` to toggle another player's vanish state | Denied unless granted |
+| `sweep.vanish.see` | See vanished players normally in tab, world, `/glist`, `/server`, and tab completion | Denied unless granted |
+| `sweep.vanish.auto` | Automatically join the proxy vanished (configurable via `vanish.auto_vanish_permission`) | Denied unless granted |
 
 Plugin commands check the permission declared by the plugin (denied unless granted). The console can run everything without permission checks.
 
@@ -114,6 +118,7 @@ In-game admin commands match the console commands:
 - `/alert <message>` — broadcast a message to all players.
 - `/kick <player> [reason]` — disconnect a player.
 - `/ac <alerts|info|reset|exempt|top|checks>` — inspect and manage the integrated anti-cheat (alias `/anticheat`).
+- `/vanish [player]` — toggle vanish for yourself or another player (alias `/v`).
 - `/reload` — reload `sweep.toml`.
 
 ## Quick start

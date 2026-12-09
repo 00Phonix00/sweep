@@ -924,3 +924,31 @@ export function anticheatReset(
   if (check !== null) req.setString("check", check);
   return parseOk(hostCall(req));
 }
+
+// ---------------------------------------------------------------- added in 1.10
+
+/**
+ * Sets whether `playerName` (name or UUID) is vanished (added in 1.10).
+ * Returns `true` if the player is online and the state was applied, `false` if offline.
+ */
+export function vanish(playerName: string, vanished: bool): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "vanish")
+    .setString("player", playerName)
+    .setBool("vanished", vanished);
+  return parseOk(hostCall(req));
+}
+
+/**
+ * Queries whether `playerName` (name or UUID) is currently vanished (added in 1.10).
+ */
+export function isVanished(playerName: string): bool {
+  _lastError = null;
+  const req = JsonValue.object()
+    .setString("op", "is_vanished")
+    .setString("player", playerName);
+  const res = hostCall(req);
+  if (checkError(res)) return false;
+  return res.asBool(false);
+}

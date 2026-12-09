@@ -1,5 +1,5 @@
 //! WebAssembly plugins, run with the wasmi interpreter.
-//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.9).
+//! The contract with plugins is docs/plugins.md (ABI version 1, API 1.10).
 //!
 //! This module knows nothing about sessions: the proxy calls [`Plugins::dispatch`] (or
 //! [`Plugins::dispatch_to`] for plugin-owned events such as timers) with an event and
@@ -9,7 +9,7 @@
 mod runtime;
 
 /// Plugin API version implemented by this host (ABI version 1).
-pub const API_VERSION: &str = "1.9";
+pub const API_VERSION: &str = "1.10";
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -213,6 +213,11 @@ pub enum Event {
         vl: u32,
         detail: String,
         server: String,
+    },
+    /// Player vanish state changed (added in 1.10).
+    Vanish {
+        player: Value,
+        vanished: bool,
     },
 }
 
@@ -842,6 +847,11 @@ fn event_meta(event: &Event) -> EventMeta<'_> {
         },
         Event::AnticheatFlag { .. } => EventMeta {
             name: "anticheat_flag",
+            command: None,
+            channel: None,
+        },
+        Event::Vanish { .. } => EventMeta {
+            name: "vanish",
             command: None,
             channel: None,
         },
@@ -2685,7 +2695,7 @@ mod tests {
 
     #[test]
     fn api_1_8_events_serialize_and_dispatch() {
-        assert_eq!(API_VERSION, "1.9");
+        assert_eq!(API_VERSION, "1.10");
         let host = FakeHost::default();
         let mut plugins = Plugins::none();
         let sub = echo_event_wat(
@@ -2746,6 +2756,28 @@ mod tests {
                     json!({"event": "player_command", "player": {"name": "Alex"}, "command": "gamemode", "args": ["creative"]}),
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn api_1_10_vanish_event_serializes_and_dispatches() {
+        let host = FakeHost::default();
+        let mut plugins = Plugins::none();
+        let sub = echo_event_wat(r#"{"abi":1,"name":"vsub","version":"1.0","events":["vanish"]}"#);
+        plugins.load_bytes("v.wasm", &sub, &host).unwrap();
+        let _ = plugins.dispatch(
+            &Event::Vanish {
+                player: json!({"name": "Notch", "vanished": true}),
+                vanished: true,
+            },
+            &host,
+        );
+        assert_eq!(
+            host.recorded(),
+            vec![(
+                "vsub".to_string(),
+                json!({"event": "vanish", "player": {"name": "Notch", "vanished": true}, "vanished": true}),
+            )]
         );
     }
 

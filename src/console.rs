@@ -39,6 +39,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             "perm <...>                  manage permissions and groups".into(),
             "ac <...>                    manage anti-cheat (info, top, reset, exempt, checks)"
                 .into(),
+            "vanish <player|list>        toggle player vanish or list vanished players".into(),
             "plugin <...>                list, load, reload, or unload plugins".into(),
             "plugins                     list loaded plugins".into(),
             "reload                      reload sweep.toml".into(),
@@ -61,6 +62,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             let args: Vec<&str> = rest.split_whitespace().collect();
             Outcome::Lines(crate::anticheat::staff::ac_command(proxy, &args, None))
         }
+        "vanish" | "v" => Outcome::Lines(cmd_vanish(proxy, rest)),
         "plugin" => {
             let args: Vec<&str> = rest.split_whitespace().collect();
             Outcome::Lines(admin::plugin_command(proxy, &args).await)
@@ -109,7 +111,15 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
 }
 
 pub fn cmd_list(proxy: &Proxy) -> Vec<String> {
-    let players = proxy.player_list();
+    cmd_list_for(proxy, true)
+}
+
+pub fn cmd_list_for(proxy: &Proxy, include_vanished: bool) -> Vec<String> {
+    let players = if include_vanished {
+        proxy.player_list()
+    } else {
+        proxy.visible_player_list()
+    };
     let mut lines = vec![format!("{} player(s) online", players.len())];
     let mut by_server: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, server) in players {
@@ -128,6 +138,36 @@ pub fn cmd_list(proxy: &Proxy) -> Vec<String> {
         ));
     }
     lines
+}
+
+pub fn cmd_vanish(proxy: &Proxy, rest: &str) -> Vec<String> {
+    let args: Vec<&str> = rest.split_whitespace().collect();
+    if args.is_empty() || args.len() > 2 {
+        return vec!["usage: vanish <player> | vanish list".into()];
+    }
+    if args.len() == 1 && args[0].eq_ignore_ascii_case("list") {
+        return proxy.vanish_list_lines();
+    }
+    let explicit = if args.len() == 2 {
+        match args[1].to_ascii_lowercase().as_str() {
+            "on" | "true" => Some(true),
+            "off" | "false" => Some(false),
+            _ => return vec!["usage: vanish <player> [on|off] | vanish list".into()],
+        }
+    } else {
+        None
+    };
+    match proxy.toggle_vanish_target(args[0], explicit, true) {
+        Ok((name, vanished, online)) => {
+            let state = if vanished { "vanished" } else { "visible" };
+            if online {
+                vec![format!("{name} is now {state}")]
+            } else {
+                vec![format!("{name} is now {state} (offline)")]
+            }
+        }
+        Err(msg) => vec![msg],
+    }
 }
 
 fn cmd_servers(proxy: &Proxy) -> Vec<String> {

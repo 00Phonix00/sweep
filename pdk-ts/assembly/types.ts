@@ -47,6 +47,8 @@ export class Player {
   weight: i32 = 0;
   /** Bedrock metadata from Floodgate, or `null` for Java players (added in 1.7). */
   bedrock: BedrockInfo | null = null;
+  /** Whether the player is currently vanished via Sweep's `/vanish` (added in 1.10). */
+  vanished: bool = false;
 
   get hasPing(): bool {
     return this.ping >= 0;
@@ -70,6 +72,7 @@ export class Player {
     if (bedrockVal !== null && bedrockVal.isObject()) {
       p.bedrock = BedrockInfo.fromJson(bedrockVal);
     }
+    p.vanished = val.getBool("vanished", false);
     return p;
   }
 }
@@ -135,6 +138,7 @@ export enum EventKind {
   ServerStatus = 18,
   PlayerCommand = 19,
   AnticheatFlag = 20,
+  Vanish = 21,
   Unknown = 255,
 }
 
@@ -182,6 +186,8 @@ export function eventKindToString(kind: EventKind): string {
       return "player_command";
     case EventKind.AnticheatFlag:
       return "anticheat_flag";
+    case EventKind.Vanish:
+      return "vanish";
     default:
       return "unknown";
   }
@@ -209,6 +215,7 @@ export function parseEventKind(name: string): EventKind {
   if (name == "server_status") return EventKind.ServerStatus;
   if (name == "player_command") return EventKind.PlayerCommand;
   if (name == "anticheat_flag") return EventKind.AnticheatFlag;
+  if (name == "vanish") return EventKind.Vanish;
   return EventKind.Unknown;
 }
 
@@ -499,6 +506,8 @@ export class Event {
   vl: i32 = 0;
   /** Flag detail string for `anticheat_flag` events (added in 1.9). */
   detail: string = "";
+  /** New vanish state for `vanish` events (added in 1.10). */
+  vanished: bool = false;
 
   private constructor(kind: EventKind, eventName: string, raw: JsonValue) {
     this.kind = kind;
@@ -607,6 +616,9 @@ export class Event {
         ev.vl = val.getI32("vl", 0);
         ev.detail = val.getStringOr("detail", "");
         ev.server = val.getStringOr("server", "");
+        break;
+      case EventKind.Vanish:
+        ev.vanished = val.getBool("vanished", false);
         break;
       default:
         break;

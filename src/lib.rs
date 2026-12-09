@@ -32,5 +32,6 @@ pub mod tab;
 pub mod teams;
 #[cfg(test)]
 mod tests;
+pub mod vanish;
 pub mod versions;
 pub mod world;

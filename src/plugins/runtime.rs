@@ -36,6 +36,8 @@ const RESERVED_COMMANDS: &[&str] = &[
     "restart",
     "ac",
     "anticheat",
+    "vanish",
+    "v",
 ];
 
 static NEXT_PLUGIN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);

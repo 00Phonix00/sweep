@@ -35,6 +35,7 @@ export {
   hasPermission,
   http,
   info,
+  isVanished,
   kick,
   lastError,
   loginDecision,
@@ -61,6 +62,7 @@ export {
   servers,
   timeMs,
   transfer,
+  vanish,
   warn,
 } from "./host";
 export {

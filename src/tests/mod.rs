@@ -17,3 +17,4 @@ mod plugins_core;
 mod plugins_hud_ui;
 mod plugins_lifecycle;
 mod switching;
+mod vanish;

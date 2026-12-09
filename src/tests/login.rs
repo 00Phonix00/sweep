@@ -64,6 +64,7 @@ async fn full_session() {
         limbo: Default::default(),
         floodgate: Default::default(),
         anticheat: Default::default(),
+        vanish: Default::default(),
     };
     let perms_dir = tempfile::tempdir().unwrap();
     let perms = test_perms(perms_dir.path()).await;

@@ -133,6 +133,7 @@ import {
   http,
   hudSettings,
   info,
+  isVanished,
   kick,
   lastError,
   loginDecision,
@@ -171,6 +172,7 @@ import {
   timeMs,
   title,
   transfer,
+  vanish,
   warn,
 } from "./assembly";
 
@@ -200,6 +202,7 @@ export function manifest(): Manifest {
       EventKind.ServerStatus,
       EventKind.PlayerCommand,
       EventKind.AnticheatFlag,
+      EventKind.Vanish,
     ])
     .command(new Command("cmd").alias("c").aliases(["cc"]))
     .channel("test:chan")
@@ -290,6 +293,15 @@ export function onEvent(e: Event): Response | null {
       return e.check == "cancelme"
         ? Response.cancel()
         : Response.reply("ac=" + e.check + ":" + e.vl.toString() + ":" + e.server + ":" + e.detail);
+    case EventKind.Vanish:
+      return Response.reply(
+        "vanish=" +
+          (e.player !== null ? e.player!.name : "?") +
+          ":" +
+          (e.vanished ? "1" : "0") +
+          ":" +
+          (e.player !== null && e.player!.vanished ? "1" : "0")
+      );
     case EventKind.HttpResponse:
       return Response.reply(
         e.httpId.toString() + ":" + e.status.toString() + ":" + e.body + ":" + (e.error !== null ? e.error! : "ok")
@@ -522,6 +534,9 @@ export function testAllHostCalls(): bool {
   if (!anticheatExempt("Notch", 30, "fly")) return false;
   if (!anticheatReset("Notch")) return false;
 
+  if (!vanish("Notch", true)) return false;
+  if (!isVanished("Notch")) return false;
+
   const custom = hostCall(JsonValue.object().setString("op", "custom_ping"));
   if (!custom.getBool("pong")) return false;
 
@@ -692,7 +707,7 @@ test("PDK parses all Event variants and builds all Response variants", async () 
   ]) {
     assert.deepEqual(
       plugin.sweepEvent({ event: "enable", reason }),
-      { reply: `enable:${reason}:${code}:1.9` }
+      { reply: `enable:${reason}:${code}:1.10` }
     );
   }
   assert.ok(manifest.events.includes("disable"));
@@ -741,6 +756,15 @@ test("PDK parses all Event variants and builds all Response variants", async () 
       server: "lobby",
     }),
     { cancel: true }
+  );
+  assert.ok(manifest.events.includes("vanish"));
+  assert.deepEqual(
+    plugin.sweepEvent({
+      event: "vanish",
+      player: { ...playerJson, vanished: true },
+      vanished: true,
+    }),
+    { reply: "vanish=Notch:1:1" }
   );
   assert.deepEqual(
     plugin.sweepEvent({ event: "http_response", id: 7, status: 200, body: "ok", error: null }),
@@ -883,6 +907,8 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
           checks: { speed: 4, fly: 3 },
           exempt: false,
         };
+      case "is_vanished":
+        return true;
       case "custom_ping":
         return { pong: true };
       default:
@@ -1007,6 +1033,15 @@ test("PDK host helpers emit exact wire JSON for every API 1.0–1.6 operation", 
   });
   assert.deepEqual(byOp.get("anticheat_reset")[0], {
     op: "anticheat_reset",
+    player: "Notch",
+  });
+  assert.deepEqual(byOp.get("vanish")[0], {
+    op: "vanish",
+    player: "Notch",
+    vanished: true,
+  });
+  assert.deepEqual(byOp.get("is_vanished")[0], {
+    op: "is_vanished",
     player: "Notch",
   });
   assert.deepEqual(byOp.get("custom_ping")[0], { op: "custom_ping" });

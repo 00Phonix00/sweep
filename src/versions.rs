@@ -172,6 +172,9 @@ pub struct Ids {
     pub play_sb_vehicle_move: i32,
     pub play_sb_use_item: i32,
     pub play_cb_container_set_slot: i32,
+
+    // Integrated vanish.
+    pub play_cb_entity_equipment: i32,
 }
 
 /// Picks the id of the last entry whose version is <= `protocol`.
@@ -1140,6 +1143,19 @@ pub fn ids(protocol: i32) -> Option<Ids> {
             ],
         ),
         play_cb_container_set_slot: pick(pr, &[(V1_20_2, 0x15), (V1_21_5, 0x14)]),
+        play_cb_entity_equipment: pick(
+            pr,
+            &[
+                (V1_20_2, 0x57),
+                (V1_20_3, 0x59),
+                (V1_20_5, 0x5B),
+                (V1_21_2, 0x60),
+                (V1_21_5, 0x5F),
+                (V1_21_9, 0x64),
+                (V26_1, 0x66),
+                (V26_3, 0x68),
+            ],
+        ),
     })
 }
 
@@ -1232,6 +1248,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x6D);
         assert_eq!(v.play_cb_set_passengers, 0x5B);
         assert_eq!(v.play_cb_explosion, Some(0x1E));
+        assert_eq!(v.play_cb_entity_equipment, 0x57);
 
         let v = ids(765).unwrap(); // 1.20.3-1.20.4
         assert_eq!(v.play_cb_update_objectives, 0x5C);
@@ -1266,6 +1283,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x71);
         assert_eq!(v.play_cb_set_passengers, 0x5D);
         assert_eq!(v.play_cb_explosion, Some(0x1E));
+        assert_eq!(v.play_cb_entity_equipment, 0x59);
 
         let v = ids(769).unwrap(); // 1.21.4
         assert_eq!(v.play_sb_player_action, 0x27);
@@ -1286,6 +1304,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x7C);
         assert_eq!(v.play_cb_set_passengers, 0x65);
         assert_eq!(v.play_cb_explosion, Some(0x21));
+        assert_eq!(v.play_cb_entity_equipment, 0x60);
         assert_eq!(v.play_cb_remove_entities, 0x47);
         assert_eq!(v.play_cb_head_rotation, 0x4D);
         assert_eq!(v.play_cb_entity_rotation, 0x32);
@@ -1336,6 +1355,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x81);
         assert_eq!(v.play_cb_set_passengers, 0x69);
         assert_eq!(v.play_cb_explosion, Some(0x24));
+        assert_eq!(v.play_cb_entity_equipment, 0x64);
         assert_eq!(v.play_cb_remove_entities, 0x4B);
         assert_eq!(v.play_cb_head_rotation, 0x51);
         assert_eq!(v.play_cb_entity_rotation, 0x36);
@@ -1393,6 +1413,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x75);
         assert_eq!(v.play_cb_set_passengers, 0x5F);
         assert_eq!(v.play_cb_explosion, Some(0x20));
+        assert_eq!(v.play_cb_entity_equipment, 0x5B);
 
         let v = ids(768).unwrap(); // 1.21.2-1.21.3
         assert_eq!(v.play_cb_block_change, 0x09);
@@ -1420,6 +1441,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x7C);
         assert_eq!(v.play_cb_set_passengers, 0x65);
         assert_eq!(v.play_cb_explosion, Some(0x21));
+        assert_eq!(v.play_cb_entity_equipment, 0x60);
         assert_eq!(v.play_cb_remove_entities, 0x47);
         assert_eq!(v.play_cb_head_rotation, 0x4D);
         assert_eq!(v.play_cb_entity_rotation, 0x32);
@@ -1461,6 +1483,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x7C);
         assert_eq!(v.play_cb_set_passengers, 0x64);
         assert_eq!(v.play_cb_explosion, Some(0x20));
+        assert_eq!(v.play_cb_entity_equipment, 0x5F);
         assert_eq!(v.play_cb_remove_entities, 0x46);
         assert_eq!(v.play_cb_head_rotation, 0x4C);
         assert_eq!(v.play_cb_entity_rotation, 0x31);
@@ -1500,6 +1523,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x7C);
         assert_eq!(v.play_cb_set_passengers, 0x64);
         assert_eq!(v.play_cb_explosion, Some(0x20));
+        assert_eq!(v.play_cb_entity_equipment, 0x5F);
         assert_eq!(v.play_cb_remove_entities, 0x46);
         assert_eq!(v.play_cb_head_rotation, 0x4C);
         assert_eq!(v.play_cb_entity_rotation, 0x31);
@@ -1528,6 +1552,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x83);
         assert_eq!(v.play_cb_set_passengers, 0x6B);
         assert_eq!(v.play_cb_explosion, Some(0x24));
+        assert_eq!(v.play_cb_entity_equipment, 0x66);
         assert_eq!(v.play_cb_remove_entities, 0x4D);
         assert_eq!(v.play_cb_head_rotation, 0x53);
         assert_eq!(v.play_cb_entity_rotation, 0x38);
@@ -1583,6 +1608,7 @@ mod tests {
         assert_eq!(v.play_cb_update_attributes, 0x83);
         assert_eq!(v.play_cb_set_passengers, 0x6B);
         assert_eq!(v.play_cb_explosion, Some(0x24));
+        assert_eq!(v.play_cb_entity_equipment, 0x66);
         assert_eq!(v.play_cb_remove_entities, 0x4D);
         assert_eq!(v.play_cb_head_rotation, 0x53);
         assert_eq!(v.play_cb_entity_rotation, 0x38);
@@ -1759,5 +1785,6 @@ mod tests {
                 "play_cb_container_set_slot for {proto}"
             );
         }
+        assert_eq!(v.play_cb_entity_equipment, 0x68);
     }
 }

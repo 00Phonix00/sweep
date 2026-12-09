@@ -39,7 +39,7 @@ enabled = false
 bind = "127.0.0.1:9225"
 ```
 
-- `GET /metrics` — Prometheus text exposition format (`text/plain; version=0.0.4`).
+- `GET /metrics` — Prometheus text exposition format (`text/plain; version=0.0.4`), including connection/login counters, per-server player gauges, anti-cheat counters, plugin failure counters, and `sweep_disconnects_total{reason}` tracking timeouts and disconnect causes (such as `login_timeout`, `backend_login_timeout`, `backend_config_timeout`, `backend_idle_timeout`, `client_read_timeout`, `client_send_buffer_exceeded`, `backend_send_buffer_exceeded`, `protocol_error`, `client_protocol_error`, `backend_protocol_error`).
 - `GET /healthz` and `GET /readyz` — lightweight liveness/readiness probes returning `200 OK` with `ok\n` (useful for Kubernetes, Docker, and load balancers).
 
 Keep the metrics bind address private (for example bound to `127.0.0.1` or an internal network interface).
@@ -47,9 +47,27 @@ Keep the metrics bind address private (for example bound to `127.0.0.1` or an in
 ## Signals, Timeouts, and Logging
 
 - **Signals (Unix):** `SIGINT` (`Ctrl-C`) and `SIGTERM` trigger a graceful shutdown (kicking connected players with a shutdown message before exiting). `SIGHUP` reloads `sweep.toml` in place, matching the `reload` command.
-- **Play read timeout:** `read_timeout_secs` (default `30`, `0` disables) closes stalled Play connections that stop sending data, preventing leaked sessions.
+- **Play and backend timeouts:** `read_timeout_secs` (default `30`, `0` disables) closes stalled client Play connections. `[timeouts] backend_login_ms` (default `10000`) bounds backend TCP connect, login handshake, and configuration completion before falling back to the next `try` server or limbo. `[timeouts] backend_idle_ms` (default `30000`) detects silent/hung backends during Play and triggers normal fallback/limbo recovery.
+- **Bounded outbound buffers:** `[limits] client_send_buffer_bytes` (default `8388608`, 8 MiB) caps queued outbound data per client and per backend so a peer that stops reading (full TCP window) is disconnected promptly without growing memory or blocking other players.
 - **Structured JSON logging:** pass `--log-format json` on the CLI or set `SWEEP_LOG_FORMAT=json` in the environment to emit newline-delimited JSON logs for log aggregators (Loki, Datadog, CloudWatch, etc.).
 - **Config validation:** run `sweep --check [path/to/sweep.toml]` in CI or before reloading to verify syntax and values without starting the proxy.
+
+## Runtime Kill Switches (`feature`)
+
+Operators can disable or re-enable major subsystems at runtime without restarting the proxy or editing `sweep.toml`, via either the interactive console or `sweep ctl`:
+
+```sh
+sweep ctl feature status
+sweep ctl feature disable anticheat
+sweep ctl feature disable vanish
+sweep ctl feature disable plugins
+sweep ctl feature disable limbo
+sweep ctl feature enable anticheat
+```
+
+- Subsystems: `anticheat`, `vanish`, `plugins`, `limbo`.
+- Each switch flips an atomic flag checked directly at the subsystem's entry points, so disabling takes effect immediately for active sessions (returning packet handling to the zero-copy passthrough path where applicable).
+- Runtime kill switches stay in effect across `reload` / `SIGHUP` until explicitly re-enabled with `feature enable <name>` or the proxy restarts.
 
 ## Headless Control Socket (`sweep ctl`)
 

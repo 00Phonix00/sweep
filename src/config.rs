@@ -31,6 +31,27 @@ pub enum Forwarding {
     Modern,
 }
 
+/// `[timeouts]` in sweep.toml.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimeoutsConfig {
+    /// Timeout in milliseconds for backend TCP connect, login handshake, and
+    /// configuration completion (0 disables).
+    pub backend_login_ms: u64,
+    /// Timeout in milliseconds of backend silence during Play before treating the
+    /// backend as crashed and falling back (0 disables).
+    pub backend_idle_ms: u64,
+}
+
+impl Default for TimeoutsConfig {
+    fn default() -> Self {
+        Self {
+            backend_login_ms: 10_000,
+            backend_idle_ms: 30_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -98,6 +119,9 @@ pub struct Config {
     /// Login protection.
     #[serde(default)]
     pub limits: crate::limits::LimitsConfig,
+    /// Backend connection and idle timeouts.
+    #[serde(default)]
+    pub timeouts: TimeoutsConfig,
     /// Server groups for load balancing.
     #[serde(default)]
     pub groups: crate::balance::GroupsConfig,
@@ -239,8 +263,15 @@ logins_per_ip_per_min = 10
 logins_per_sec = 50
 max_connections_per_ip = 8
 login_timeout_secs = 30
+# Max queued outbound bytes per client (and per backend) before disconnecting a stalled peer (0 disables).
+client_send_buffer_bytes = 8388608
 # IPs or CIDR ranges that bypass limits (e.g. ["127.0.0.1", "10.0.0.0/8", "::1"]).
 exempt = []
+
+# Backend connection and idle timeouts in milliseconds (0 disables).
+[timeouts]
+backend_login_ms = 10000
+backend_idle_ms = 30000
 
 # Prometheus metrics at http://<bind>/metrics. Keep it private.
 [metrics]
@@ -602,6 +633,9 @@ mod tests {
         assert!(!cfg.kick_existing_player);
         assert!(cfg.accept_transfers);
         assert_eq!(cfg.ping_passthrough, PingPassthrough::Disabled);
+        assert_eq!(cfg.timeouts.backend_login_ms, 10_000);
+        assert_eq!(cfg.timeouts.backend_idle_ms, 30_000);
+        assert_eq!(cfg.limits.client_send_buffer_bytes, 8 * 1024 * 1024);
     }
 
     #[test]

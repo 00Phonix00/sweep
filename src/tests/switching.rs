@@ -708,6 +708,7 @@ async fn play_read_timeout_closes_silent_session() {
             exempt: vec!["127.0.0.0/8".into(), "::1".into()],
             ..Default::default()
         },
+        timeouts: Default::default(),
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),

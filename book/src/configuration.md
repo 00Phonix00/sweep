@@ -106,8 +106,15 @@ logins_per_ip_per_min = 10
 logins_per_sec = 50
 max_connections_per_ip = 8
 login_timeout_secs = 30
+# Max queued outbound bytes per client (and per backend) before disconnecting a stalled peer (0 disables).
+client_send_buffer_bytes = 8388608
 # IPs or CIDR ranges that bypass limits (e.g. ["127.0.0.1", "10.0.0.0/8", "::1"]).
 exempt = []
+
+# Backend connection and idle timeouts in milliseconds (0 disables).
+[timeouts]
+backend_login_ms = 10000
+backend_idle_ms = 30000
 
 # Prometheus metrics at http://<bind>/metrics. Keep it private.
 [metrics]
@@ -236,16 +243,26 @@ Defines server groups for load balancing. A group name works anywhere a server n
 
 ## `[limits]`
 
-Login protection settings. Setting any check to `0` disables that check.
+Login protection and per-connection resource limits. Setting any check to `0` disables that check.
 
-| Option | Default |
-| --- | --- |
-| `connections_per_ip_per_sec` | `5` |
-| `logins_per_ip_per_min` | `10` |
-| `logins_per_sec` | `50` |
-| `max_connections_per_ip` | `8` |
-| `login_timeout_secs` | `30` |
-| `exempt` | `[]` |
+| Option | Default | Description |
+| --- | --- | --- |
+| `connections_per_ip_per_sec` | `5` | New TCP connections allowed per IP per second (burst `2x`). |
+| `logins_per_ip_per_min` | `10` | Login attempts allowed per IP per minute. |
+| `logins_per_sec` | `50` | Global login attempts per second across all IPs. |
+| `max_connections_per_ip` | `8` | Maximum concurrent open connections per IP (or IPv6 `/64`). |
+| `login_timeout_secs` | `30` | Maximum seconds allowed to finish handshake and login (covers slowloris and partial frames). |
+| `client_send_buffer_bytes` | `8388608` (8 MiB) | Maximum queued outbound bytes per client (and per backend) before disconnecting a stalled peer whose TCP window is full. |
+| `exempt` | `[]` | IPs or CIDR ranges bypassing connection and login rate limits. |
+
+## `[timeouts]`
+
+Backend connection, configuration, and play idle timeouts in milliseconds. Setting an option to `0` disables that timeout.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `backend_login_ms` | `10000` | Maximum time in milliseconds for backend TCP connect, login handshake, and configuration completion before failing over to the next `try` server or limbo. |
+| `backend_idle_ms` | `30000` | Maximum silence in milliseconds from a backend during Play (no packets or keep-alives) before treating it as crashed and running fallback/limbo reconnect logic. |
 
 ## `[metrics]`
 

@@ -16,9 +16,11 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use crate::protocol::{Packet, Reader, peek_varint, write_varint};
 
 /// Largest frame the protocol allows (3-byte VarInt length).
-const MAX_FRAME: usize = 2_097_151;
-/// Largest uncompressed packet the vanilla client/server accept.
-const MAX_UNCOMPRESSED: usize = 8_388_608;
+pub const MAX_FRAME: usize = 2_097_151;
+/// Largest uncompressed packet the vanilla client/server accept (8 MiB, vanilla 1.20.2+).
+pub const MAX_UNCOMPRESSED: usize = 8_388_608;
+/// Maximum frame length accepted before a client finishes login (Handshake, Status, Login).
+pub const PRE_LOGIN_MAX_FRAME: usize = 64 * 1024;
 
 /// AES-128 in CFB8 mode, as used by Minecraft (key == IV).
 pub struct Cfb8 {
@@ -116,9 +118,14 @@ impl RawPacket {
         let body_slice = &self.frame[self.header_len + self.data_len_varint_len..];
         let decompressed;
         let body = if self.is_zlib {
-            let mut out = Vec::with_capacity(self.uncompressed_len);
+            ensure!(
+                self.uncompressed_len <= MAX_UNCOMPRESSED,
+                "bad uncompressed length {}",
+                self.uncompressed_len
+            );
+            let mut out = Vec::with_capacity(self.uncompressed_len.min(64 * 1024));
             ZlibDecoder::new(body_slice)
-                .take(MAX_UNCOMPRESSED as u64 + 1)
+                .take(self.uncompressed_len as u64 + 1)
                 .read_to_end(&mut out)
                 .context("zlib")?;
             ensure!(
@@ -200,10 +207,31 @@ pub struct PacketReader {
     buf: BytesMut,
     cipher: Option<Cfb8>,
     compression: bool,
-    decompress: Decompress,
+    decompress: Option<Decompress>,
+    max_frame: usize,
 }
 
 impl PacketReader {
+    /// Sets the maximum frame length accepted by this reader (clamped to [`MAX_FRAME`]).
+    pub fn set_max_frame(&mut self, max_frame: usize) {
+        self.max_frame = max_frame.min(MAX_FRAME);
+    }
+
+    /// Returns the currently allocated read buffer capacity in bytes.
+    pub fn buffer_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> OwnedReadHalf {
+        self.inner
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_decompress(&self) -> bool {
+        self.decompress.is_some()
+    }
+
     /// Reads the next packet. `Ok(None)` means the peer closed the connection.
     pub async fn read(&mut self) -> Result<Option<Packet>> {
         match self.read_raw().await? {
@@ -218,7 +246,7 @@ impl PacketReader {
         loop {
             if let Some((len, n)) = peek_varint(&self.buf)? {
                 ensure!(
-                    len >= 0 && (len as usize) <= MAX_FRAME,
+                    len >= 0 && (len as usize) <= self.max_frame,
                     "bad frame length {len}"
                 );
                 let total = n + len as usize;
@@ -228,7 +256,12 @@ impl PacketReader {
                 }
             }
             let start = self.buf.len();
-            self.buf.reserve(16 * 1024);
+            let reserve = if self.buf.is_empty() {
+                self.max_frame.min(1024)
+            } else {
+                self.max_frame.min(16 * 1024)
+            };
+            self.buf.reserve(reserve);
             if self.inner.read_buf(&mut self.buf).await? == 0 {
                 return Ok(None);
             }
@@ -264,7 +297,8 @@ impl PacketReader {
                     data_len > 0 && (data_len as usize) <= MAX_UNCOMPRESSED,
                     "bad uncompressed length {data_len}"
                 );
-                let (id, id_len) = peek_compressed_packet_id(&mut self.decompress, after_dl)?;
+                let dec = self.decompress.get_or_insert_with(|| Decompress::new(true));
+                let (id, id_len) = peek_compressed_packet_id(dec, after_dl)?;
                 let uncompressed_len = data_len as usize;
                 ensure!(uncompressed_len >= id_len, "uncompressed length mismatch");
                 Ok(RawPacket {
@@ -383,6 +417,11 @@ impl PacketWriter {
         self.inner.write_all(bytes).await.unwrap();
     }
 
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> OwnedWriteHalf {
+        self.inner
+    }
+
     fn encode(&self, packet: &Packet) -> Result<Vec<u8>> {
         let mut body = Vec::with_capacity(packet.data.len() + 5);
         write_varint(&mut body, packet.id);
@@ -436,7 +475,8 @@ impl Conn {
                 buf: BytesMut::new(),
                 cipher: None,
                 compression: false,
-                decompress: Decompress::new(true),
+                decompress: None,
+                max_frame: MAX_FRAME,
             },
             writer: PacketWriter {
                 inner: w,
@@ -452,6 +492,11 @@ impl Conn {
 
     pub async fn send(&mut self, packet: &Packet) -> Result<()> {
         self.writer.write(packet).await
+    }
+
+    /// Sets the maximum frame length accepted by the reader (clamped to [`MAX_FRAME`]).
+    pub fn set_max_frame(&mut self, max_frame: usize) {
+        self.reader.set_max_frame(max_frame);
     }
 
     /// A negative threshold disables compression.

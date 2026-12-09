@@ -1431,6 +1431,7 @@ async fn plugin_trap_increments_proxy_plugin_failure_metric() {
         bungee_plugin_channel: true,
         accept_transfers: true,
         limits: Default::default(),
+        timeouts: Default::default(),
         groups: Default::default(),
         metrics: Default::default(),
         limbo: Default::default(),

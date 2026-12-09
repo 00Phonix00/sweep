@@ -1,0 +1,7 @@
+# Use the CPU's ARMv8 AES instructions for connection encryption on 64-bit ARM (Apple Silicon,
+# Ampere, Graviton, Raspberry Pi 4/5). Without this flag the `aes` 0.8 crate always uses its
+# software implementation on aarch64, which is 30-100x slower. Support is still detected at
+# runtime, so the binary also runs on ARM CPUs without the AES extension. x86_64 detects
+# AES-NI at runtime without any flag.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8"]

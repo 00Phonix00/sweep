@@ -259,6 +259,7 @@ async fn start_proxy_in_dir(
         floodgate: Default::default(),
         anticheat: Default::default(),
         vanish: vanish_cfg,
+        diagnostics: Default::default(),
     };
     cfg.prepare(dir).unwrap();
     let perms = test_perms(dir).await;

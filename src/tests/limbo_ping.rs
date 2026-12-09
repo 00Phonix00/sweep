@@ -892,6 +892,7 @@ async fn limbo_capture_persisted_and_reloaded() {
         floodgate: Default::default(),
         anticheat: Default::default(),
         vanish: Default::default(),
+        diagnostics: Default::default(),
         limbo: crate::limbo::LimboConfig {
             enabled: true,
             join_when_down: true,

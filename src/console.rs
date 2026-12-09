@@ -42,6 +42,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             "vanish <player|list>        toggle player vanish or list vanished players".into(),
             "plugin <...>                list, load, reload, or unload plugins".into(),
             "plugins                     list loaded plugins".into(),
+            "report                      write a sanitized diagnostic report bundle".into(),
             "reload                      reload sweep.toml".into(),
             "restart                     restart the proxy without dropping clients (Unix)".into(),
             "stop                        shut down the proxy".into(),
@@ -68,6 +69,7 @@ pub async fn execute(proxy: &Proxy, line: &str) -> Outcome {
             Outcome::Lines(admin::plugin_command(proxy, &args).await)
         }
         "plugins" => Outcome::Lines(cmd_plugins(proxy)),
+        "report" => Outcome::Lines(cmd_report(proxy, rest)),
         "reload" => Outcome::Lines(cmd_reload(proxy)),
         "restart" => {
             #[cfg(unix)]
@@ -261,6 +263,16 @@ fn cmd_plugins(proxy: &Proxy) -> Vec<String> {
         }
     }
     lines
+}
+
+pub fn cmd_report(proxy: &Proxy, rest: &str) -> Vec<String> {
+    if !rest.trim().is_empty() {
+        return vec!["usage: report".into()];
+    }
+    match crate::crash::write_diagnostic_report(proxy) {
+        Ok(path) => vec![format!("diagnostic report written to {}", path.display())],
+        Err(e) => vec![format!("failed to write diagnostic report: {e:#}")],
+    }
 }
 
 pub fn cmd_reload(proxy: &Proxy) -> Vec<String> {

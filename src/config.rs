@@ -116,6 +116,9 @@ pub struct Config {
     /// Integrated proxy-level `/vanish`.
     #[serde(default)]
     pub vanish: crate::vanish::VanishConfig,
+    /// Crash reports and diagnostic bundles.
+    #[serde(default)]
+    pub diagnostics: crate::crash::DiagnosticsConfig,
     /// The favicon as a data URL, read from `favicon` when loading.
     #[serde(skip)]
     pub favicon_data: Option<String>,
@@ -345,6 +348,11 @@ enabled = true
 auto_vanish_permission = "sweep.vanish.auto"
 actionbar = "&7You are vanished"
 storage_file = "vanish.json"
+
+# Crash reports and on-demand diagnostic bundles (`report` / `/sweep report`).
+[diagnostics]
+crash_dir = "crash-reports"
+include_player_names = false
 "#
     )
 }
@@ -568,6 +576,9 @@ impl Config {
             || !self.limbo.pitch.is_finite()
         {
             bail!("limbo coordinates and orientation must be finite numbers");
+        }
+        if self.diagnostics.crash_dir.trim().is_empty() {
+            bail!("diagnostics.crash_dir must not be empty");
         }
         self.anticheat.validate()?;
         Ok(())

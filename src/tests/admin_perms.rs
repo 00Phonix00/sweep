@@ -133,6 +133,7 @@ async fn console_commands() {
         floodgate: Default::default(),
         anticheat: Default::default(),
         vanish: Default::default(),
+        diagnostics: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let perms = test_perms(dir.path()).await;
@@ -506,6 +507,7 @@ async fn control_socket_round_trip_and_permissions() {
         floodgate: Default::default(),
         anticheat: Default::default(),
         vanish: Default::default(),
+        diagnostics: Default::default(),
     };
     let perms = test_perms(dir.path()).await;
     let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());

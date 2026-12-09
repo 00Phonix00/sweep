@@ -1114,6 +1114,46 @@ impl Proxy {
         self.cfg.read().unwrap().clone()
     }
 
+    /// Panic-safe snapshot of proxy state for crash and diagnostic reports.
+    pub fn diagnostics_snapshot(&self) -> crate::crash::ProxyDiagnostics {
+        let cfg = self.cfg.try_read().ok().map(|g| Arc::clone(&*g));
+        let data_dir = match self.config_path.as_deref().and_then(Path::parent) {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => cfg
+                .as_deref()
+                .and_then(|c| {
+                    let p = Path::new(&c.plugins_dir);
+                    p.is_absolute().then(|| p.parent()).flatten()
+                })
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(".")),
+        };
+        let players = self.players.try_lock().ok().map(|guard| {
+            guard
+                .values()
+                .map(|p| crate::crash::PlayerDiag {
+                    name: p.name.clone(),
+                    ip: p.ip.clone(),
+                    protocol: p.protocol,
+                    server: p.server.clone(),
+                })
+                .collect()
+        });
+        let plugins_arc = self.plugins.try_read().ok().map(|g| Arc::clone(&*g));
+        let plugins = plugins_arc.as_deref().map(Plugins::list);
+        let limbo_active = cfg
+            .as_deref()
+            .map(|c| c.limbo.enabled || plugins_arc.as_deref().is_some_and(Plugins::wants_limbo));
+        crate::crash::ProxyDiagnostics {
+            config_path: self.config_path.clone(),
+            data_dir,
+            cfg,
+            players,
+            plugins,
+            limbo_active,
+        }
+    }
+
     pub fn reload(&self) -> Result<Vec<String>> {
         let path = self.config_path.as_deref().context("no config file")?;
         let old_key = self.cfg().floodgate.key.clone();
@@ -10188,6 +10228,9 @@ impl Session<'_> {
         if self.has_perm("sweep.command.restart", false) {
             cmds.push("restart".into());
         }
+        if self.has_perm("sweep.command.report", false) {
+            cmds.push("sweep".into());
+        }
         for cmd in self.proxy.plugins().commands() {
             if cmd
                 .permission
@@ -10224,6 +10267,7 @@ impl Session<'_> {
             AntiCheat,
             Vanish,
             Restart,
+            Sweep,
             Plugin(crate::plugins::CommandInfo),
         }
 
@@ -10239,6 +10283,7 @@ impl Session<'_> {
             "ac" | "anticheat" => Kind::AntiCheat,
             "vanish" | "v" => Kind::Vanish,
             "restart" => Kind::Restart,
+            "sweep" => Kind::Sweep,
             _ => match self
                 .proxy
                 .plugins()
@@ -10481,6 +10526,16 @@ impl Session<'_> {
                     }
                 }
             }
+            Kind::Sweep => {
+                if !self.has_perm("sweep.command.report", false) {
+                    self.message(&messages::no_permission()).await?;
+                    return Ok(true);
+                }
+                let lines = crate::crash::in_game_sweep_command(self.proxy, rest);
+                if !lines.is_empty() {
+                    self.message(&messages::command_lines(&lines)).await?;
+                }
+            }
             Kind::Plugin(cmd) => {
                 if let Some(perm) = &cmd.permission
                     && !self.has_perm(perm, false)
@@ -10702,6 +10757,9 @@ impl Session<'_> {
             "glist" => self.has_perm("sweep.command.glist", false).then(Vec::new),
             "alert" => self.has_perm("sweep.command.alert", false).then(Vec::new),
             "restart" => self.has_perm("sweep.command.restart", false).then(Vec::new),
+            "sweep" => self
+                .has_perm("sweep.command.report", false)
+                .then(|| crate::crash::sweep_suggestions(&args)),
             _ => {
                 let cmd = self
                     .proxy
@@ -10934,6 +10992,7 @@ mod limbo_reconnect_tests {
             floodgate: Default::default(),
             anticheat: Default::default(),
             vanish: Default::default(),
+            diagnostics: Default::default(),
             favicon_data: None,
         }
     }

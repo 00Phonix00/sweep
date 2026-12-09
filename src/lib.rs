@@ -10,6 +10,7 @@ pub mod component;
 pub mod config;
 pub mod console;
 pub mod control;
+pub mod crash;
 pub mod floodgate;
 pub mod gui;
 pub mod hud;

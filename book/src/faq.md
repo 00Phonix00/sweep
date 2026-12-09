@@ -23,3 +23,14 @@ Only if Sweep and every backend server run on the same host. Across separate mac
 ## Why did my plugin get disabled?
 
 If a plugin traps, exceeds the 50-million fuel limit, exceeds the 64 MiB memory cap, or returns an invalid response 5 times in a row, Sweep disables it. Check Sweep's log output for details, fix the issue, and run `plugin reload <name>` (or restart Sweep) to load a fresh instance.
+
+## Reporting a bug
+
+To report a crash or bug, include a Sweep diagnostic report bundle alongside your reproduction steps:
+
+1. **If Sweep panicked:** check `crash-reports/` next to `sweep.toml` (or the directory configured under `[diagnostics] crash_dir`) for `crash-YYYYMMDD-HHMMSS-<id>.txt`. Sweep also logs the exact file path when the panic is caught.
+2. **For non-crash bugs:** generate an on-demand bundle using any of:
+   - Console: `report`
+   - Headless CLI: `sweep ctl report`
+   - In game: `/sweep report` (requires `sweep.command.report`)
+3. **Review and attach:** Sweep automatically redacts secrets, passwords, tokens, keys, and URL credentials, replaces player IPs with hash prefixes, and omits player names unless `[diagnostics] include_player_names = true`. Review the `.txt` file to confirm nothing sensitive remains, then open a bug report on [GitHub Issues](https://github.com/00Phonix00/sweep/issues/new?template=bug_report.yml) with the report file, `sweep --version`, and steps to reproduce.

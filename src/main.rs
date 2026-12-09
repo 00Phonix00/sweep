@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use sweep::{config, console, control, metrics, perms, ping, plugins, session, versions};
+use sweep::{config, console, control, crash, metrics, perms, ping, plugins, session, versions};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -253,20 +253,26 @@ where
 }
 
 fn init_logging(format: LogFormat) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let ring = crash::log_ring_layer();
     match format {
         LogFormat::Text => {
             use std::io::IsTerminal;
             let ansi = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-            tracing_subscriber::fmt()
-                .event_format(ConsoleFormat { ansi })
-                .with_env_filter(filter)
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().event_format(ConsoleFormat { ansi }))
+                .with(ring)
                 .init();
         }
         LogFormat::Json => {
-            tracing_subscriber::fmt()
-                .json()
-                .with_env_filter(filter)
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().json())
+                .with(ring)
                 .init();
         }
     }
@@ -342,13 +348,14 @@ async fn main() -> Result<()> {
     };
 
     init_logging(log_format);
+    let config_dir = config_parent_dir(&path);
+    crash::install_panic_hook(config_dir.join("crash-reports"), Some(path.clone()));
 
     #[cfg(unix)]
     let restart_exe = resolve_startup_exe(&arg0)?;
     let resume_key = take_resume_key_from_env();
 
     let cfg = config::Config::load_or_create(&path)?;
-    let config_dir = config_parent_dir(&path);
     let permissions = Arc::new(perms::Permissions::open(&cfg.permissions, &config_dir).await?);
     let sync_secs = cfg.permissions.sync_interval_secs;
     let plugins_dir = config_dir.join(&cfg.plugins_dir);
@@ -362,6 +369,7 @@ async fn main() -> Result<()> {
     proxy_inner.set_restart_tx(restart_tx);
     let proxy = Arc::new(proxy_inner);
     proxy.bind_self();
+    crash::register_proxy(&proxy);
     let loaded_plugins = plugins::Plugins::load_dir(&plugins_dir, proxy.as_ref())?;
     let plugin_count = loaded_plugins.list().len();
     proxy.set_plugins(loaded_plugins);

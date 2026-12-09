@@ -1,0 +1,68 @@
+name: Bug report
+description: Report a crash or unexpected behavior in Sweep
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach a Sweep crash or diagnostic report bundle whenever possible:
+        - After a crash, Sweep automatically writes a file to `crash-reports/crash-YYYYMMDD-HHMMSS-<id>.txt`.
+        - For non-crash bugs, generate one on demand with `report` in the console, `sweep ctl report`, or `/sweep report` in game (permission `sweep.command.report`).
+
+        Sweep automatically redacts secrets, passwords, tokens, keys, and URL credentials, hashes player IPs, and omits player names by default. Please still review the file before uploading.
+
+  - type: input
+    id: version
+    attributes:
+      label: Sweep version
+      description: Output of `sweep --version` (or the `Sweep Version` line from your report bundle).
+      placeholder: "e.g. sweep 0.4.9 (commit abcdef123456)"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Client and backend versions
+      description: Minecraft client version(s), backend software and version (e.g. Paper 1.21.11), and OS/arch.
+      placeholder: "e.g. Vanilla 1.21.11 -> Paper 1.21.11 on Linux x86_64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to trigger the issue.
+      placeholder: |
+        1. Configure ...
+        2. Connect with ...
+        3. Run ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Crash or diagnostic report bundle
+      description: Paste the contents of the `.txt` file from `crash-reports/` or drag and drop the file here.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Loaded plugins, reverse proxies/load balancers (PROXY protocol, TCPShield, Geyser), or extra logs.
+    validations:
+      required: false

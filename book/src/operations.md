@@ -67,7 +67,28 @@ sweep ctl reload
 sweep ctl plugin reload all
 sweep ctl --socket /opt/sweep/sweep.sock servers
 sweep ctl --config /opt/sweep/sweep.toml perm sync
+sweep ctl report
 ```
+
+## Crash Reports and Diagnostic Bundles
+
+Sweep installs a panic hook at startup that automatically writes a crash report bundle when a panic occurs on any thread or Tokio task, while keeping per-session panics contained so other connected players are not disconnected.
+
+- **Automatic crash reports:** written to `<crash_dir>/crash-YYYYMMDD-HHMMSS-<id>.txt`, followed by a single log line pointing to the created file.
+- **On-demand diagnostic reports:** run `report` in the console, `sweep ctl report`, or `/sweep report` in game (requires `sweep.command.report`) to generate `<crash_dir>/report-YYYYMMDD-HHMMSS-<id>.txt` without a panic section for non-crash bug reports.
+- **Contents:** Sweep version (and git commit if built from git), Rust compiler version, OS/arch, uptime, panic message/location/thread/backtrace (for crashes), online player count and per-protocol/per-server counts, enabled features and loaded plugins (`name` + `version`), the last 200 log lines from an in-memory ring buffer, and a sanitized copy of `sweep.toml`.
+- **Automatic sanitization:** keys containing `secret`, `password`, `passwd`, `passphrase`, `token`, `key`, `credential`, `authorization`, or `cookie` are redacted, URL credentials (`user:pass@` and sensitive query parameters) are scrubbed, player IPs are replaced with salted SHA-256 hash prefixes (`ip:<hash>`), and player names are omitted by default.
+- **Rate limiting and rotation:** automatic crash reports are limited to at most 10 files per rolling hour, and `crash_dir` retains at most 50 report files (oldest deleted first).
+
+Configure the report directory and privacy behavior in `sweep.toml`:
+
+```toml
+[diagnostics]
+crash_dir = "crash-reports"
+include_player_names = false
+```
+
+Relative `crash_dir` paths are resolved against `sweep.toml`'s directory.
 
 ## Running in Docker
 

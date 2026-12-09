@@ -20,23 +20,74 @@ impl Packet {
     }
 }
 
-pub fn write_varint(buf: &mut Vec<u8>, value: i32) {
-    let mut v = value as u32;
-    loop {
-        if v & !0x7F == 0 {
-            buf.push(v as u8);
-            return;
-        }
-        buf.push((v as u8 & 0x7F) | 0x80);
-        v >>= 7;
+/// Returns the wire length in bytes of `value` encoded as a VarInt (1..=5).
+#[inline]
+pub fn varint_len(value: i32) -> usize {
+    let v = value as u32;
+    if v < 0x80 {
+        1
+    } else if v < 0x4000 {
+        2
+    } else if v < 0x0020_0000 {
+        3
+    } else if v < 0x1000_0000 {
+        4
+    } else {
+        5
     }
+}
+
+/// Encodes `value` as a VarInt into a 5-byte stack array, returning `(bytes, len)`.
+#[inline]
+pub fn encode_varint(value: i32) -> ([u8; 5], usize) {
+    let mut out = [0u8; 5];
+    let mut v = value as u32;
+    let mut i = 0;
+    loop {
+        if v < 0x80 {
+            out[i] = v as u8;
+            return (out, i + 1);
+        }
+        out[i] = (v as u8 & 0x7F) | 0x80;
+        v >>= 7;
+        i += 1;
+    }
+}
+
+#[inline]
+pub fn write_varint(buf: &mut Vec<u8>, value: i32) {
+    let v = value as u32;
+    if v < 0x80 {
+        buf.push(v as u8);
+        return;
+    }
+    let (bytes, len) = encode_varint(value);
+    buf.extend_from_slice(&bytes[..len]);
 }
 
 /// Tries to decode a VarInt at the start of `buf`.
 /// Returns `Ok(None)` when more bytes are needed, otherwise the value and its length.
+#[inline]
 pub fn peek_varint(buf: &[u8]) -> Result<Option<(i32, usize)>> {
-    let mut value: u32 = 0;
-    for i in 0..5 {
+    let Some(&b0) = buf.first() else {
+        return Ok(None);
+    };
+    if b0 & 0x80 == 0 {
+        return Ok(Some((b0 as i32, 1)));
+    }
+    let Some(&b1) = buf.get(1) else {
+        return Ok(None);
+    };
+    let v = ((b0 & 0x7F) as u32) | (((b1 & 0x7F) as u32) << 7);
+    if b1 & 0x80 == 0 {
+        return Ok(Some((v as i32, 2)));
+    }
+    peek_varint_slow(buf, v)
+}
+
+#[cold]
+fn peek_varint_slow(buf: &[u8], mut value: u32) -> Result<Option<(i32, usize)>> {
+    for i in 2..5 {
         let Some(&b) = buf.get(i) else {
             return Ok(None);
         };
@@ -166,5 +217,53 @@ impl Writer {
 
     pub fn packet(self, id: i32) -> Packet {
         Packet::new(id, self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_roundtrip_lengths_and_malformed() {
+        let cases = [
+            (0i32, 1usize),
+            (1, 1),
+            (127, 1),
+            (128, 2),
+            (255, 2),
+            (16_383, 2),
+            (16_384, 3),
+            (2_097_151, 3),
+            (2_097_152, 4),
+            (268_435_455, 4),
+            (268_435_456, 5),
+            (i32::MAX, 5),
+            (-1, 5),
+            (i32::MIN, 5),
+        ];
+        for (val, expected_len) in cases {
+            assert_eq!(varint_len(val), expected_len, "varint_len({val})");
+            let (arr, len) = encode_varint(val);
+            assert_eq!(len, expected_len, "encode_varint len({val})");
+            let mut vec = Vec::new();
+            write_varint(&mut vec, val);
+            assert_eq!(vec, &arr[..len], "write_varint({val})");
+            assert_eq!(
+                peek_varint(&vec).unwrap(),
+                Some((val, expected_len)),
+                "peek_varint({val})"
+            );
+            // Every proper prefix must return Ok(None) (incomplete).
+            for prefix_len in 0..expected_len {
+                assert_eq!(
+                    peek_varint(&vec[..prefix_len]).unwrap(),
+                    None,
+                    "truncated prefix {prefix_len} for {val}"
+                );
+            }
+        }
+        // Overlong 6-byte VarInt must return Err, never panic.
+        assert!(peek_varint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]).is_err());
     }
 }

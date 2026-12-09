@@ -16,7 +16,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -28,7 +27,7 @@ use crate::auth::{self, KeyPair, Profile, Property};
 use crate::backend::{self, Player};
 use crate::balance;
 use crate::bungeecord;
-use crate::codec::{self, Conn, PacketReader, PacketWriter, RawPacket};
+use crate::codec::{self, Conn, NonBlockingWriteErr, PacketReader, PacketWriter, RawPacket};
 use crate::commands;
 use crate::component::Text;
 use crate::config::Config;
@@ -105,6 +104,10 @@ impl Default for FeatureSwitches {
 
 pub struct Proxy {
     cfg: std::sync::RwLock<Arc<Config>>,
+    cfg_epoch: AtomicU64,
+    anticheat_enabled: AtomicBool,
+    ac_world_tracking: AtomicBool,
+    vanish_enabled: AtomicBool,
     /// Where `reload` reads the config from (None in tests).
     config_path: Option<PathBuf>,
     pub keys: KeyPair,
@@ -454,8 +457,15 @@ impl Proxy {
             Some(base.join(&cfg.vanish.storage_file))
         };
         let vanish = vanish::VanishStore::open(vanish_path);
+        let anticheat_enabled = cfg.anticheat.enabled;
+        let ac_world_tracking = cfg.anticheat.enabled && cfg.anticheat.world_tracking;
+        let vanish_enabled = cfg.vanish.enabled;
         let proxy = Self {
             cfg: std::sync::RwLock::new(Arc::new(cfg)),
+            cfg_epoch: AtomicU64::new(0),
+            anticheat_enabled: AtomicBool::new(anticheat_enabled),
+            ac_world_tracking: AtomicBool::new(ac_world_tracking),
+            vanish_enabled: AtomicBool::new(vanish_enabled),
             config_path,
             keys: KeyPair::generate()?,
             http: reqwest::Client::builder()
@@ -678,8 +688,9 @@ impl Proxy {
     }
 
     /// Returns whether vanish is active (both configured and not kill-switched off).
+    #[inline]
     pub fn vanish_enabled(&self) -> bool {
-        self.feature_enabled(Feature::Vanish) && self.cfg().vanish.enabled
+        self.feature_enabled(Feature::Vanish) && self.vanish_enabled.load(Ordering::Relaxed)
     }
 
     /// Number of currently open pre-login connections (handshake/status/login).
@@ -1229,6 +1240,23 @@ impl Proxy {
         self.cfg.read().unwrap().clone()
     }
 
+    #[inline]
+    fn cfg_epoch(&self) -> u64 {
+        self.cfg_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn anticheat_enabled_fast(&self) -> bool {
+        self.features.anticheat.load(Ordering::Relaxed)
+            && self.anticheat_enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn ac_world_tracking_fast(&self) -> bool {
+        self.features.anticheat.load(Ordering::Relaxed)
+            && self.ac_world_tracking.load(Ordering::Relaxed)
+    }
+
     /// Panic-safe snapshot of proxy state for crash and diagnostic reports.
     pub fn diagnostics_snapshot(&self) -> crate::crash::ProxyDiagnostics {
         let cfg = self.cfg.try_read().ok().map(|g| Arc::clone(&*g));
@@ -1291,7 +1319,14 @@ impl Proxy {
             if new_cfg.control_socket != guard.control_socket {
                 warnings.push("control_socket changed: restart Sweep to apply it".into());
             }
+            let ac_enabled = new_cfg.anticheat.enabled;
+            let ac_world = ac_enabled && new_cfg.anticheat.world_tracking;
+            let v_enabled = new_cfg.vanish.enabled;
             *guard = Arc::new(new_cfg);
+            self.anticheat_enabled.store(ac_enabled, Ordering::Release);
+            self.ac_world_tracking.store(ac_world, Ordering::Release);
+            self.vanish_enabled.store(v_enabled, Ordering::Release);
+            self.cfg_epoch.fetch_add(1, Ordering::Release);
         }
         tracing::info!("config reloaded");
         self.probe_all_backends();
@@ -6496,11 +6531,19 @@ async fn login(
         protocol,
         floodgate: floodgate_data,
     };
-    let cfg_now = proxy.cfg();
+    let init_cfg = proxy.cfg();
+    let init_cfg_epoch = proxy.cfg_epoch();
     let Conn { reader, writer } = conn;
-    let read_timeout = play_read_timeout(&cfg_now);
-    let (client_task, client_rx, client_stop_reason) = spawn_reader(reader, read_timeout);
-    let client = OutboundWriter::new(writer, cfg_now.limits.client_send_buffer_bytes);
+    let client_read_timeout = play_read_timeout(&init_cfg);
+    let now_tokio = tokio::time::Instant::now();
+    let play = packets::play_packets(protocol).map(|pp| PlayTables {
+        pp,
+        cb: LayoutTable::new(pp.cb_entity),
+        sb: LayoutTable::new(pp.sb_entity),
+    });
+    let cb_inspect = build_cb_inspect_table(&ids, play.as_ref());
+    let sb_inspect = build_sb_inspect_table(&ids, play.as_ref());
+    let client = OutboundWriter::new(writer, init_cfg.limits.client_send_buffer_bytes);
 
     let mut session = Session {
         proxy,
@@ -6510,9 +6553,9 @@ async fn login(
         port,
         resume_server,
         client,
-        client_rx,
-        client_stop_reason,
-        _client_task: client_task,
+        client_reader: reader,
+        client_read_timeout,
+        last_client_read: now_tokio,
         control_rx,
         backend: None,
         state: State::Config,
@@ -6529,11 +6572,14 @@ async fn login(
         pending_to_client: Vec::new(),
         pending_from_client: VecDeque::new(),
         swallow_known_packs: false,
-        play: packets::play_packets(protocol).map(|pp| PlayTables {
-            pp,
-            cb: LayoutTable::new(pp.cb_entity),
-            sb: LayoutTable::new(pp.sb_entity),
-        }),
+        play,
+        cb_inspect,
+        sb_inspect,
+        decompress: None,
+        decode_scratch: Vec::new(),
+        pending_bytes_to_client: 0,
+        pending_bytes_to_backend: 0,
+        cfg_cache: std::cell::RefCell::new((init_cfg_epoch, init_cfg)),
         entity_map: EntityMap::default(),
         world: WorldTracker::default(),
         swap_pending: false,
@@ -6558,8 +6604,8 @@ async fn login(
         limbo_fallback: None,
         has_been_in_play: false,
         limbo_teleport_id: 1,
-        limbo_last_ack: tokio::time::Instant::now(),
-        limbo_next_ka: tokio::time::Instant::now(),
+        limbo_last_ack: now_tokio,
+        limbo_next_ka: now_tokio,
         pending_capture: Vec::new(),
         dimension_heights: HashMap::new(),
         pending_transfer: None,
@@ -6620,15 +6666,6 @@ async fn authenticate(
     Ok(profile)
 }
 
-/// Aborts the reader task when dropped, closing that half of the socket.
-struct TaskGuard(JoinHandle<()>);
-
-impl Drop for TaskGuard {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn play_read_timeout(cfg: &Config) -> Option<Duration> {
     (cfg.read_timeout_secs > 0).then(|| Duration::from_secs(cfg.read_timeout_secs))
 }
@@ -6658,220 +6695,305 @@ fn classify_read_error(err: &anyhow::Error) -> ReadStopReason {
     }
 }
 
-/// Moves a reader into its own task so reads are cancel-safe inside `select!`.
-/// The channel closes when the peer disconnects, times out, or sends garbage.
-fn spawn_reader(
-    mut reader: PacketReader,
-    read_timeout: Option<Duration>,
-) -> (
-    TaskGuard,
-    mpsc::Receiver<RawPacket>,
-    Arc<Mutex<Option<ReadStopReason>>>,
-) {
-    let (tx, rx) = mpsc::channel(256);
-    let stop_reason = Arc::new(Mutex::new(None));
-    let stop_slot = Arc::clone(&stop_reason);
-    let task = tokio::spawn(async move {
-        let reason = loop {
-            let res = match read_timeout {
-                Some(dur) => match timeout(dur, reader.read_raw()).await {
-                    Ok(res) => res,
-                    Err(_) => {
-                        tracing::debug!("read timed out after {dur:?}");
-                        break ReadStopReason::Timeout;
-                    }
-                },
-                None => reader.read_raw().await,
-            };
-            match res {
-                Ok(Some(p)) => {
-                    if tx.send(p).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(None) => break ReadStopReason::Eof,
-                Err(e) => {
-                    tracing::debug!("read error: {e:#}");
-                    break classify_read_error(&e);
-                }
-            }
-        };
-        *stop_slot.lock().unwrap() = Some(reason);
-    });
-    (TaskGuard(task), rx, stop_reason)
+/// Maximum number of already-buffered packets drained per socket wakeup before
+/// flushing and returning to `tokio::select!` for fairness across directions.
+const FORWARD_BURST_LIMIT: usize = 64;
+
+enum ReadEvent {
+    Packet(RawPacket),
+    Closed(ReadStopReason),
 }
 
-enum OutboundCmd {
-    Packet { pkt: Packet, bytes: usize },
-    Raw { raw: RawPacket, bytes: usize },
-    Flush(tokio::sync::oneshot::Sender<()>),
+/// Reads the next framed packet directly from `reader` (cancel-safe inside `tokio::select!`).
+async fn read_packet_event(reader: &mut PacketReader) -> ReadEvent {
+    match reader.read_raw().await {
+        Ok(Some(p)) => ReadEvent::Packet(p),
+        Ok(None) => ReadEvent::Closed(ReadStopReason::Eof),
+        Err(e) => {
+            tracing::debug!("read error: {e:#}");
+            ReadEvent::Closed(classify_read_error(&e))
+        }
+    }
 }
 
-#[derive(Debug)]
-enum WriteErr {
-    BufferExceeded { queued: usize, limit: usize },
-    Closed(String),
+/// Synchronously pops the next already-buffered frame from `reader`.
+#[inline]
+fn try_read_packet_event(reader: &mut PacketReader) -> Option<ReadEvent> {
+    match reader.try_read_raw() {
+        Ok(Some(p)) => Some(ReadEvent::Packet(p)),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::debug!("read error: {e:#}");
+            Some(ReadEvent::Closed(classify_read_error(&e)))
+        }
+    }
 }
 
-/// Asynchronous bounded-memory writer task wrapping a [`PacketWriter`].
+/// Non-blocking, bounded-memory coalescing writer wrapping [`PacketWriter`].
 ///
-/// Decouples socket writes from the session event loop so a peer that stops reading
-/// (TCP window full) never stalls `select!`, never grows memory past `max_bytes`,
-/// and never impacts other players.
+/// Decouples socket backpressure from the session event loop without spawning a
+/// background task: outgoing frames are coalesced and pushed via `try_write`, and
+/// any `WouldBlock` remainder is bounded by `max_bytes` and drained by polling
+/// [`OutboundWriter::flush_ready`] inside `tokio::select!`.
 struct OutboundWriter {
-    tx: Option<mpsc::UnboundedSender<OutboundCmd>>,
-    queued_bytes: Arc<AtomicUsize>,
+    writer: PacketWriter,
     max_bytes: usize,
-    closed_err: Arc<Mutex<Option<String>>>,
-    task: Option<TaskGuard>,
 }
 
 impl OutboundWriter {
-    fn new(mut writer: PacketWriter, max_bytes: usize) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let queued = Arc::clone(&queued_bytes);
-        let closed_err = Arc::new(Mutex::new(None));
-        let err_slot = Arc::clone(&closed_err);
-        let task = tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    OutboundCmd::Packet { pkt, bytes } => {
-                        let res = writer.write(&pkt).await;
-                        queued.fetch_sub(bytes, Ordering::AcqRel);
-                        if let Err(e) = res {
-                            *err_slot.lock().unwrap() = Some(format!("{e:#}"));
-                            return;
-                        }
-                    }
-                    OutboundCmd::Raw { raw, bytes } => {
-                        let res = writer.write_raw(raw).await;
-                        queued.fetch_sub(bytes, Ordering::AcqRel);
-                        if let Err(e) = res {
-                            *err_slot.lock().unwrap() = Some(format!("{e:#}"));
-                            return;
-                        }
-                    }
-                    OutboundCmd::Flush(ack) => {
-                        let _ = ack.send(());
-                    }
-                }
-            }
-        });
-        Self {
-            tx: Some(tx),
-            queued_bytes,
-            max_bytes,
-            closed_err,
-            task: Some(TaskGuard(task)),
-        }
+    fn new(writer: PacketWriter, max_bytes: usize) -> Self {
+        Self { writer, max_bytes }
     }
 
-    fn reserve_bytes(&self, bytes: usize) -> std::result::Result<(), WriteErr> {
-        let Some(tx) = &self.tx else {
-            return Err(WriteErr::Closed("writer closed".into()));
-        };
-        if tx.is_closed() {
-            let reason = self
-                .closed_err
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| "connection closed".into());
-            return Err(WriteErr::Closed(reason));
-        }
-        if self.max_bytes > 0 {
-            let mut cur = self.queued_bytes.load(Ordering::Acquire);
-            loop {
-                let next = cur.saturating_add(bytes);
-                if next > self.max_bytes {
-                    return Err(WriteErr::BufferExceeded {
-                        queued: next,
-                        limit: self.max_bytes,
-                    });
-                }
-                match self.queued_bytes.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
-        } else {
-            self.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
-        }
-        Ok(())
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.writer.has_pending()
     }
 
-    fn send_packet(&mut self, pkt: Packet) -> std::result::Result<(), WriteErr> {
-        let bytes = pkt.data.len().saturating_add(16);
-        self.reserve_bytes(bytes)?;
-        if let Some(tx) = &self.tx
-            && tx.send(OutboundCmd::Packet { pkt, bytes }).is_ok()
-        {
-            return Ok(());
-        }
-        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        let reason = self
-            .closed_err
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "connection closed".into());
-        Err(WriteErr::Closed(reason))
+    #[inline]
+    fn is_backpressured(&self) -> bool {
+        self.writer.is_backpressured()
     }
 
-    fn send_raw(&mut self, raw: RawPacket) -> std::result::Result<(), WriteErr> {
-        let bytes = raw.payload_len.saturating_add(16);
-        self.reserve_bytes(bytes)?;
-        if let Some(tx) = &self.tx
-            && tx.send(OutboundCmd::Raw { raw, bytes }).is_ok()
-        {
-            return Ok(());
-        }
-        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
-        let reason = self
-            .closed_err
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "connection closed".into());
-        Err(WriteErr::Closed(reason))
+    #[inline]
+    fn queue_packet(&mut self, pkt: &Packet) -> std::result::Result<(), NonBlockingWriteErr> {
+        self.writer.queue_bounded(pkt, self.max_bytes)
     }
 
-    /// Waits up to `max_wait` for previously enqueued packets to finish writing to the socket.
+    #[inline]
+    fn queue_raw(&mut self, raw: RawPacket) -> std::result::Result<(), NonBlockingWriteErr> {
+        self.writer.queue_raw_bounded(raw, self.max_bytes)
+    }
+
+    #[inline]
+    fn send_packet_now(&mut self, pkt: &Packet) -> std::result::Result<(), NonBlockingWriteErr> {
+        self.writer.queue_bounded(pkt, self.max_bytes)?;
+        self.try_flush()
+    }
+
+    #[inline]
+    fn try_flush(&mut self) -> std::result::Result<(), NonBlockingWriteErr> {
+        self.writer
+            .try_flush()
+            .map(|_| ())
+            .map_err(|e| NonBlockingWriteErr::Closed(e.to_string()))
+    }
+
+    /// Waits for socket writability and drains pending bytes synchronously. Cancel-safe.
+    async fn flush_ready(&mut self) -> std::io::Result<bool> {
+        self.writer.flush_ready().await
+    }
+
+    /// Waits up to `max_wait` for pending bytes to finish writing to the socket.
     async fn flush(&mut self, max_wait: Duration) {
-        if let Some(tx) = &self.tx {
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            if tx.send(OutboundCmd::Flush(ack_tx)).is_ok() {
-                let _ = tokio::time::timeout(max_wait, ack_rx).await;
-            }
+        if self.writer.has_pending() {
+            let _ = tokio::time::timeout(max_wait, self.writer.flush()).await;
         }
     }
 
-    /// Immediately aborts the writer task and drops the underlying write half.
+    /// Immediately drops any buffered pending bytes.
     fn abort_now(&mut self) {
-        self.tx = None;
-        self.task = None;
+        self.writer.clear_pending();
     }
 }
 
-async fn recv_backend(backend: &mut Option<Backend>) -> Option<RawPacket> {
-    match backend.as_mut() {
-        Some(b) => b.rx.recv().await,
-        None => std::future::pending().await,
+enum BackendIoEvent {
+    Read(ReadEvent),
+    Flushed(std::io::Result<bool>),
+}
+
+/// Polls backend reads and pending backend writes concurrently.
+/// Cancel-safe: both inner branches (`PacketReader::read_raw` and `OwnedWriteHalf::writable`)
+/// are cancel-safe.
+async fn poll_backend_io(
+    backend: &mut Option<Backend>,
+    read_enabled: bool,
+    write_enabled: bool,
+) -> BackendIoEvent {
+    let Some(b) = backend.as_mut() else {
+        return std::future::pending().await;
+    };
+    if !write_enabled {
+        return if read_enabled {
+            BackendIoEvent::Read(read_packet_event(&mut b.reader).await)
+        } else {
+            std::future::pending().await
+        };
     }
+    let reader = &mut b.reader;
+    let writer = &mut b.writer;
+    tokio::select! {
+        ev = read_packet_event(reader), if read_enabled => BackendIoEvent::Read(ev),
+        res = writer.flush_ready() => BackendIoEvent::Flushed(res),
+    }
+}
+
+const CB_ALWAYS: u8 = 1 << 0;
+const CB_ANTICHEAT: u8 = 1 << 1;
+const CB_AC_WORLD: u8 = 1 << 2;
+const CB_ENTITY_REWRITE: u8 = 1 << 3;
+const CB_VANISH_SUGGEST: u8 = 1 << 4;
+const CB_MAP_CHUNK: u8 = 1 << 5;
+
+const SB_ALWAYS: u8 = 1 << 0;
+const SB_ANTICHEAT: u8 = 1 << 1;
+const SB_ENTITY_REWRITE: u8 = 1 << 2;
+const SB_MOVE_POS: u8 = 1 << 3;
+
+fn set_mask(table: &mut [u8; 256], id: i32, bit: u8) {
+    if (0..256).contains(&id) {
+        table[id as usize] |= bit;
+    }
+}
+
+fn set_mask_opt(table: &mut [u8; 256], id: Option<i32>, bit: u8) {
+    if let Some(id) = id {
+        set_mask(table, id, bit);
+    }
+}
+
+fn build_cb_inspect_table(ids: &Ids, play: Option<&PlayTables>) -> [u8; 256] {
+    let mut t = [0u8; 256];
+    for id in [
+        ids.play_cb_login,
+        ids.play_cb_plugin,
+        ids.play_cb_open_screen,
+        ids.play_cb_container_close,
+        ids.play_cb_keepalive,
+        ids.play_cb_player_info_update,
+        ids.play_cb_player_info_remove,
+        ids.play_cb_boss_bar,
+        ids.play_cb_header_footer,
+        ids.play_cb_display_objective,
+        ids.play_cb_update_objectives,
+        ids.play_cb_teams,
+        ids.play_cb_disconnect,
+        ids.play_cb_commands,
+    ] {
+        set_mask(&mut t, id, CB_ALWAYS);
+    }
+    for id in [
+        ids.play_cb_position,
+        ids.play_cb_abilities,
+        ids.play_cb_game_state_change,
+        ids.play_cb_entity_velocity,
+        ids.play_cb_entity_effect,
+        ids.play_cb_remove_entity_effect,
+        ids.play_cb_update_attributes,
+        ids.play_cb_entity_metadata,
+        ids.play_cb_set_passengers,
+        ids.play_cb_vehicle_move,
+        ids.play_cb_container_set_slot,
+        ids.play_cb_container_content,
+        ids.play_cb_respawn,
+        ids.play_cb_spawn_entity,
+        ids.play_cb_rel_entity_move,
+        ids.play_cb_entity_move_look,
+        ids.play_cb_entity_teleport,
+        ids.play_cb_remove_entities,
+        ids.play_cb_held_item_slot,
+        ids.play_cb_update_health,
+        ids.play_cb_open_horse_window,
+    ] {
+        set_mask(&mut t, id, CB_ANTICHEAT);
+    }
+    set_mask_opt(&mut t, ids.play_cb_explosion, CB_ANTICHEAT);
+    set_mask_opt(&mut t, ids.play_cb_entity_position_sync, CB_ANTICHEAT);
+
+    for id in [
+        ids.play_cb_map_chunk,
+        ids.play_cb_unload_chunk,
+        ids.play_cb_block_change,
+        ids.play_cb_multi_block_change,
+        ids.play_cb_update_view_position,
+    ] {
+        set_mask(&mut t, id, CB_AC_WORLD);
+    }
+
+    if let Some(pt) = play {
+        let pp = pt.pp;
+        for id in [
+            pp.cb_login,
+            pp.cb_respawn,
+            pp.cb_spawn_entity,
+            pp.cb_spawn_entity_experience_orb,
+            pp.cb_entity_destroy,
+            pp.cb_map_chunk,
+            pp.cb_unload_chunk,
+            pp.cb_entity_effect,
+            pp.cb_remove_entity_effect,
+            pp.cb_scoreboard_objective,
+            pp.cb_teams,
+        ] {
+            set_mask_opt(&mut t, id, CB_ALWAYS);
+        }
+        set_mask_opt(&mut t, pp.cb_map_chunk, CB_MAP_CHUNK);
+        for &(id, _) in pp.cb_entity {
+            set_mask(&mut t, id, CB_ENTITY_REWRITE);
+        }
+        set_mask(&mut t, ids.play_cb_suggestions, CB_VANISH_SUGGEST);
+    }
+    t
+}
+
+fn build_sb_inspect_table(ids: &Ids, play: Option<&PlayTables>) -> [u8; 256] {
+    let mut t = [0u8; 256];
+    for id in [
+        ids.play_sb_container_click,
+        ids.play_sb_container_close,
+        ids.play_sb_interact,
+        ids.play_sb_move_pos,
+        ids.play_sb_move_pos_rot,
+        ids.play_sb_config_ack,
+        ids.play_sb_keepalive,
+        ids.play_sb_client_info,
+        ids.play_sb_signed_command,
+        ids.play_sb_suggestions_request,
+        ids.play_sb_chat,
+        ids.play_sb_plugin,
+    ] {
+        set_mask(&mut t, id, SB_ALWAYS);
+    }
+    set_mask_opt(&mut t, ids.play_sb_attack, SB_ALWAYS);
+    set_mask_opt(&mut t, ids.play_sb_unsigned_command, SB_ALWAYS);
+    set_mask(&mut t, ids.play_sb_move_pos, SB_MOVE_POS);
+    set_mask(&mut t, ids.play_sb_move_pos_rot, SB_MOVE_POS);
+
+    for id in [
+        ids.play_sb_move_rot,
+        ids.play_sb_move_ground,
+        ids.play_sb_teleport_confirm,
+        ids.play_sb_pong,
+        ids.play_sb_vehicle_move,
+        ids.play_sb_use_item,
+        ids.play_sb_player_action,
+        ids.play_sb_use_item_on,
+        ids.play_sb_entity_action,
+    ] {
+        set_mask(&mut t, id, SB_ANTICHEAT);
+    }
+    set_mask_opt(&mut t, ids.play_sb_held_item_slot, SB_ANTICHEAT);
+    set_mask_opt(&mut t, ids.play_sb_player_input, SB_ANTICHEAT);
+    set_mask_opt(&mut t, ids.play_sb_swing, SB_ANTICHEAT);
+
+    if let Some(pt) = play {
+        for &(id, _) in pt.pp.sb_entity {
+            set_mask(&mut t, id, SB_ENTITY_REWRITE);
+        }
+    }
+    t
 }
 
 struct Backend {
     name: String,
     writer: OutboundWriter,
-    rx: mpsc::Receiver<RawPacket>,
-    stop_reason: Arc<Mutex<Option<ReadStopReason>>>,
-    _task: TaskGuard,
+    reader: PacketReader,
+    idle_timeout: Option<Duration>,
+    last_read: tokio::time::Instant,
+    stop_reason: Option<ReadStopReason>,
+    /// Set when a non-blocking write fails (buffer exceeded or socket error) so the main loop
+    /// drops the backend and triggers fallback immediately.
+    write_failed: bool,
     /// Set once the backend sent a kick, so its disconnect isn't treated as a crash.
     kicked: bool,
     /// Set once a specific backend timeout/fault metric was recorded for this connection.
@@ -6919,9 +7041,9 @@ struct Session<'a> {
     port: u16,
     resume_server: Option<String>,
     client: OutboundWriter,
-    client_rx: mpsc::Receiver<RawPacket>,
-    client_stop_reason: Arc<Mutex<Option<ReadStopReason>>>,
-    _client_task: TaskGuard,
+    client_reader: PacketReader,
+    client_read_timeout: Option<Duration>,
+    last_client_read: tokio::time::Instant,
     control_rx: mpsc::UnboundedReceiver<Control>,
     backend: Option<Backend>,
     state: State,
@@ -6953,6 +7075,19 @@ struct Session<'a> {
     swallow_known_packs: bool,
     /// Packet tables for screen-free switching (None for versions minecraft-data lacks).
     play: Option<PlayTables>,
+    /// Precomputed bitmasks for O(1) clientbound Play packet inspection decisions.
+    cb_inspect: [u8; 256],
+    /// Precomputed bitmasks for O(1) serverbound Play packet inspection decisions.
+    sb_inspect: [u8; 256],
+    /// Lazily-initialized reusable zlib decompressor for inspected compressed frames.
+    decompress: Option<flate2::Decompress>,
+    /// Reusable scratch buffer for decoding inspected compressed frames.
+    decode_scratch: Vec<u8>,
+    /// Batched payload byte counters flushed to `Proxy::metrics` once per burst.
+    pending_bytes_to_client: u64,
+    pending_bytes_to_backend: u64,
+    /// Per-session cached `Arc<Config>` refreshed only when `Proxy::cfg_epoch` advances.
+    cfg_cache: std::cell::RefCell<(u64, Arc<Config>)>,
     /// Swaps the player's entity id between what the client and the server use.
     entity_map: EntityMap,
     /// Chunks, entities etc. the client has, to clear on a screen-free switch.
@@ -7157,7 +7292,7 @@ struct SessionCookieFetcher<'a> {
     ids: Ids,
     can_forward: bool,
     client: &'a mut OutboundWriter,
-    client_rx: &'a mut mpsc::Receiver<RawPacket>,
+    client_reader: &'a mut PacketReader,
     pending_from_client: &'a mut VecDeque<RawPacket>,
 }
 
@@ -7173,14 +7308,22 @@ impl backend::CookieFetcher for SessionCookieFetcher<'_> {
         let pkt = w.packet(req_id);
         self.proxy.metrics.bytes(pkt.data.len() as u64, 0);
         self.client
-            .send_packet(pkt)
+            .send_packet_now(&pkt)
             .map_err(|e| anyhow::anyhow!("client write failed during cookie fetch: {e:?}"))?;
         loop {
-            let raw = self
-                .client_rx
-                .recv()
-                .await
-                .context("client disconnected while waiting for cookie response")?;
+            let ev = tokio::select! {
+                ev = read_packet_event(self.client_reader) => ev,
+                res = self.client.flush_ready(), if self.client.has_pending() => {
+                    res.context("client write failed during cookie fetch")?;
+                    continue;
+                }
+            };
+            let raw = match ev {
+                ReadEvent::Packet(raw) => raw,
+                ReadEvent::Closed(_) => {
+                    bail!("client disconnected while waiting for cookie response");
+                }
+            };
             if raw.id == resp_id {
                 let p = raw.decode()?;
                 let resp_key = p.reader().string(32767)?;
@@ -7302,45 +7445,248 @@ impl Session<'_> {
             }
         }
 
+        let now = tokio::time::Instant::now();
+        self.last_client_read = now;
+        if let Some(b) = self.backend.as_mut() {
+            b.last_read = now;
+        }
+        let deadline_sleep = tokio::time::sleep_until(now);
+        tokio::pin!(deadline_sleep);
+        let mut armed_deadline: Option<tokio::time::Instant> = None;
+        let limbo_sleep = tokio::time::sleep_until(self.limbo_next_ka);
+        tokio::pin!(limbo_sleep);
+        let mut limbo_armed: Option<tokio::time::Instant> = None;
+
         loop {
-            while let Some(p) = self.pending_from_client.pop_front() {
-                if let Flow::Stop = self.on_client(p).await? {
+            if !self.pending_from_client.is_empty() {
+                while let Some(p) = self.pending_from_client.pop_front() {
+                    if let Flow::Stop = self.on_client(p).await? {
+                        let _ = self.flush_io_nonblocking().await;
+                        return Ok(());
+                    }
+                    if self.backend.as_ref().is_some_and(|b| b.write_failed)
+                        && let Flow::Stop = self.on_backend_closed().await?
+                    {
+                        let _ = self.flush_io_nonblocking().await;
+                        return Ok(());
+                    }
+                }
+                self.flush_io_nonblocking().await?;
+                if self.backend.as_ref().is_some_and(|b| b.write_failed)
+                    && let Flow::Stop = self.on_backend_closed().await?
+                {
+                    let _ = self.flush_io_nonblocking().await;
                     return Ok(());
                 }
             }
             let switching = self.state == State::Switching;
             let in_limbo_play =
                 self.backend.is_none() && self.in_limbo.is_some() && self.state == State::Play;
+            if in_limbo_play && limbo_armed != Some(self.limbo_next_ka) {
+                limbo_sleep.as_mut().reset(self.limbo_next_ka);
+                limbo_armed = Some(self.limbo_next_ka);
+            }
             let config_deadline = if self.backend.is_some() && self.state != State::Play {
                 self.config_deadline
             } else {
                 None
             };
+            let client_idle_dl = self.client_read_timeout.map(|d| self.last_client_read + d);
+            let backend_idle_dl = if !switching {
+                self.backend
+                    .as_ref()
+                    .and_then(|b| b.idle_timeout.map(|d| b.last_read + d))
+            } else {
+                None
+            };
+            let next_deadline = [config_deadline, client_idle_dl, backend_idle_dl]
+                .into_iter()
+                .flatten()
+                .min();
+            if let Some(dl) = next_deadline
+                && armed_deadline.is_none_or(|a| dl < a)
+            {
+                deadline_sleep.as_mut().reset(dl);
+                armed_deadline = Some(dl);
+            }
+            let client_has_pending = self.client.has_pending();
+            let backend_read_enabled = !switching && self.backend.is_some();
+            let backend_has_pending = self
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.writer.has_pending());
             let flow = tokio::select! {
-                p = self.client_rx.recv() => match p {
-                    Some(p) => self.on_client(p).await?,
-                    None => {
-                        self.record_client_read_stop();
+                ev = read_packet_event(&mut self.client_reader) => match ev {
+                    ReadEvent::Packet(p) => {
+                        if self.client_read_timeout.is_some() {
+                            self.last_client_read = tokio::time::Instant::now();
+                        }
+                        let mut f = self.on_client(p).await?;
+                        if self.backend.as_ref().is_some_and(|b| b.write_failed) {
+                            f = self.on_backend_closed().await?;
+                        } else if matches!(f, Flow::Continue)
+                            && self.state == State::Play
+                            && !self
+                                .backend
+                                .as_ref()
+                                .is_some_and(|b| b.writer.is_backpressured())
+                        {
+                            for _ in 1..FORWARD_BURST_LIMIT {
+                                match try_read_packet_event(&mut self.client_reader) {
+                                    Some(ReadEvent::Packet(next)) => {
+                                        f = self.on_client(next).await?;
+                                        if self.backend.as_ref().is_some_and(|b| b.write_failed) {
+                                            f = self.on_backend_closed().await?;
+                                            break;
+                                        }
+                                        if !matches!(f, Flow::Continue)
+                                            || self.state != State::Play
+                                            || self
+                                                .backend
+                                                .as_ref()
+                                                .is_some_and(|b| b.writer.is_backpressured())
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Some(ReadEvent::Closed(reason)) => {
+                                        self.record_client_read_stop(reason);
+                                        f = Flow::Stop;
+                                        break;
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                        f
+                    }
+                    ReadEvent::Closed(reason) => {
+                        self.record_client_read_stop(reason);
                         Flow::Stop
                     }
                 },
-                p = recv_backend(&mut self.backend), if !switching && self.backend.is_some() => match p {
-                    Some(p) => self.on_backend(p).await?,
-                    None => self.on_backend_closed().await?,
+                io_ev = poll_backend_io(&mut self.backend, backend_read_enabled, backend_has_pending), if backend_read_enabled || backend_has_pending => match io_ev {
+                    BackendIoEvent::Read(ReadEvent::Packet(p)) => {
+                        if let Some(b) = self.backend.as_mut()
+                            && b.idle_timeout.is_some()
+                        {
+                            b.last_read = tokio::time::Instant::now();
+                        }
+                        let mut f = self.on_backend(p).await?;
+                        if matches!(f, Flow::Continue)
+                            && self.state == State::Play
+                            && !self.awaiting_login
+                            && !self.client.is_backpressured()
+                        {
+                            for _ in 1..FORWARD_BURST_LIMIT {
+                                let next = match self.backend.as_mut() {
+                                    Some(b) => try_read_packet_event(&mut b.reader),
+                                    None => break,
+                                };
+                                match next {
+                                    Some(ReadEvent::Packet(pkt)) => {
+                                        f = self.on_backend(pkt).await?;
+                                        if !matches!(f, Flow::Continue)
+                                            || self.state != State::Play
+                                            || self.awaiting_login
+                                            || self.client.is_backpressured()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Some(ReadEvent::Closed(reason)) => {
+                                        if let Some(b) = self.backend.as_mut() {
+                                            b.stop_reason = Some(reason);
+                                        }
+                                        f = self.on_backend_closed().await?;
+                                        break;
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                        f
+                    }
+                    BackendIoEvent::Read(ReadEvent::Closed(reason)) => {
+                        if let Some(b) = self.backend.as_mut() {
+                            b.stop_reason = Some(reason);
+                        }
+                        self.on_backend_closed().await?
+                    }
+                    BackendIoEvent::Flushed(res) => {
+                        if res.is_err() {
+                            self.on_backend_closed().await?
+                        } else {
+                            Flow::Continue
+                        }
+                    }
                 },
-                Some(c) = self.control_rx.recv() => self.on_control(c).await?,
-                _ = tokio::time::sleep_until(self.limbo_next_ka), if in_limbo_play => {
+                res = self.client.flush_ready(), if client_has_pending => {
+                    if let Err(e) = res {
+                        self.proxy.metrics.disconnect("client_write_error");
+                        bail!("client write failed: {e}");
+                    }
+                    Flow::Continue
+                }
+                Some(c) = self.control_rx.recv() => {
+                    let f = self.on_control(c).await?;
+                    if matches!(f, Flow::Continue)
+                        && self.backend.as_ref().is_some_and(|b| b.write_failed)
+                    {
+                        self.on_backend_closed().await?
+                    } else {
+                        f
+                    }
+                }
+                _ = &mut limbo_sleep, if in_limbo_play => {
+                    limbo_armed = None;
                     self.on_limbo_keepalive_tick().await?
                 }
-                _ = async {
-                    match config_deadline {
-                        Some(d) => tokio::time::sleep_until(d).await,
-                        None => std::future::pending().await,
+                _ = &mut deadline_sleep, if next_deadline.is_some() => {
+                    armed_deadline = None;
+                    let now = tokio::time::Instant::now();
+                    if config_deadline.is_some_and(|d| now >= d) {
+                        self.on_config_timeout().await?
+                    } else if self
+                        .client_read_timeout
+                        .is_some_and(|d| now.saturating_duration_since(self.last_client_read) >= d)
+                    {
+                        tracing::debug!(
+                            "client read timed out after {:?}",
+                            self.client_read_timeout.unwrap()
+                        );
+                        self.record_client_read_stop(ReadStopReason::Timeout);
+                        Flow::Stop
+                    } else if !switching
+                        && self.backend.as_ref().is_some_and(|b| {
+                            b.idle_timeout
+                                .is_some_and(|d| now.saturating_duration_since(b.last_read) >= d)
+                        })
+                    {
+                        if let Some(b) = self.backend.as_mut() {
+                            tracing::debug!(
+                                "backend {} read timed out after {:?}",
+                                b.name,
+                                b.idle_timeout.unwrap()
+                            );
+                            b.stop_reason = Some(ReadStopReason::Timeout);
+                        }
+                        self.on_backend_closed().await?
+                    } else {
+                        Flow::Continue
                     }
-                }, if config_deadline.is_some() => {
-                    self.on_config_timeout().await?
                 }
             };
+            self.flush_io_nonblocking().await?;
+            if matches!(flow, Flow::Continue)
+                && self.backend.as_ref().is_some_and(|b| b.write_failed)
+            {
+                let f2 = self.on_backend_closed().await?;
+                self.flush_io_nonblocking().await?;
+                if let Flow::Stop = f2 {
+                    return Ok(());
+                }
+            }
             if let Flow::Stop = flow {
                 return Ok(());
             }
@@ -7352,12 +7698,12 @@ impl Session<'_> {
             backend_login_timeout(&self.proxy.cfg()).map(|d| tokio::time::Instant::now() + d);
     }
 
-    fn record_client_read_stop(&self) {
-        let reason = match self.client_stop_reason.lock().unwrap().take() {
-            Some(ReadStopReason::Timeout) => "client_read_timeout",
-            Some(ReadStopReason::ProtocolError) => "client_protocol_error",
-            Some(ReadStopReason::IoError) => "client_io_error",
-            Some(ReadStopReason::Eof) | None => "client_eof",
+    fn record_client_read_stop(&self, stop: ReadStopReason) {
+        let reason = match stop {
+            ReadStopReason::Timeout => "client_read_timeout",
+            ReadStopReason::ProtocolError => "client_protocol_error",
+            ReadStopReason::IoError => "client_io_error",
+            ReadStopReason::Eof => "client_eof",
         };
         self.proxy.metrics.disconnect(reason);
     }
@@ -7575,10 +7921,13 @@ impl Session<'_> {
             self.send_client(pk).await?;
             if Some(pk.id) == ids.cfg_cb_known_packs {
                 loop {
-                    let c_pkt = tokio::time::timeout_at(deadline, self.client_rx.recv())
-                        .await
-                        .context("timed out waiting for known packs")?
-                        .context("client disconnected during limbo known packs")?
+                    let c_pkt = self
+                        .read_client_until(
+                            deadline,
+                            "timed out waiting for known packs",
+                            "client disconnected during limbo known packs",
+                        )
+                        .await?
                         .decode()?;
                     if self.handle_limbo_config_client_packet(&c_pkt) {
                         continue;
@@ -7594,10 +7943,13 @@ impl Session<'_> {
         self.send_client(&Packet::new(ids.cfg_cb_finish, vec![]))
             .await?;
         loop {
-            let c_pkt = tokio::time::timeout_at(deadline, self.client_rx.recv())
-                .await
-                .context("timed out waiting for finish configuration ack")?
-                .context("client disconnected during limbo configuration")?
+            let c_pkt = self
+                .read_client_until(
+                    deadline,
+                    "timed out waiting for finish configuration ack",
+                    "client disconnected during limbo configuration",
+                )
+                .await?
                 .decode()?;
             if self.handle_limbo_config_client_packet(&c_pkt) {
                 continue;
@@ -8346,17 +8698,61 @@ impl Session<'_> {
         true
     }
 
-    fn anticheat_active(&self) -> bool {
-        let cfg = self.proxy.cfg();
-        self.anticheat_active_with_cfg(&cfg)
+    async fn read_client_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+        timeout_msg: &'static str,
+        closed_msg: &'static str,
+    ) -> Result<RawPacket> {
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                let ev = tokio::select! {
+                    ev = read_packet_event(&mut self.client_reader) => ev,
+                    res = self.client.flush_ready(), if self.client.has_pending() => {
+                        res.context("client write failed during limbo configuration")?;
+                        continue;
+                    }
+                };
+                match ev {
+                    ReadEvent::Packet(raw) => return Ok(raw),
+                    ReadEvent::Closed(_) => bail!("{closed_msg}"),
+                }
+            }
+        })
+        .await
+        .context(timeout_msg)?
     }
 
-    fn ac_world_tracking_active(&self) -> bool {
-        if !self.ac_world.is_supported() {
+    #[inline]
+    fn with_cached_cfg<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
+        let epoch = self.proxy.cfg_epoch();
+        let mut cache = self.cfg_cache.borrow_mut();
+        if cache.0 != epoch {
+            cache.1 = self.proxy.cfg();
+            cache.0 = epoch;
+        }
+        f(&cache.1)
+    }
+
+    #[inline]
+    fn anticheat_active(&self) -> bool {
+        if !self.proxy.anticheat_enabled_fast() || self.in_limbo.is_some() {
             return false;
         }
-        let cfg = self.proxy.cfg();
-        cfg.anticheat.world_tracking && self.anticheat_active_with_cfg(&cfg)
+        self.with_cached_cfg(|cfg| self.anticheat_active_with_cfg(cfg))
+    }
+
+    #[inline]
+    fn ac_world_tracking_active(&self) -> bool {
+        if !self.proxy.ac_world_tracking_fast()
+            || !self.ac_world.is_supported()
+            || self.in_limbo.is_some()
+        {
+            return false;
+        }
+        self.with_cached_cfg(|cfg| {
+            cfg.anticheat.world_tracking && self.anticheat_active_with_cfg(cfg)
+        })
     }
 
     async fn handle_anticheat_violation(
@@ -9081,55 +9477,60 @@ impl Session<'_> {
         None
     }
 
-    fn needs_inspect_client_play(&self, id: i32) -> bool {
-        let ids = &self.ids;
-        if id == ids.play_sb_container_click
-            || id == ids.play_sb_container_close
-            || id == ids.play_sb_interact
-            || Some(id) == ids.play_sb_attack
-            || id == ids.play_sb_move_pos
-            || id == ids.play_sb_move_pos_rot
-            || id == ids.play_sb_config_ack
-            || id == ids.play_sb_keepalive
-            || id == ids.play_sb_client_info
-            || id == ids.play_sb_signed_command
-            || Some(id) == ids.play_sb_unsigned_command
-            || id == ids.play_sb_suggestions_request
-            || id == ids.play_sb_chat
-            || id == ids.play_sb_plugin
-        {
+    #[inline]
+    fn sb_inspect_mask(&self, id: i32) -> u8 {
+        if (0..256).contains(&id) {
+            self.sb_inspect[id as usize]
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn sb_mask_needs_inspect(&self, mask: u8) -> bool {
+        if mask == 0 {
+            return false;
+        }
+        if (mask & SB_ALWAYS) != 0 {
             return true;
         }
-        if (id == ids.play_sb_move_rot
-            || id == ids.play_sb_move_ground
-            || id == ids.play_sb_teleport_confirm
-            || id == ids.play_sb_pong
-            || id == ids.play_sb_vehicle_move
-            || id == ids.play_sb_use_item
-            || Some(id) == ids.play_sb_held_item_slot
-            || id == ids.play_sb_player_action
-            || id == ids.play_sb_use_item_on
-            || id == ids.play_sb_entity_action
-            || Some(id) == ids.play_sb_player_input
-            || Some(id) == ids.play_sb_swing)
-            && self.anticheat_active()
-        {
+        if (mask & SB_ANTICHEAT) != 0 && self.anticheat_active() {
             return true;
         }
-        if !self.entity_map.is_identity()
-            && self.play.as_ref().is_some_and(|t| t.sb.get(id).is_some())
-        {
+        if (mask & SB_ENTITY_REWRITE) != 0 && !self.entity_map.is_identity() {
             return true;
         }
         false
     }
 
-    async fn on_client(&mut self, raw: RawPacket) -> Result<Flow> {
-        if self.state == State::Play && !self.needs_inspect_client_play(raw.id) {
-            self.send_backend_raw(raw).await?;
-            return Ok(Flow::Continue);
+    #[inline]
+    fn decode_raw(&mut self, raw: &RawPacket) -> Result<Packet> {
+        if raw.uncompressed_payload().is_some() {
+            return raw.decode();
         }
-        let p = match raw.decode() {
+        let dec = self
+            .decompress
+            .get_or_insert_with(|| flate2::Decompress::new(true));
+        raw.decode_with_scratch(dec, &mut self.decode_scratch)
+    }
+
+    async fn on_client(&mut self, raw: RawPacket) -> Result<Flow> {
+        if self.state == State::Play {
+            let mask = self.sb_inspect_mask(raw.id);
+            if (mask & SB_MOVE_POS) != 0
+                && !self.anticheat_active()
+                && let Some(payload) = raw.uncompressed_payload()
+            {
+                self.record_player_move_bytes(raw.id, payload).await?;
+                self.send_backend_raw_queued(raw).await?;
+                return Ok(Flow::Continue);
+            }
+            if !self.sb_mask_needs_inspect(mask) {
+                self.send_backend_raw_queued(raw).await?;
+                return Ok(Flow::Continue);
+            }
+        }
+        let p = match self.decode_raw(&raw) {
             Ok(p) => p,
             Err(e) => {
                 tracing::debug!(
@@ -9227,7 +9628,7 @@ impl Session<'_> {
                 {
                     let mut p = p;
                     swap::rewrite(&mut p, layout, &self.entity_map);
-                    self.send_backend(&p).await?;
+                    self.send_backend_queued(&p).await?;
                     return Ok(Flow::Continue);
                 }
                 if p.id == ids.play_sb_config_ack {
@@ -9344,6 +9745,9 @@ impl Session<'_> {
                 if p.id == ids.play_sb_config_ack {
                     self.state = State::Config;
                     self.arm_config_deadline();
+                    if let Some(b) = self.backend.as_mut() {
+                        b.last_read = tokio::time::Instant::now();
+                    }
                     self.awaiting_login = true;
                     self.config_hash = Sha256::new();
                     self.world.reset();
@@ -9377,15 +9781,24 @@ impl Session<'_> {
                 return Ok(Flow::Continue);
             }
         }
-        self.send_backend(&p).await?;
+        self.send_backend_queued(&p).await?;
         Ok(Flow::Continue)
     }
 
-    async fn send_client(&mut self, p: &Packet) -> Result<()> {
-        self.proxy.metrics.bytes(p.data.len() as u64, 0);
-        match self.client.send_packet(p.clone()) {
-            Ok(()) => Ok(()),
-            Err(WriteErr::BufferExceeded { queued, limit }) => {
+    #[inline]
+    fn flush_metrics(&mut self) {
+        if self.pending_bytes_to_client != 0 || self.pending_bytes_to_backend != 0 {
+            self.proxy
+                .metrics
+                .bytes(self.pending_bytes_to_client, self.pending_bytes_to_backend);
+            self.pending_bytes_to_client = 0;
+            self.pending_bytes_to_backend = 0;
+        }
+    }
+
+    fn handle_client_write_err(&mut self, err: NonBlockingWriteErr) -> anyhow::Error {
+        match err {
+            NonBlockingWriteErr::BufferExceeded { queued, limit } => {
                 tracing::warn!(
                     "{} client outbound buffer exceeded ({queued} > {limit} bytes), disconnecting",
                     self.player.profile.name
@@ -9393,72 +9806,107 @@ impl Session<'_> {
                 self.proxy.metrics.disconnect("client_send_buffer_exceeded");
                 self.proxy.metrics.kick();
                 self.client.abort_now();
-                bail!("client outbound buffer exceeded ({queued} > {limit} bytes)")
+                anyhow::anyhow!("client outbound buffer exceeded ({queued} > {limit} bytes)")
             }
-            Err(WriteErr::Closed(e)) => {
+            NonBlockingWriteErr::Closed(e) => {
                 self.proxy.metrics.disconnect("client_write_error");
-                bail!("client write failed: {e}")
+                anyhow::anyhow!("client write failed: {e}")
             }
         }
     }
 
-    async fn send_client_raw(&mut self, raw: RawPacket) -> Result<()> {
-        self.proxy.metrics.bytes(raw.payload_len as u64, 0);
-        match self.client.send_raw(raw) {
-            Ok(()) => Ok(()),
-            Err(WriteErr::BufferExceeded { queued, limit }) => {
-                tracing::warn!(
-                    "{} client outbound buffer exceeded ({queued} > {limit} bytes), disconnecting",
-                    self.player.profile.name
-                );
-                self.proxy.metrics.disconnect("client_send_buffer_exceeded");
-                self.proxy.metrics.kick();
-                self.client.abort_now();
-                bail!("client outbound buffer exceeded ({queued} > {limit} bytes)")
+    fn handle_backend_write_err(&mut self, err: NonBlockingWriteErr) {
+        if let Some(b) = self.backend.as_mut() {
+            match err {
+                NonBlockingWriteErr::BufferExceeded { queued, limit } => {
+                    tracing::warn!(
+                        "{} backend {} outbound buffer exceeded ({queued} > {limit} bytes), dropping backend",
+                        self.player.profile.name,
+                        b.name
+                    );
+                    self.proxy
+                        .metrics
+                        .disconnect("backend_send_buffer_exceeded");
+                    b.metrics_recorded = true;
+                }
+                NonBlockingWriteErr::Closed(_) => {}
             }
-            Err(WriteErr::Closed(e)) => {
-                self.proxy.metrics.disconnect("client_write_error");
-                bail!("client write failed: {e}")
-            }
+            b.writer.abort_now();
+            b.write_failed = true;
         }
+    }
+
+    async fn flush_io_nonblocking(&mut self) -> Result<()> {
+        self.flush_metrics();
+        if let Err(err) = self.client.try_flush() {
+            return Err(self.handle_client_write_err(err));
+        }
+        if let Some(b) = &mut self.backend
+            && !b.write_failed
+            && let Err(err) = b.writer.try_flush()
+        {
+            self.handle_backend_write_err(err);
+        }
+        Ok(())
+    }
+
+    async fn send_client(&mut self, p: &Packet) -> Result<()> {
+        self.pending_bytes_to_client += p.data.len() as u64;
+        self.flush_metrics();
+        if let Err(err) = self.client.send_packet_now(p) {
+            return Err(self.handle_client_write_err(err));
+        }
+        Ok(())
+    }
+
+    async fn send_client_queued(&mut self, p: &Packet) -> Result<()> {
+        self.pending_bytes_to_client += p.data.len() as u64;
+        if let Err(err) = self.client.queue_packet(p) {
+            return Err(self.handle_client_write_err(err));
+        }
+        Ok(())
+    }
+
+    async fn send_client_raw_queued(&mut self, raw: RawPacket) -> Result<()> {
+        self.pending_bytes_to_client += raw.payload_len as u64;
+        if let Err(err) = self.client.queue_raw(raw) {
+            return Err(self.handle_client_write_err(err));
+        }
+        Ok(())
     }
 
     async fn send_backend(&mut self, p: &Packet) -> Result<()> {
         if let Some(b) = &mut self.backend {
-            self.proxy.metrics.bytes(0, p.data.len() as u64);
-            if let Err(WriteErr::BufferExceeded { queued, limit }) = b.writer.send_packet(p.clone())
+            self.pending_bytes_to_backend += p.data.len() as u64;
+            if !b.write_failed
+                && let Err(err) = b.writer.send_packet_now(p)
             {
-                tracing::warn!(
-                    "{} backend {} outbound buffer exceeded ({queued} > {limit} bytes), dropping backend",
-                    self.player.profile.name,
-                    b.name
-                );
-                self.proxy
-                    .metrics
-                    .disconnect("backend_send_buffer_exceeded");
-                b.metrics_recorded = true;
-                b.writer.abort_now();
-                b._task.0.abort();
+                self.handle_backend_write_err(err);
+            }
+            self.flush_metrics();
+        }
+        Ok(())
+    }
+
+    async fn send_backend_queued(&mut self, p: &Packet) -> Result<()> {
+        if let Some(b) = &mut self.backend {
+            self.pending_bytes_to_backend += p.data.len() as u64;
+            if !b.write_failed
+                && let Err(err) = b.writer.queue_packet(p)
+            {
+                self.handle_backend_write_err(err);
             }
         }
         Ok(())
     }
 
-    async fn send_backend_raw(&mut self, raw: RawPacket) -> Result<()> {
+    async fn send_backend_raw_queued(&mut self, raw: RawPacket) -> Result<()> {
         if let Some(b) = &mut self.backend {
-            self.proxy.metrics.bytes(0, raw.payload_len as u64);
-            if let Err(WriteErr::BufferExceeded { queued, limit }) = b.writer.send_raw(raw) {
-                tracing::warn!(
-                    "{} backend {} outbound buffer exceeded ({queued} > {limit} bytes), dropping backend",
-                    self.player.profile.name,
-                    b.name
-                );
-                self.proxy
-                    .metrics
-                    .disconnect("backend_send_buffer_exceeded");
-                b.metrics_recorded = true;
-                b.writer.abort_now();
-                b._task.0.abort();
+            self.pending_bytes_to_backend += raw.payload_len as u64;
+            if !b.write_failed
+                && let Err(err) = b.writer.queue_raw(raw)
+            {
+                self.handle_backend_write_err(err);
             }
         }
         Ok(())
@@ -9548,113 +9996,62 @@ impl Session<'_> {
 
     // ---------------------------------------------------------------- backend -> client
 
-    fn needs_inspect_backend_play(&self, id: i32) -> bool {
-        let ids = &self.ids;
-        if id == ids.play_cb_login
-            || id == ids.play_cb_plugin
-            || id == ids.play_cb_open_screen
-            || id == ids.play_cb_container_close
-            || id == ids.play_cb_keepalive
-            || id == ids.play_cb_player_info_update
-            || id == ids.play_cb_player_info_remove
-            || id == ids.play_cb_boss_bar
-            || id == ids.play_cb_header_footer
-            || id == ids.play_cb_display_objective
-            || id == ids.play_cb_update_objectives
-            || id == ids.play_cb_teams
-            || id == ids.play_cb_disconnect
-            || id == ids.play_cb_commands
+    #[inline]
+    fn cb_inspect_mask(&self, id: i32) -> u8 {
+        if (0..256).contains(&id) {
+            self.cb_inspect[id as usize]
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn cb_mask_needs_inspect(&self, mask: u8) -> bool {
+        if (mask & CB_ALWAYS) != 0 {
+            return true;
+        }
+        if (mask & CB_ANTICHEAT) != 0 && self.anticheat_active() {
+            return true;
+        }
+        if (mask & CB_AC_WORLD) != 0 && self.ac_world_tracking_active() {
+            return true;
+        }
+        if (mask & CB_ENTITY_REWRITE) != 0
+            && (!self.entity_map.is_identity() || self.vanish_filter_active())
         {
             return true;
         }
-        if (id == ids.play_cb_position
-            || id == ids.play_cb_abilities
-            || id == ids.play_cb_game_state_change
-            || id == ids.play_cb_entity_velocity
-            || id == ids.play_cb_entity_effect
-            || id == ids.play_cb_remove_entity_effect
-            || id == ids.play_cb_update_attributes
-            || id == ids.play_cb_entity_metadata
-            || id == ids.play_cb_set_passengers
-            || Some(id) == ids.play_cb_explosion
-            || id == ids.play_cb_vehicle_move
-            || id == ids.play_cb_container_set_slot
-            || id == ids.play_cb_container_content
-            || id == ids.play_cb_respawn
-            || id == ids.play_cb_spawn_entity
-            || id == ids.play_cb_rel_entity_move
-            || id == ids.play_cb_entity_move_look
-            || id == ids.play_cb_entity_teleport
-            || Some(id) == ids.play_cb_entity_position_sync
-            || id == ids.play_cb_remove_entities
-            || id == ids.play_cb_held_item_slot
-            || id == ids.play_cb_update_health
-            || id == ids.play_cb_open_horse_window)
-            && self.anticheat_active()
-        {
+        if (mask & CB_VANISH_SUGGEST) != 0 && self.vanish_filter_active() {
             return true;
-        }
-        if (id == ids.play_cb_map_chunk
-            || id == ids.play_cb_unload_chunk
-            || id == ids.play_cb_block_change
-            || id == ids.play_cb_multi_block_change
-            || id == ids.play_cb_update_view_position)
-            && self.ac_world_tracking_active()
-        {
-            return true;
-        }
-        if let Some(t) = &self.play {
-            let pp = t.pp;
-            let opt = Some(id);
-            if opt == pp.cb_login
-                || opt == pp.cb_respawn
-                || opt == pp.cb_spawn_entity
-                || opt == pp.cb_spawn_entity_experience_orb
-                || opt == pp.cb_entity_destroy
-                || opt == pp.cb_map_chunk
-                || opt == pp.cb_unload_chunk
-                || opt == pp.cb_entity_effect
-                || opt == pp.cb_remove_entity_effect
-                || opt == pp.cb_scoreboard_objective
-                || opt == pp.cb_teams
-            {
-                return true;
-            }
-            if !self.entity_map.is_identity() && t.cb.get(id).is_some() {
-                return true;
-            }
-            if self.vanish_filter_active()
-                && (id == ids.play_cb_suggestions || t.cb.get(id).is_some())
-            {
-                return true;
-            }
         }
         false
     }
 
     async fn on_backend(&mut self, raw: RawPacket) -> Result<Flow> {
         if self.state == State::Play && !self.awaiting_login {
+            let mask = self.cb_inspect_mask(raw.id);
+            if mask == 0 {
+                self.send_client_raw_queued(raw).await?;
+                return Ok(Flow::Continue);
+            }
             // Chunk packets are the largest in Play and only need their leading (x, z)
             // coordinates tracked for seamless world unloading: peek 8 bytes and forward raw.
-            if self
-                .play
-                .as_ref()
-                .is_some_and(|t| t.pp.cb_map_chunk == Some(raw.id))
+            if (mask & CB_MAP_CHUNK) != 0
                 && !self.ac_world_tracking_active()
                 && let Ok(coords) = raw.peek_payload::<8>()
             {
                 let x = i32::from_be_bytes(coords[0..4].try_into().unwrap());
                 let z = i32::from_be_bytes(coords[4..8].try_into().unwrap());
                 self.world.track_chunk(x, z);
-                self.send_client_raw(raw).await?;
+                self.send_client_raw_queued(raw).await?;
                 return Ok(Flow::Continue);
             }
-            if !self.needs_inspect_backend_play(raw.id) {
-                self.send_client_raw(raw).await?;
+            if !self.cb_mask_needs_inspect(mask) {
+                self.send_client_raw_queued(raw).await?;
                 return Ok(Flow::Continue);
             }
         }
-        let mut p = match raw.decode() {
+        let mut p = match self.decode_raw(&raw) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(
@@ -9953,10 +10350,10 @@ impl Session<'_> {
             }
             _ => (false, false),
         };
-        self.send_client(&p).await?;
+        self.send_client_queued(&p).await?;
         if let Some(tx_id) = pending_ac_ping {
             let ping = anticheat::encode_cb_ping(self.ids.play_cb_ping, tx_id);
-            self.send_client(&ping).await?;
+            self.send_client_queued(&ping).await?;
         }
         // The first play packet after configuration is the backend's Login.
         if self.state == State::Play {
@@ -10124,12 +10521,16 @@ impl Session<'_> {
     }
 
     async fn record_player_move(&mut self, p: &Packet) -> Result<()> {
-        let Some((x, y, z)) = npc::parse_move(&p.data) else {
+        self.record_player_move_bytes(p.id, &p.data).await
+    }
+
+    async fn record_player_move_bytes(&mut self, id: i32, data: &[u8]) -> Result<()> {
+        let Some((x, y, z)) = npc::parse_move(data) else {
             return Ok(());
         };
-        let (yaw, pitch) = if p.id == self.ids.play_sb_move_pos_rot && p.data.len() >= 32 {
-            let yaw = f32::from_be_bytes(p.data[24..28].try_into().unwrap());
-            let pitch = f32::from_be_bytes(p.data[28..32].try_into().unwrap());
+        let (yaw, pitch) = if id == self.ids.play_sb_move_pos_rot && data.len() >= 32 {
+            let yaw = f32::from_be_bytes(data[24..28].try_into().unwrap());
+            let pitch = f32::from_be_bytes(data[28..32].try_into().unwrap());
             if yaw.is_finite() && pitch.is_finite() {
                 (yaw, pitch)
             } else {
@@ -10139,16 +10540,30 @@ impl Session<'_> {
             self.pos.map_or((0.0, 0.0), |(_, _, _, yw, pt)| (yw, pt))
         };
         self.pos = Some((x, y, z, yaw, pitch));
-        let world = self.world.dimension.as_ref().map(|d| d.name.clone());
-        *self.position.lock().unwrap() = Some(TrackedPosition {
-            world,
-            x,
-            y,
-            z,
-            yaw,
-            pitch,
-        });
-        if npc::entity_data(self.player.protocol).is_some() {
+        let dim_name = self.world.dimension.as_ref().map(|d| d.name.as_str());
+        {
+            let mut guard = self.position.lock().unwrap();
+            match guard.as_mut() {
+                Some(tp) if tp.world.as_deref() == dim_name => {
+                    tp.x = x;
+                    tp.y = y;
+                    tp.z = z;
+                    tp.yaw = yaw;
+                    tp.pitch = pitch;
+                }
+                _ => {
+                    *guard = Some(TrackedPosition {
+                        world: dim_name.map(str::to_owned),
+                        x,
+                        y,
+                        z,
+                        yaw,
+                        pitch,
+                    });
+                }
+            }
+        }
+        if !self.spawned_npcs.is_empty() && npc::entity_data(self.player.protocol).is_some() {
             self.update_npc_looks().await?;
         }
         Ok(())
@@ -10385,7 +10800,7 @@ impl Session<'_> {
             self.client.flush(Duration::from_millis(500)).await;
             return Ok(Flow::Stop); // the kick was forwarded to the client
         }
-        let stop_reason = backend.stop_reason.lock().unwrap().take();
+        let stop_reason = backend.stop_reason;
         let mut recorded = backend.metrics_recorded;
         if !recorded {
             match stop_reason {
@@ -10597,7 +11012,7 @@ impl Session<'_> {
                 && self.ids.cfg_cb_cookie_request.is_some()
                 && self.ids.cfg_sb_cookie_response.is_some(),
             client: &mut self.client,
-            client_rx: &mut self.client_rx,
+            client_reader: &mut self.client_reader,
             pending_from_client: &mut self.pending_from_client,
         };
         let conn = match backend::connect_with_cookies(&cfg, addr, &self.player, fetcher).await {
@@ -10610,14 +11025,15 @@ impl Session<'_> {
             }
         };
         let Conn { reader, writer } = conn;
-        let (task, rx, stop_reason) = spawn_reader(reader, backend_idle_timeout(&cfg));
         let writer = OutboundWriter::new(writer, cfg.limits.client_send_buffer_bytes);
         Ok(Backend {
             name: name.to_owned(),
             writer,
-            rx,
-            stop_reason,
-            _task: task,
+            reader,
+            idle_timeout: backend_idle_timeout(&cfg),
+            last_read: tokio::time::Instant::now(),
+            stop_reason: None,
+            write_failed: false,
             kicked: false,
             metrics_recorded: false,
         })
@@ -10726,13 +11142,34 @@ impl Session<'_> {
         let mut hash = Sha256::new();
         let mut buffered = Vec::new();
         loop {
-            let p = match tokio::time::timeout_at(deadline, backend.rx.recv()).await {
+            let ev = match tokio::time::timeout_at(deadline, async {
+                loop {
+                    let ev = tokio::select! {
+                        ev = read_packet_event(&mut backend.reader) => ev,
+                        res = backend.writer.flush_ready(), if backend.writer.has_pending() => {
+                            if res.is_err() {
+                                return ReadEvent::Closed(ReadStopReason::IoError);
+                            }
+                            continue;
+                        }
+                    };
+                    return ev;
+                }
+            })
+            .await
+            {
                 Err(_) => {
                     tracing::debug!("seamless: timed out waiting for the backend's configuration");
                     return Ok(Seamless::TimedOut);
                 }
-                Ok(None) => return Ok(Seamless::BackendClosed),
-                Ok(Some(raw)) => match raw.decode() {
+                Ok(ev) => ev,
+            };
+            let p = match ev {
+                ReadEvent::Closed(reason) => {
+                    backend.stop_reason = Some(reason);
+                    return Ok(Seamless::BackendClosed);
+                }
+                ReadEvent::Packet(raw) => match raw.decode() {
                     Ok(p) => p,
                     Err(e) => {
                         tracing::warn!("seamless: backend packet decode error: {e:#}");
@@ -10744,15 +11181,15 @@ impl Session<'_> {
             };
             let w = &mut backend.writer;
             if p.id == ids.cfg_cb_keepalive {
-                let _ = w.send_packet(Packet::new(ids.cfg_sb_keepalive, p.data));
+                let _ = w.send_packet_now(&Packet::new(ids.cfg_sb_keepalive, p.data));
             } else if p.id == ids.cfg_cb_ping {
-                let _ = w.send_packet(Packet::new(ids.cfg_sb_pong, p.data));
+                let _ = w.send_packet_now(&Packet::new(ids.cfg_sb_pong, p.data));
             } else if Some(p.id) == ids.cfg_cb_known_packs {
                 if capture_active && captured.len() < 4096 {
                     captured.push(p.clone());
                 }
                 let answer = known_packs.clone().unwrap_or_else(|| p.data.clone());
-                let _ = w.send_packet(Packet::new(ids.cfg_sb_known_packs.unwrap(), answer));
+                let _ = w.send_packet_now(&Packet::new(ids.cfg_sb_known_packs.unwrap(), answer));
                 // Kept in case we fall back: the client must see the request too, since the
                 // registry data that follows depends on it. Its answer is then swallowed.
                 buffered.push(p);
@@ -10761,7 +11198,7 @@ impl Session<'_> {
                 if key == RESUME_COOKIE_KEY {
                     let mut resp = Writer::new();
                     resp.string(&key).bool(false);
-                    let _ = w.send_packet(resp.packet(ids.cfg_sb_cookie_response.unwrap()));
+                    let _ = w.send_packet_now(&resp.packet(ids.cfg_sb_cookie_response.unwrap()));
                 } else {
                     // Needs the player to answer: let the real client handle the configuration.
                     tracing::debug!("seamless: backend requested cookie {key:?}, falling back");
@@ -10780,7 +11217,7 @@ impl Session<'_> {
                 }
                 let got: [u8; 32] = hash.finalize().into();
                 if got == expected {
-                    let _ = w.send_packet(Packet::new(ids.cfg_sb_finish_ack, vec![]));
+                    let _ = w.send_packet_now(&Packet::new(ids.cfg_sb_finish_ack, vec![]));
                     return Ok(Seamless::Done);
                 }
                 let ids_seen: Vec<String> = buffered
@@ -11627,6 +12064,12 @@ impl Session<'_> {
     }
 }
 
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.flush_metrics();
+    }
+}
+
 fn split_suggest_args(rest: &str) -> (Vec<&str>, usize) {
     if rest.is_empty() || rest.ends_with(char::is_whitespace) {
         let mut args: Vec<&str> = rest.split_whitespace().collect();
@@ -11772,5 +12215,780 @@ mod limbo_reconnect_tests {
             pick_limbo_reconnect_target(&cfg, &fb_forced, &["lobby1".into(), "survival".into()]),
             Some("survival".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod forwarding_hot_path_tests {
+    use super::*;
+    use crate::protocol::write_varint;
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write as _;
+    use tokio::net::TcpListener;
+
+    fn ref_needs_inspect_cb(
+        ids: &Ids,
+        play: Option<&PlayTables>,
+        id: i32,
+        ac: bool,
+        ac_world: bool,
+        remap: bool,
+        vanish: bool,
+    ) -> bool {
+        if id == ids.play_cb_login
+            || id == ids.play_cb_plugin
+            || id == ids.play_cb_open_screen
+            || id == ids.play_cb_container_close
+            || id == ids.play_cb_keepalive
+            || id == ids.play_cb_player_info_update
+            || id == ids.play_cb_player_info_remove
+            || id == ids.play_cb_boss_bar
+            || id == ids.play_cb_header_footer
+            || id == ids.play_cb_display_objective
+            || id == ids.play_cb_update_objectives
+            || id == ids.play_cb_teams
+            || id == ids.play_cb_disconnect
+            || id == ids.play_cb_commands
+        {
+            return true;
+        }
+        if (id == ids.play_cb_position
+            || id == ids.play_cb_abilities
+            || id == ids.play_cb_game_state_change
+            || id == ids.play_cb_entity_velocity
+            || id == ids.play_cb_entity_effect
+            || id == ids.play_cb_remove_entity_effect
+            || id == ids.play_cb_update_attributes
+            || id == ids.play_cb_entity_metadata
+            || id == ids.play_cb_set_passengers
+            || Some(id) == ids.play_cb_explosion
+            || id == ids.play_cb_vehicle_move
+            || id == ids.play_cb_container_set_slot
+            || id == ids.play_cb_container_content
+            || id == ids.play_cb_respawn
+            || id == ids.play_cb_spawn_entity
+            || id == ids.play_cb_rel_entity_move
+            || id == ids.play_cb_entity_move_look
+            || id == ids.play_cb_entity_teleport
+            || Some(id) == ids.play_cb_entity_position_sync
+            || id == ids.play_cb_remove_entities
+            || id == ids.play_cb_held_item_slot
+            || id == ids.play_cb_update_health
+            || id == ids.play_cb_open_horse_window)
+            && ac
+        {
+            return true;
+        }
+        if (id == ids.play_cb_map_chunk
+            || id == ids.play_cb_unload_chunk
+            || id == ids.play_cb_block_change
+            || id == ids.play_cb_multi_block_change
+            || id == ids.play_cb_update_view_position)
+            && ac_world
+        {
+            return true;
+        }
+        if let Some(t) = play {
+            let pp = t.pp;
+            let opt = Some(id);
+            if opt == pp.cb_login
+                || opt == pp.cb_respawn
+                || opt == pp.cb_spawn_entity
+                || opt == pp.cb_spawn_entity_experience_orb
+                || opt == pp.cb_entity_destroy
+                || opt == pp.cb_map_chunk
+                || opt == pp.cb_unload_chunk
+                || opt == pp.cb_entity_effect
+                || opt == pp.cb_remove_entity_effect
+                || opt == pp.cb_scoreboard_objective
+                || opt == pp.cb_teams
+            {
+                return true;
+            }
+            if remap && t.cb.get(id).is_some() {
+                return true;
+            }
+            if vanish && (id == ids.play_cb_suggestions || t.cb.get(id).is_some()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ref_needs_inspect_sb(
+        ids: &Ids,
+        play: Option<&PlayTables>,
+        id: i32,
+        ac: bool,
+        remap: bool,
+    ) -> bool {
+        if id == ids.play_sb_container_click
+            || id == ids.play_sb_container_close
+            || id == ids.play_sb_interact
+            || Some(id) == ids.play_sb_attack
+            || id == ids.play_sb_move_pos
+            || id == ids.play_sb_move_pos_rot
+            || id == ids.play_sb_config_ack
+            || id == ids.play_sb_keepalive
+            || id == ids.play_sb_client_info
+            || id == ids.play_sb_signed_command
+            || Some(id) == ids.play_sb_unsigned_command
+            || id == ids.play_sb_suggestions_request
+            || id == ids.play_sb_chat
+            || id == ids.play_sb_plugin
+        {
+            return true;
+        }
+        if (id == ids.play_sb_move_rot
+            || id == ids.play_sb_move_ground
+            || id == ids.play_sb_teleport_confirm
+            || id == ids.play_sb_pong
+            || id == ids.play_sb_vehicle_move
+            || id == ids.play_sb_use_item
+            || Some(id) == ids.play_sb_held_item_slot
+            || id == ids.play_sb_player_action
+            || id == ids.play_sb_use_item_on
+            || id == ids.play_sb_entity_action
+            || Some(id) == ids.play_sb_player_input
+            || Some(id) == ids.play_sb_swing)
+            && ac
+        {
+            return true;
+        }
+        if remap && play.is_some_and(|t| t.sb.get(id).is_some()) {
+            return true;
+        }
+        false
+    }
+
+    #[test]
+    fn inspect_tables_match_reference_predicate_all_versions() {
+        for proto in versions::MIN_PROTOCOL..=versions::MAX_PROTOCOL {
+            let ids = versions::ids(proto).expect("supported protocol");
+            let play = packets::play_packets(proto).map(|pp| PlayTables {
+                pp,
+                cb: LayoutTable::new(pp.cb_entity),
+                sb: LayoutTable::new(pp.sb_entity),
+            });
+            let cb_table = build_cb_inspect_table(&ids, play.as_ref());
+            let sb_table = build_sb_inspect_table(&ids, play.as_ref());
+
+            for id in 0..256i32 {
+                let cb_mask = cb_table[id as usize];
+                let sb_mask = sb_table[id as usize];
+                for ac in [false, true] {
+                    for ac_world in [false, true] {
+                        for remap in [false, true] {
+                            for vanish in [false, true] {
+                                let got_cb = (cb_mask & CB_ALWAYS) != 0
+                                    || ((cb_mask & CB_ANTICHEAT) != 0 && ac)
+                                    || ((cb_mask & CB_AC_WORLD) != 0 && ac_world)
+                                    || ((cb_mask & CB_ENTITY_REWRITE) != 0 && (remap || vanish))
+                                    || ((cb_mask & CB_VANISH_SUGGEST) != 0 && vanish);
+                                let exp_cb = ref_needs_inspect_cb(
+                                    &ids,
+                                    play.as_ref(),
+                                    id,
+                                    ac,
+                                    ac_world,
+                                    remap,
+                                    vanish,
+                                );
+                                assert_eq!(
+                                    got_cb, exp_cb,
+                                    "cb_inspect mismatch proto={proto} id=0x{id:02X} ac={ac} ac_world={ac_world} remap={remap} vanish={vanish}"
+                                );
+                            }
+                            let got_sb = (sb_mask & SB_ALWAYS) != 0
+                                || ((sb_mask & SB_ANTICHEAT) != 0 && ac)
+                                || ((sb_mask & SB_ENTITY_REWRITE) != 0 && remap);
+                            let exp_sb = ref_needs_inspect_sb(&ids, play.as_ref(), id, ac, remap);
+                            assert_eq!(
+                                got_sb, exp_sb,
+                                "sb_inspect mismatch proto={proto} id=0x{id:02X} ac={ac} remap={remap}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_reload_updates_atomic_anticheat_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("sweep.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+bind = "127.0.0.1:0"
+motd = "test"
+max_players = 10
+online_mode = false
+compression_threshold = 256
+forwarding = "none"
+try = ["lobby"]
+[servers]
+lobby = "127.0.0.1:25566"
+[anticheat]
+enabled = false
+world_tracking = false
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let perms = Arc::new(
+            Permissions::open(
+                &crate::perms::PermissionsConfig {
+                    storage: "sqlite:perms.db".into(),
+                    ..Default::default()
+                },
+                dir.path(),
+            )
+            .await
+            .unwrap(),
+        );
+        let proxy = Proxy::new(cfg, Some(cfg_path.clone()), perms).unwrap();
+        assert!(!proxy.anticheat_enabled_fast());
+        assert!(!proxy.ac_world_tracking_fast());
+        assert_eq!(proxy.cfg_epoch(), 0);
+
+        std::fs::write(
+            &cfg_path,
+            r#"
+bind = "127.0.0.1:0"
+motd = "test"
+max_players = 10
+online_mode = false
+compression_threshold = 256
+forwarding = "none"
+try = ["lobby"]
+[servers]
+lobby = "127.0.0.1:25566"
+[anticheat]
+enabled = true
+world_tracking = true
+"#,
+        )
+        .unwrap();
+        proxy.reload().unwrap();
+        assert!(proxy.anticheat_enabled_fast());
+        assert!(proxy.ac_world_tracking_fast());
+        assert_eq!(proxy.cfg_epoch(), 1);
+
+        // Kill switch disables anticheat_enabled_fast/ac_world_tracking_fast immediately.
+        proxy.set_feature_enabled(Feature::AntiCheat, false);
+        assert!(!proxy.anticheat_enabled_fast());
+        assert!(!proxy.ac_world_tracking_fast());
+        proxy.set_feature_enabled(Feature::AntiCheat, true);
+        assert!(proxy.anticheat_enabled_fast());
+        assert!(proxy.ac_world_tracking_fast());
+    }
+
+    fn encode_level9_compressed_frame(id: i32, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(payload.len() + 5);
+        write_varint(&mut body, id);
+        body.extend_from_slice(payload);
+        let mut inner = Vec::new();
+        write_varint(&mut inner, body.len() as i32);
+        let mut enc = ZlibEncoder::new(inner, Compression::best());
+        enc.write_all(&body).unwrap();
+        let inner = enc.finish().unwrap();
+        let mut wire = Vec::new();
+        write_varint(&mut wire, inner.len() as i32);
+        wire.extend_from_slice(&inner);
+        wire
+    }
+
+    fn make_play_login(ids: &Ids, entity_id: i32) -> Packet {
+        let mut w = Writer::new();
+        w.bytes(&entity_id.to_be_bytes())
+            .bool(false)
+            .varint(1)
+            .string("minecraft:overworld")
+            .varint(20)
+            .varint(10)
+            .varint(10)
+            .bool(false)
+            .bool(true)
+            .bool(false)
+            .varint(0)
+            .string("minecraft:overworld")
+            .bytes(&0i64.to_be_bytes())
+            .bytes(&[0u8, 255u8])
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .varint(0)
+            .bool(false);
+        w.packet(ids.play_cb_login)
+    }
+
+    async fn accept_simple_backend(
+        listener: &TcpListener,
+        ids: Ids,
+        threshold: i32,
+        entity_id: i32,
+    ) -> Conn {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut c = Conn::new(s);
+        let _hs = c.read().await.unwrap();
+        let _start = c.read().await.unwrap();
+        if threshold >= 0 {
+            let mut w = Writer::new();
+            w.varint(threshold);
+            c.send(&w.packet(0x03)).await.unwrap();
+            c.set_compression(threshold);
+        }
+        c.send(&Packet::new(0x02, vec![])).await.unwrap();
+        assert_eq!(c.read().await.unwrap().id, 0x03);
+        c.send(&Packet::new(ids.cfg_cb_registry, b"same-reg".to_vec()))
+            .await
+            .unwrap();
+        c.send(&Packet::new(ids.cfg_cb_finish, vec![]))
+            .await
+            .unwrap();
+        loop {
+            if c.read().await.unwrap().id == ids.cfg_sb_finish_ack {
+                break;
+            }
+        }
+        c.send(&make_play_login(&ids, entity_id)).await.unwrap();
+        c.send(&Packet::new(ids.play_cb_commands, vec![1, 0, 0, 0]))
+            .await
+            .unwrap();
+        c
+    }
+
+    async fn start_forwarding_test_proxy(
+        threshold: i32,
+        anticheat: crate::anticheat::AntiCheatConfig,
+        servers: BTreeMap<String, String>,
+        plugin_wasm: Option<(&str, Vec<u8>)>,
+    ) -> (SocketAddr, Arc<Proxy>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let first = servers.keys().next().unwrap().clone();
+        let mut cfg = Config {
+            bind: String::new(),
+            motd: "test".into(),
+            max_players: 10,
+            online_mode: false,
+            prevent_proxy_connections: false,
+            kick_existing_player: false,
+            compression_threshold: threshold,
+            forwarding: crate::config::Forwarding::None,
+            forwarding_secret: String::new(),
+            favicon: None,
+            ping_passthrough: Default::default(),
+            seamless_switch: true,
+            try_servers: vec![first],
+            servers,
+            forced_hosts: BTreeMap::new(),
+            proxy_protocol: false,
+            proxy_protocol_trusted: Vec::new(),
+            proxy_protocol_trusted_cidrs: Vec::new(),
+            favicon_data: None,
+            permissions: Default::default(),
+            plugins_dir: dir.path().join("plugins").to_string_lossy().into_owned(),
+            plugins_auto_reload: false,
+            control_socket: None,
+            read_timeout_secs: 30,
+            bungee_plugin_channel: true,
+            accept_transfers: true,
+            limits: crate::limits::LimitsConfig {
+                exempt: vec!["127.0.0.0/8".into(), "::1".into()],
+                ..Default::default()
+            },
+            timeouts: Default::default(),
+            groups: Default::default(),
+            metrics: Default::default(),
+            limbo: Default::default(),
+            floodgate: Default::default(),
+            anticheat,
+            vanish: Default::default(),
+            diagnostics: Default::default(),
+        };
+        cfg.prepare(Path::new(".")).unwrap();
+        let perms = Arc::new(
+            Permissions::open(
+                &crate::perms::PermissionsConfig {
+                    storage: "sqlite:perms.db".into(),
+                    ..Default::default()
+                },
+                dir.path(),
+            )
+            .await
+            .unwrap(),
+        );
+        let proxy = Arc::new(Proxy::new(cfg, None, perms).unwrap());
+        if let Some((fname, wasm)) = plugin_wasm {
+            let pdir = dir.path().join("plugins");
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(pdir.join(fname), wasm).unwrap();
+            let plugins = Plugins::load_dir(&pdir, proxy.as_ref()).unwrap();
+            proxy.set_plugins(plugins);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_accept = proxy.clone();
+        tokio::spawn(async move {
+            while let Ok((s, a)) = listener.accept().await {
+                let p = p_accept.clone();
+                tokio::spawn(async move {
+                    let _ = handle(p, s, a).await;
+                });
+            }
+        });
+        (addr, proxy, dir)
+    }
+
+    async fn connect_client_play(addr: SocketAddr, ids: Ids, threshold: i32, name: &str) -> Conn {
+        let mut c = Conn::new(TcpStream::connect(addr).await.unwrap());
+        let mut w = Writer::new();
+        w.varint(767).string("localhost").u16(25565).varint(2);
+        c.send(&w.packet(0x00)).await.unwrap();
+        let mut w = Writer::new();
+        w.string(name).uuid(&Uuid::from_u128(77));
+        c.send(&w.packet(0x00)).await.unwrap();
+        if threshold >= 0 {
+            let comp = c.read().await.unwrap();
+            assert_eq!(comp.id, 0x03);
+            c.set_compression(comp.reader().varint().unwrap());
+        }
+        assert_eq!(c.read().await.unwrap().id, 0x02);
+        c.send(&Packet::new(0x03, vec![])).await.unwrap();
+        loop {
+            if c.read().await.unwrap().id == ids.cfg_cb_finish {
+                break;
+            }
+        }
+        c.send(&Packet::new(ids.cfg_sb_finish_ack, vec![]))
+            .await
+            .unwrap();
+        loop {
+            if c.read().await.unwrap().id == ids.play_cb_commands {
+                break;
+            }
+        }
+        c
+    }
+
+    /// WAT plugin subscribing to `chat`: cancels any message containing `'!'` with a custom
+    /// reply and allows other chat messages through unchanged.
+    fn chat_filter_plugin_wasm() -> Vec<u8> {
+        let manifest = r#"{"abi":1,"name":"chatfilter","version":"1.0.0","events":["chat"]}"#;
+        let cancel_resp = r#"{"cancel":"blocked by plugin"}"#;
+        let allow_resp = r#"{}"#;
+        let src = format!(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (global $heap (mut i32) (i32.const 4096))
+                (data (i32.const 16) "{m_esc}")
+                (data (i32.const 512) "{c_esc}")
+                (data (i32.const 768) "{a_esc}")
+                (func $pack (param $p i32) (param $l i32) (result i64)
+                    (i64.or (i64.shl (i64.extend_i32_u (local.get $p)) (i64.const 32))
+                            (i64.extend_i32_u (local.get $l))))
+                (func (export "sweep_alloc") (param $len i32) (result i32)
+                    (local $p i32)
+                    (local.set $p (global.get $heap))
+                    (global.set $heap (i32.add (local.get $p) (local.get $len)))
+                    (local.get $p))
+                (func (export "sweep_free") (param i32) (param i32))
+                (func (export "sweep_init") (result i64)
+                    (call $pack (i32.const 16) (i32.const {m_len})))
+                (func (export "sweep_event") (param $ptr i32) (param $len i32) (result i64)
+                    ;; Look for '!' (ASCII 33) in event JSON to cancel.
+                    (local $i i32)
+                    (block $done
+                        (loop $loop
+                            (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+                            (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (local.get $i))) (i32.const 33))
+                                (then (return (call $pack (i32.const 512) (i32.const {c_len})))))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $loop)))
+                    (call $pack (i32.const 768) (i32.const {a_len}))))
+            "#,
+            m_esc = manifest.replace('"', "\\\""),
+            m_len = manifest.len(),
+            c_esc = cancel_resp.replace('"', "\\\""),
+            c_len = cancel_resp.len(),
+            a_esc = allow_resp.replace('"', "\\\""),
+            a_len = allow_resp.len(),
+        );
+        wat::parse_str(&src).unwrap()
+    }
+
+    #[tokio::test]
+    async fn e2e_forwarding_byte_identical_entity_remap_and_plugin_chat() {
+        let ids = versions::ids(767).unwrap();
+        let l_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = l_a.local_addr().unwrap().to_string();
+        let addr_b = l_b.local_addr().unwrap().to_string();
+
+        let (proxy_addr, proxy, _dir) = start_forwarding_test_proxy(
+            256,
+            Default::default(),
+            BTreeMap::from([("a".into(), addr_a), ("b".into(), addr_b)]),
+            Some(("chatfilter.wasm", chat_filter_plugin_wasm())),
+        )
+        .await;
+
+        // Prepare level-9 compressed chunk and uninspected packet to verify verbatim wire bytes.
+        let mut chunk_payload = Vec::with_capacity(4096);
+        chunk_payload.extend_from_slice(&12i32.to_be_bytes());
+        chunk_payload.extend_from_slice(&(-34i32).to_be_bytes());
+        chunk_payload.resize(4096, 0x5A);
+        let chunk_wire = encode_level9_compressed_frame(ids.play_cb_map_chunk, &chunk_payload);
+        let chunk_wire_b = chunk_wire.clone();
+
+        let b_a_task = tokio::spawn(async move {
+            let mut b = accept_simple_backend(&l_a, ids, 256, 10).await;
+            // Send a burst of 20 small entity movement packets + 1 level-9 compressed chunk.
+            for i in 0..20i32 {
+                let mut w = Writer::new();
+                w.varint(500 + i).bytes(&[0, 16, 0, 0, 0, 8, 1]);
+                b.writer
+                    .queue(&w.packet(ids.play_cb_rel_entity_move))
+                    .await
+                    .unwrap();
+            }
+            b.writer.flush().await.unwrap();
+            b.writer.write_raw_test_bytes(&chunk_wire_b).await;
+
+            // Expect client's move_pos_rot (unmodified fast path) and allowed chat ("hello").
+            let mv = b.read().await.unwrap();
+            assert_eq!(mv.id, ids.play_sb_move_pos_rot);
+            assert_eq!(mv.data.len(), 33);
+
+            let chat = b.read().await.unwrap();
+            assert_eq!(chat.id, ids.play_sb_chat);
+            assert_eq!(chat.reader().string(256).unwrap(), "hello");
+            b
+        });
+
+        let b_b_task = tokio::spawn(async move {
+            let mut b = accept_simple_backend(&l_b, ids, 256, 999).await;
+            // Send entity move for the player's server entity ID (999) -> must remap to 10!
+            let mut w = Writer::new();
+            w.varint(999).bytes(&[0, 32, 0, 0, 0, 16, 1]);
+            b.send(&w.packet(ids.play_cb_rel_entity_move))
+                .await
+                .unwrap();
+            // Send entity move for unrelated entity (42) -> must stay 42!
+            let mut w = Writer::new();
+            w.varint(42).bytes(&[0, 8, 0, 0, 0, 4, 1]);
+            b.send(&w.packet(ids.play_cb_rel_entity_move))
+                .await
+                .unwrap();
+            // Read serverbound entity_action targeting client entity 10 -> must remap to 999!
+            let sb = b.read().await.unwrap();
+            assert_eq!(sb.id, ids.play_sb_entity_action);
+            assert_eq!(sb.reader().varint().unwrap(), 999);
+            b
+        });
+
+        let mut c = connect_client_play(proxy_addr, ids, 256, "Alice").await;
+
+        // 1. Verify burst of 20 entity moves arrived in exact order with exact bytes.
+        for i in 0..20i32 {
+            let p = c.read().await.unwrap();
+            assert_eq!(p.id, ids.play_cb_rel_entity_move);
+            let mut r = p.reader();
+            assert_eq!(r.varint().unwrap(), 500 + i);
+            assert_eq!(r.remaining(), &[0, 16, 0, 0, 0, 8, 1]);
+        }
+
+        // 2. Verify compressed chunk arrived with byte-identical level-9 wire bytes!
+        let got_chunk = c.reader.read_raw().await.unwrap().unwrap();
+        assert_eq!(got_chunk.id, ids.play_cb_map_chunk);
+        assert_eq!(got_chunk.raw_frame(), &chunk_wire[..]);
+
+        // 3. Send client movement (fast-path zero-copy) and verify tracked position updates.
+        let mut mv = Writer::new();
+        mv.bytes(&12.5f64.to_be_bytes())
+            .bytes(&70.0f64.to_be_bytes())
+            .bytes(&(-8.25f64).to_be_bytes())
+            .bytes(&90.0f32.to_be_bytes())
+            .bytes(&15.0f32.to_be_bytes())
+            .bool(true);
+        c.send(&mv.packet(ids.play_sb_move_pos_rot)).await.unwrap();
+
+        // 4. Send blocked chat ("block!") -> plugin cancels and sends system chat reply;
+        //    then send allowed chat ("hello") -> reaches backend intact!
+        let mut blocked = Writer::new();
+        blocked
+            .string("block!")
+            .bytes(&0i64.to_be_bytes())
+            .bytes(&0i64.to_be_bytes())
+            .bool(false)
+            .varint(0)
+            .bytes(&[0, 0, 0]);
+        c.send(&blocked.packet(ids.play_sb_chat)).await.unwrap();
+
+        let reply = c.read().await.unwrap();
+        assert_eq!(reply.id, ids.play_cb_system_chat);
+        assert!(
+            reply
+                .data
+                .windows(b"blocked by plugin".len())
+                .any(|w| w == b"blocked by plugin")
+        );
+
+        let mut allowed = Writer::new();
+        allowed
+            .string("hello")
+            .bytes(&0i64.to_be_bytes())
+            .bytes(&0i64.to_be_bytes())
+            .bool(false)
+            .varint(0)
+            .bytes(&[0, 0, 0]);
+        c.send(&allowed.packet(ids.play_sb_chat)).await.unwrap();
+
+        let _b_a = b_a_task.await.unwrap();
+
+        // Verify fast-path move updated player position on Proxy.
+        let pos = {
+            let players = proxy.players.lock().unwrap();
+            let entry = players.values().find(|p| p.name == "Alice").unwrap();
+            entry.position.lock().unwrap().clone().unwrap()
+        };
+        assert_eq!(
+            (pos.x, pos.y, pos.z, pos.yaw, pos.pitch),
+            (12.5, 70.0, -8.25, 90.0, 15.0)
+        );
+
+        // 5. Switch seamlessly to server "b" (entity id 999) and verify entity ID remapping!
+        proxy.control("Alice", Control::Send("b".into()));
+        // Drain swap packets until we see the remapped entity moves from server b.
+        let mut remapped_self = false;
+        let mut kept_other = false;
+        while !(remapped_self && kept_other) {
+            let p = c.read().await.unwrap();
+            if p.id == ids.play_cb_rel_entity_move {
+                let eid = p.reader().varint().unwrap();
+                if eid == 10 {
+                    remapped_self = true;
+                } else if eid == 42 {
+                    kept_other = true;
+                }
+            }
+        }
+        // Send serverbound entity_action with client entity ID 10 -> backend b asserts it gets 999.
+        let mut act = Writer::new();
+        act.varint(10).varint(0).varint(0);
+        c.send(&act.packet(ids.play_sb_entity_action))
+            .await
+            .unwrap();
+        let _b_b = b_b_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_anticheat_drops_bad_packet_and_forwards_valid_move() {
+        let ids = versions::ids(767).unwrap();
+        let l_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = l_a.local_addr().unwrap().to_string();
+
+        let ac_cfg = crate::anticheat::AntiCheatConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let (proxy_addr, _proxy, _dir) =
+            start_forwarding_test_proxy(256, ac_cfg, BTreeMap::from([("a".into(), addr_a)]), None)
+                .await;
+
+        let b_task = tokio::spawn(async move {
+            let mut b = accept_simple_backend(&l_a, ids, 256, 10).await;
+            // Expect ONLY the valid move_pos_rot; the invalid held_item_slot (99) must be dropped!
+            let p = b.read().await.unwrap();
+            assert_eq!(p.id, ids.play_sb_move_pos_rot);
+            let x = f64::from_be_bytes(p.data[0..8].try_into().unwrap());
+            let pitch = f32::from_be_bytes(p.data[28..32].try_into().unwrap());
+            assert_eq!(x, 5.0);
+            assert_eq!(pitch, 10.0);
+            b
+        });
+
+        let mut c = connect_client_play(proxy_addr, ids, 256, "Bob").await;
+
+        // Invalid out-of-range hotbar slot (99, valid is 0..=8) -> bad_packets drops it.
+        // This packet is `SB_ANTICHEAT`-only, verifying our bitmask table routes it when enabled.
+        let slot_id = ids.play_sb_held_item_slot.unwrap();
+        c.send(&Packet::new(slot_id, 99i16.to_be_bytes().to_vec()))
+            .await
+            .unwrap();
+
+        // Valid movement packet immediately after -> must reach backend intact.
+        let mut good = Writer::new();
+        good.bytes(&5.0f64.to_be_bytes())
+            .bytes(&64.0f64.to_be_bytes())
+            .bytes(&2.0f64.to_be_bytes())
+            .bytes(&45.0f32.to_be_bytes())
+            .bytes(&10.0f32.to_be_bytes())
+            .bool(true);
+        c.send(&good.packet(ids.play_sb_move_pos_rot))
+            .await
+            .unwrap();
+
+        let _b = b_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_client_writer_never_blocks_control_kick_or_reads() {
+        let ids = versions::ids(767).unwrap();
+        let l_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = l_a.local_addr().unwrap().to_string();
+
+        // Large send buffer (8 MiB) so moderate backpressure keeps `client.has_pending() == true`
+        // without disconnecting via BufferExceeded, proving control_rx still fires promptly.
+        let (proxy_addr, proxy, _dir) = start_forwarding_test_proxy(
+            256,
+            Default::default(),
+            BTreeMap::from([("a".into(), addr_a)]),
+            None,
+        )
+        .await;
+
+        let b_task = tokio::spawn(async move {
+            let mut b = accept_simple_backend(&l_a, ids, 256, 10).await;
+            // Fill client's TCP receive buffer + proxy TCP send buffer with ~1 MiB of uninspected
+            // incompressible frames so proxy's client writer enters WouldBlock backpressure.
+            let mut payload = vec![0u8; 8 * 1024];
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte = ((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8;
+            }
+            let pkt = Packet::new(0x55, payload);
+            for _ in 0..128 {
+                if b.send(&pkt).await.is_err() {
+                    break;
+                }
+            }
+            b
+        });
+
+        let c = connect_client_play(proxy_addr, ids, 256, "StalledCtrl").await;
+        // Stop reading on `c` while keeping socket open, wait briefly for backpressure to build.
+        let _hold_open = c;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(proxy.online(), 1);
+
+        // Sending Control::Kick must disconnect the stalled player immediately (not stall behind writes).
+        proxy.control("StalledCtrl", Control::Kick(messages::legacy("kicked")));
+        let mut gone = false;
+        for _ in 0..80 {
+            if proxy.online() == 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            gone,
+            "stalled client writer must not block Control::Kick from terminating session"
+        );
+        assert!(proxy.metrics.disconnect_count("operator_kick") >= 1);
+        let _ = b_task.await;
     }
 }

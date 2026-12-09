@@ -7611,8 +7611,35 @@ impl Session<'_> {
             return Ok(AntiCheatAction::Allow);
         }
         if p.id == ids.play_sb_player_action {
-            if let Some(status) = anticheat::parse_sb_player_action_status(&p.data) {
+            if let Some(act) = anticheat::interact::parse_sb_player_action(&p.data) {
+                self.anticheat.on_player_action(act.status);
+                let cfg = self.proxy.cfg();
+                let ping_ms = match self.ping.load(Ordering::Relaxed) {
+                    u32::MAX => 100,
+                    ms => ms,
+                };
+                let world = self.ac_world_tracking_active().then_some(&self.ac_world);
+                if let Some((v, drop)) =
+                    self.anticheat
+                        .check_player_action(&cfg.anticheat, act, world, ping_ms, now)
+                {
+                    return self.handle_anticheat_violation(v, drop).await;
+                }
+            } else if let Some(status) = anticheat::parse_sb_player_action_status(&p.data) {
                 self.anticheat.on_player_action(status);
+            }
+            return Ok(AntiCheatAction::Allow);
+        }
+        if p.id == ids.play_sb_use_item_on {
+            if let Some(use_on) = anticheat::interact::parse_sb_use_item_on(&p.data) {
+                let cfg = self.proxy.cfg();
+                let world = self.ac_world_tracking_active().then_some(&self.ac_world);
+                if let Some((v, drop)) =
+                    self.anticheat
+                        .check_use_item_on(&cfg.anticheat, use_on, world, now)
+                {
+                    return self.handle_anticheat_violation(v, drop).await;
+                }
             }
             return Ok(AntiCheatAction::Allow);
         }
@@ -7868,6 +7895,7 @@ impl Session<'_> {
             || id == ids.play_sb_teleport_confirm
             || Some(id) == ids.play_sb_held_item_slot
             || id == ids.play_sb_player_action
+            || id == ids.play_sb_use_item_on
             || id == ids.play_sb_entity_action
             || Some(id) == ids.play_sb_player_input
             || Some(id) == ids.play_sb_swing)

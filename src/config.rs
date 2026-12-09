@@ -321,6 +321,12 @@ autoclicker = true
 max_cps = 20
 noswing = true
 multi_interact = true
+fastbreak = true
+nuker = true
+block_reach = true
+wallinteract = true
+fastplace = true
+scaffold = true
 # Optional per-check overrides:
 # [anticheat.checks.speed]
 # vl_alert = 2

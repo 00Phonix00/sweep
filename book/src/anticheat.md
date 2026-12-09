@@ -79,6 +79,17 @@ When `world_tracking` is enabled (the default), Sweep maintains a compact per-pl
 | `inventory` | Clicking container/inventory slots while actively moving or sprinting (`InvMove`). | Brief residual movement on the tick an inventory opens is tolerated; sustained movement while clicking flags. |
 | `invalid_interact` | Interacting with self (`entity_id == player_entity_id`) or impossible/invalid entity targets. | Protocol-level check; cannot happen on unmodified vanilla clients. |
 
+### Block-Interaction Checks
+
+| Check | What it detects | Notes and False-Positive Guidance |
+| --- | --- | --- |
+| `fastbreak` | Breaking non-instant blocks faster than the fastest legitimate vanilla tool + Efficiency V + Haste II bound (scaled by observed Haste, `block_break_speed`, and `mining_efficiency` attributes), attempting to finish breaking unbreakable blocks (e.g. bedrock), or sending `finish_digging` without a matching `start_digging`. | Requires `world_tracking = true` (protocols 764–775). Instant-break blocks (hardness 0, bamboo) and creative/spectator mode are exempt; buffered (3 in 30 s) with 1 tick + ping jitter tolerance. |
+| `nuker` | Breaking more than 2 distinct block positions within 50 ms (finish or instant-break starts) or breaking blocks past ~6 blocks from the player's eye. | Scales distance limit with `block_interaction_range` (1.20.5+) and creative mode; exempt during teleport/login grace and in vehicles. |
+| `block_reach` | Dig starts (`player_action`) or block placements/interactions (`use_item_on`) beyond vanilla reach (`4.5` survival / `5.0` creative, or `block_interaction_range` attribute on 1.20.5+, plus `0.5` margin). | Drops offending dig-start packets; `use_item_on` packets are only dropped when distance exceeds `8.0` blocks to avoid client prediction desyncs. |
+| `wallinteract` | Digging or interacting with a block when every visibility ray from the eye to the clicked face and block center passes strictly through a full `SOLID` block. | Requires `world_tracking = true` (protocols 764–775); unloaded/`UNKNOWN` cells and partial blocks (`SHORT`/`TALL`) are skipped. Buffered (3 in 10 s). |
+| `fastplace` | Sustained `use_item_on` rates above 10/s for 2 seconds (with automatic deduplication of vanilla off-hand fallback packets). | Never drops placement packets. |
+| `scaffold` | Bridging heuristics on the block layer below the player: identical/rounded cursor coordinates across 8 consecutive placements, looking away (`pitch < -5` or > 90° horizontally) while placing (3 in 10 s), or uncrouched bridging faster than `0.30` b/tick while placing every tick for > 2 s. | Heuristic check: **alert-only by default** (never punishes unless `[anticheat.checks.scaffold] punish_vl` is explicitly set). |
+
 ## Violation Model and Per-Check Overrides
 
 Each check maintains its own violation level (VL) and decays independently by `1` every `vl_decay_secs` seconds (`0` disables decay). A player's total VL is the sum of all active per-check VLs.

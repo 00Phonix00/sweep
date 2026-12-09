@@ -384,6 +384,9 @@ pub fn parse_cb_remove_entity_effect(data: &[u8], protocol: i32) -> Option<(i32,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttributeKind {
     EntityInteractionRange,
+    BlockInteractionRange,
+    BlockBreakSpeed,
+    MiningEfficiency,
     MovementSpeed,
     JumpStrength,
     Gravity,
@@ -404,6 +407,9 @@ fn map_attribute_name(name: &str) -> Option<AttributeKind> {
         .unwrap_or(key);
     match key {
         "entity_interaction_range" => Some(AttributeKind::EntityInteractionRange),
+        "block_interaction_range" => Some(AttributeKind::BlockInteractionRange),
+        "block_break_speed" => Some(AttributeKind::BlockBreakSpeed),
+        "mining_efficiency" => Some(AttributeKind::MiningEfficiency),
         "movement_speed" => Some(AttributeKind::MovementSpeed),
         "jump_strength" => Some(AttributeKind::JumpStrength),
         "gravity" => Some(AttributeKind::Gravity),
@@ -418,6 +424,8 @@ fn map_attribute_name(name: &str) -> Option<AttributeKind> {
 fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
     if protocol == p::V1_20_5 {
         match id {
+            5 => Some(AttributeKind::BlockBreakSpeed),
+            6 => Some(AttributeKind::BlockInteractionRange),
             7 => Some(AttributeKind::EntityInteractionRange),
             11 => Some(AttributeKind::Gravity),
             12 => Some(AttributeKind::JumpStrength),
@@ -429,9 +437,12 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
     } else if protocol == p::V1_21 {
         // 767 (1.21 - 1.21.1): burning_time (7), explosion_knockback_resistance (8) inserted before entity_interaction_range (9)
         match id {
+            5 => Some(AttributeKind::BlockBreakSpeed),
+            6 => Some(AttributeKind::BlockInteractionRange),
             9 => Some(AttributeKind::EntityInteractionRange),
             13 => Some(AttributeKind::Gravity),
             14 => Some(AttributeKind::JumpStrength),
+            19 => Some(AttributeKind::MiningEfficiency),
             20 => Some(AttributeKind::MovementEfficiency),
             21 => Some(AttributeKind::MovementSpeed),
             23 => Some(AttributeKind::SafeFallDistance),
@@ -442,9 +453,12 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
     } else if protocol < p::V1_21_6 {
         // 768..=770 (1.21.2 - 1.21.5): tempt_range inserted at 30
         match id {
+            5 => Some(AttributeKind::BlockBreakSpeed),
+            6 => Some(AttributeKind::BlockInteractionRange),
             9 => Some(AttributeKind::EntityInteractionRange),
             13 => Some(AttributeKind::Gravity),
             14 => Some(AttributeKind::JumpStrength),
+            19 => Some(AttributeKind::MiningEfficiency),
             20 => Some(AttributeKind::MovementEfficiency),
             21 => Some(AttributeKind::MovementSpeed),
             23 => Some(AttributeKind::SafeFallDistance),
@@ -452,17 +466,36 @@ fn map_attribute_id(protocol: i32, id: i32) -> Option<AttributeKind> {
             31 => Some(AttributeKind::WaterMovementEfficiency),
             _ => None,
         }
-    } else {
-        // 771+ (1.21.6 - 26.3): camera_distance inserted at 8
+    } else if protocol < p::V26_2 {
+        // 771..=775 (1.21.6 - 26.1): camera_distance inserted at 8
         match id {
+            5 => Some(AttributeKind::BlockBreakSpeed),
+            6 => Some(AttributeKind::BlockInteractionRange),
             10 => Some(AttributeKind::EntityInteractionRange),
             14 => Some(AttributeKind::Gravity),
             15 => Some(AttributeKind::JumpStrength),
+            20 => Some(AttributeKind::MiningEfficiency),
             21 => Some(AttributeKind::MovementEfficiency),
             22 => Some(AttributeKind::MovementSpeed),
             24 => Some(AttributeKind::SafeFallDistance),
             28 => Some(AttributeKind::StepHeight),
             32 => Some(AttributeKind::WaterMovementEfficiency),
+            _ => None,
+        }
+    } else {
+        // 776+ (26.2 - 26.3): verified against Mojang 26.2/26.3 registries.json
+        match id {
+            7 => Some(AttributeKind::BlockBreakSpeed),
+            8 => Some(AttributeKind::BlockInteractionRange),
+            13 => Some(AttributeKind::EntityInteractionRange),
+            18 => Some(AttributeKind::Gravity),
+            19 => Some(AttributeKind::JumpStrength),
+            24 => Some(AttributeKind::MiningEfficiency),
+            25 => Some(AttributeKind::MovementEfficiency),
+            26 => Some(AttributeKind::MovementSpeed),
+            29 => Some(AttributeKind::SafeFallDistance),
+            33 => Some(AttributeKind::StepHeight),
+            37 => Some(AttributeKind::WaterMovementEfficiency),
             _ => None,
         }
     }

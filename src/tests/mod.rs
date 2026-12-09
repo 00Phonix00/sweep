@@ -4,6 +4,7 @@ mod helpers;
 
 mod admin_perms;
 mod anticheat;
+mod anticheat_interact;
 mod anticheat_movement;
 mod anticheat_packets;
 mod anticheat_staff;

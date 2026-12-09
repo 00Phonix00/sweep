@@ -159,6 +159,7 @@ pub struct Ids {
     pub play_cb_update_health: i32,
     pub play_cb_open_horse_window: i32,
     pub play_sb_player_action: i32,
+    pub play_sb_use_item_on: i32,
     pub play_sb_swing: Option<i32>,
     pub play_cb_entity_effect: i32,
     pub play_cb_remove_entity_effect: i32,
@@ -931,6 +932,19 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_1, 0x29),
             ],
         ),
+        play_sb_use_item_on: pick(
+            pr,
+            &[
+                (V1_20_2, 0x34),
+                (V1_20_3, 0x35),
+                (V1_20_5, 0x38),
+                (V1_21_2, 0x3A),
+                (V1_21_4, 0x3C),
+                (V1_21_5, 0x3E),
+                (V1_21_6, 0x3F),
+                (V26_1, 0x42),
+            ],
+        ),
         play_sb_entity_action: pick(
             pr,
             &[
@@ -1144,6 +1158,7 @@ mod tests {
         assert_eq!(v.play_cb_update_health, 0x59);
         assert_eq!(v.play_cb_open_horse_window, 0x21);
         assert_eq!(v.play_sb_player_action, 0x20);
+        assert_eq!(v.play_sb_use_item_on, 0x34);
         assert_eq!(v.play_sb_swing, Some(0x32));
         assert_eq!(v.play_cb_entity_effect, 0x6E);
         assert_eq!(v.play_cb_remove_entity_effect, 0x41);
@@ -1177,6 +1192,7 @@ mod tests {
         assert_eq!(v.play_cb_update_health, 0x5B);
         assert_eq!(v.play_cb_open_horse_window, 0x21);
         assert_eq!(v.play_sb_player_action, 0x21);
+        assert_eq!(v.play_sb_use_item_on, 0x35);
         assert_eq!(v.play_sb_swing, Some(0x33));
         assert_eq!(v.play_cb_entity_effect, 0x72);
         assert_eq!(v.play_cb_remove_entity_effect, 0x41);
@@ -1186,6 +1202,7 @@ mod tests {
 
         let v = ids(769).unwrap(); // 1.21.4
         assert_eq!(v.play_sb_player_action, 0x27);
+        assert_eq!(v.play_sb_use_item_on, 0x3C);
         assert_eq!(v.play_sb_entity_action, 0x28);
         assert_eq!(v.play_sb_player_input, Some(0x29));
         assert_eq!(v.play_sb_swing, Some(0x3A));
@@ -1219,6 +1236,7 @@ mod tests {
 
         let v = ids(774).unwrap(); // 1.21.11
         assert_eq!(v.play_sb_player_action, 0x28);
+        assert_eq!(v.play_sb_use_item_on, 0x3F);
         assert_eq!(v.play_sb_entity_action, 0x29);
         assert_eq!(v.play_sb_player_input, Some(0x2A));
         assert_eq!(v.play_sb_swing, Some(0x3C));
@@ -1272,6 +1290,7 @@ mod tests {
         assert_eq!(v.play_cb_block_change, 0x09);
         assert_eq!(v.play_cb_multi_block_change, 0x49);
         assert_eq!(v.play_sb_player_action, 0x24);
+        assert_eq!(v.play_sb_use_item_on, 0x38);
         assert_eq!(v.play_sb_entity_action, 0x25);
         assert_eq!(v.play_sb_player_input, None);
         assert_eq!(v.play_sb_swing, Some(0x36));
@@ -1312,6 +1331,7 @@ mod tests {
         assert_eq!(v.play_cb_block_change, 0x09);
         assert_eq!(v.play_cb_multi_block_change, 0x4E);
         assert_eq!(v.play_sb_player_action, 0x26);
+        assert_eq!(v.play_sb_use_item_on, 0x3A);
         assert_eq!(v.play_sb_entity_action, 0x27);
         assert_eq!(v.play_sb_player_input, Some(0x28));
         assert_eq!(v.play_sb_swing, Some(0x38));
@@ -1352,6 +1372,7 @@ mod tests {
         assert_eq!(v.play_cb_block_change, 0x08);
         assert_eq!(v.play_cb_multi_block_change, 0x4D);
         assert_eq!(v.play_sb_player_action, 0x27);
+        assert_eq!(v.play_sb_use_item_on, 0x3E);
         assert_eq!(v.play_sb_entity_action, 0x28);
         assert_eq!(v.play_sb_player_input, Some(0x29));
         assert_eq!(v.play_sb_swing, Some(0x3B));
@@ -1390,6 +1411,7 @@ mod tests {
 
         let v = ids(771).unwrap(); // 1.21.6
         assert_eq!(v.play_sb_player_action, 0x28);
+        assert_eq!(v.play_sb_use_item_on, 0x3F);
         assert_eq!(v.play_sb_entity_action, 0x29);
         assert_eq!(v.play_sb_player_input, Some(0x2A));
         assert_eq!(v.play_sb_swing, Some(0x3C));
@@ -1428,6 +1450,7 @@ mod tests {
 
         let v = ids(775).unwrap(); // 26.1
         assert_eq!(v.play_sb_player_action, 0x29);
+        assert_eq!(v.play_sb_use_item_on, 0x42);
         assert_eq!(v.play_sb_entity_action, 0x2A);
         assert_eq!(v.play_sb_player_input, Some(0x2B));
         assert_eq!(v.play_sb_swing, Some(0x3F));
@@ -1461,6 +1484,7 @@ mod tests {
         assert_eq!(v.play_cb_block_change, 0x08);
         assert_eq!(v.play_cb_multi_block_change, 0x54);
         assert_eq!(v.play_sb_player_action, 0x29);
+        assert_eq!(v.play_sb_use_item_on, 0x42);
         assert_eq!(v.play_sb_entity_action, 0x2A);
         assert_eq!(v.play_sb_player_input, Some(0x2B));
         assert_eq!(v.play_sb_swing, Some(0x3F));
@@ -1621,6 +1645,7 @@ mod tests {
         assert_eq!(v.play_cb_update_health, 0x6A);
         assert_eq!(v.play_cb_open_horse_window, 0x2A);
         assert_eq!(v.play_sb_player_action, 0x29);
+        assert_eq!(v.play_sb_use_item_on, 0x42);
         assert_eq!(v.play_sb_swing, None);
         assert_eq!(v.play_cb_entity_effect, 0x87);
         assert_eq!(v.play_cb_remove_entity_effect, 0x4F);

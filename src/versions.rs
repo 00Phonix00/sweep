@@ -899,23 +899,19 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_3, 0x56),
             ],
         ),
-        // 26.3 (777): an extra serverbound packet was inserted between player_loaded (0x2C) and
-        // update_command_block_minecart (0x38, was 0x37 in 775), so held_item_slot (0x35 in 775)
-        // cannot be derived with certainty for 777; None disables the slot check on 26.3.
-        play_sb_held_item_slot: (pr < V26_3).then(|| {
-            pick(
-                pr,
-                &[
-                    (V1_20_2, 0x2B),
-                    (V1_20_3, 0x2C),
-                    (V1_20_5, 0x2F),
-                    (V1_21_2, 0x31),
-                    (V1_21_4, 0x33),
-                    (V1_21_6, 0x34),
-                    (V26_1, 0x35),
-                ],
-            )
-        }),
+        play_sb_held_item_slot: Some(pick(
+            pr,
+            &[
+                (V1_20_2, 0x2B),
+                (V1_20_3, 0x2C),
+                (V1_20_5, 0x2F),
+                (V1_21_2, 0x31),
+                (V1_21_4, 0x33),
+                (V1_21_6, 0x34),
+                (V26_1, 0x35),
+                (V26_3, 0x36),
+            ],
+        )),
         play_cb_held_item_slot: pick(
             pr,
             &[
@@ -1002,23 +998,22 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_3, 0x2A),
             ],
         ),
-        // 26.3 (777) shifted serverbound packets after 0x37 by +1 (spectate_entity 0x3E -> 0x3F),
-        // with no verified post-0x3F anchor; leave None on 777 so swing-based checks stay safe.
-        play_sb_swing: (pr < V26_3).then(|| {
-            pick(
-                pr,
-                &[
-                    (V1_20_2, 0x32),
-                    (V1_20_3, 0x33),
-                    (V1_20_5, 0x36),
-                    (V1_21_2, 0x38),
-                    (V1_21_4, 0x3A),
-                    (V1_21_5, 0x3B),
-                    (V1_21_6, 0x3C),
-                    (V26_1, 0x3F),
-                ],
-            )
-        }),
+        // 26.3 (777) removed serverbound `swing` (moving right-click swings server-side) and
+        // replaced left-click/attack swings with `punch` (0x2E, 0-byte unit packet).
+        play_sb_swing: Some(pick(
+            pr,
+            &[
+                (V1_20_2, 0x32),
+                (V1_20_3, 0x33),
+                (V1_20_5, 0x36),
+                (V1_21_2, 0x38),
+                (V1_21_4, 0x3A),
+                (V1_21_5, 0x3B),
+                (V1_21_6, 0x3C),
+                (V26_1, 0x3F),
+                (V26_3, 0x2E),
+            ],
+        )),
         play_cb_entity_effect: pick(
             pr,
             &[
@@ -1068,20 +1063,16 @@ pub fn ids(protocol: i32) -> Option<Ids> {
                 (V26_3, 0x6D),
             ],
         ),
-        // 26.3 inserted a packet between sync_entity_position (0x23) and unload_chunk (0x25->0x26),
-        // so explosion's 26.3 id cannot be derived with certainty; leave as None on 26.3.
-        play_cb_explosion: (pr < V26_3).then(|| {
-            pick(
-                pr,
-                &[
-                    (V1_20_2, 0x1E),
-                    (V1_20_5, 0x20),
-                    (V1_21_2, 0x21),
-                    (V1_21_5, 0x20),
-                    (V1_21_9, 0x24),
-                ],
-            )
-        }),
+        play_cb_explosion: Some(pick(
+            pr,
+            &[
+                (V1_20_2, 0x1E),
+                (V1_20_5, 0x20),
+                (V1_21_2, 0x21),
+                (V1_21_5, 0x20),
+                (V1_21_9, 0x24),
+            ],
+        )),
         play_cb_ping: pick(
             pr,
             &[
@@ -1731,7 +1722,7 @@ mod tests {
         assert_eq!(v.play_cb_entity_position_sync, Some(0x23));
         assert_eq!(v.play_cb_block_change, 0x08);
         assert_eq!(v.play_cb_multi_block_change, 0x56);
-        assert_eq!(v.play_sb_held_item_slot, None);
+        assert_eq!(v.play_sb_held_item_slot, Some(0x36));
         assert_eq!(v.play_cb_held_item_slot, 0x6B);
         assert_eq!(v.play_sb_entity_action, 0x2A);
         assert_eq!(v.play_sb_player_input, Some(0x2B));
@@ -1739,12 +1730,12 @@ mod tests {
         assert_eq!(v.play_cb_open_horse_window, 0x2A);
         assert_eq!(v.play_sb_player_action, 0x29);
         assert_eq!(v.play_sb_use_item_on, 0x42);
-        assert_eq!(v.play_sb_swing, None);
+        assert_eq!(v.play_sb_swing, Some(0x2E));
         assert_eq!(v.play_cb_entity_effect, 0x87);
         assert_eq!(v.play_cb_remove_entity_effect, 0x4F);
         assert_eq!(v.play_cb_update_attributes, 0x86);
         assert_eq!(v.play_cb_set_passengers, 0x6D);
-        assert_eq!(v.play_cb_explosion, None);
+        assert_eq!(v.play_cb_explosion, Some(0x24));
         assert_eq!(v.play_cb_ping, 0x3E);
         assert_eq!(v.play_sb_pong, 0x2D);
         assert_eq!(v.play_cb_vehicle_move, 0x3A);
@@ -1786,5 +1777,128 @@ mod tests {
             );
         }
         assert_eq!(v.play_cb_entity_equipment, 0x68);
+    }
+
+    #[test]
+    fn verify_26_2_and_26_3_ids() {
+        // Verified directly against Mojang official data-generator reports/packets.json
+        // for 26.2 (776) and 26.3 (777), covering all anti-cheat and core proxy packet IDs.
+        let v776 = ids(p::V26_2).unwrap();
+        assert_eq!(v776.cfg_sb_client_info, 0x00);
+        assert_eq!(v776.cfg_cb_plugin, 0x01);
+        assert_eq!(v776.cfg_sb_plugin, 0x02);
+        assert_eq!(v776.cfg_cb_finish, 0x03);
+        assert_eq!(v776.cfg_cb_registry, 0x07);
+        assert_eq!(v776.cfg_cb_transfer, Some(0x0B));
+        assert_eq!(v776.cfg_cb_feature_flags, 0x0C);
+        assert_eq!(v776.cfg_cb_tags, 0x0D);
+        assert_eq!(v776.cfg_cb_known_packs, Some(0x0E));
+        assert_eq!(v776.cfg_cb_show_dialog, Some(0x12));
+        assert_eq!(v776.cfg_cb_code_of_conduct, Some(0x13));
+        assert_eq!(v776.login_cb_cookie_request, Some(0x05));
+        assert_eq!(v776.login_sb_cookie_response, Some(0x04));
+        assert_eq!(v776.play_sb_teleport_confirm, 0x00);
+        assert_eq!(v776.play_sb_attack, Some(0x01));
+        assert_eq!(v776.play_sb_container_click, 0x12);
+        assert_eq!(v776.play_sb_container_close, 0x13);
+        assert_eq!(v776.play_sb_interact, 0x1A);
+        assert_eq!(v776.play_sb_keepalive, 0x1C);
+        assert_eq!(v776.play_sb_move_pos, 0x1E);
+        assert_eq!(v776.play_sb_move_pos_rot, 0x1F);
+        assert_eq!(v776.play_sb_move_rot, 0x20);
+        assert_eq!(v776.play_sb_move_ground, 0x21);
+        assert_eq!(v776.play_sb_player_action, 0x29);
+        assert_eq!(v776.play_sb_entity_action, 0x2A);
+        assert_eq!(v776.play_sb_player_input, Some(0x2B));
+        assert_eq!(v776.play_sb_held_item_slot, Some(0x35));
+        assert_eq!(v776.play_sb_swing, Some(0x3F));
+        assert_eq!(v776.play_cb_spawn_entity, 0x01);
+        assert_eq!(v776.play_cb_block_change, 0x08);
+        assert_eq!(v776.play_cb_container_close, 0x11);
+        assert_eq!(v776.play_cb_entity_position_sync, Some(0x23));
+        assert_eq!(v776.play_cb_explosion, Some(0x24));
+        assert_eq!(v776.play_cb_unload_chunk, 0x25);
+        assert_eq!(v776.play_cb_game_state_change, 0x26);
+        assert_eq!(v776.play_cb_open_horse_window, 0x29);
+        assert_eq!(v776.play_cb_keepalive, 0x2C);
+        assert_eq!(v776.play_cb_map_chunk, 0x2D);
+        assert_eq!(v776.play_cb_login, 0x31);
+        assert_eq!(v776.play_cb_rel_entity_move, 0x35);
+        assert_eq!(v776.play_cb_entity_move_look, 0x36);
+        assert_eq!(v776.play_cb_open_screen, 0x3B);
+        assert_eq!(v776.play_cb_abilities, 0x40);
+        assert_eq!(v776.play_cb_position, 0x48);
+        assert_eq!(v776.play_cb_remove_entities, 0x4D);
+        assert_eq!(v776.play_cb_remove_entity_effect, 0x4E);
+        assert_eq!(v776.play_cb_respawn, 0x52);
+        assert_eq!(v776.play_cb_multi_block_change, 0x54);
+        assert_eq!(v776.play_cb_update_view_position, 0x5E);
+        assert_eq!(v776.play_cb_entity_metadata, 0x63);
+        assert_eq!(v776.play_cb_entity_velocity, 0x65);
+        assert_eq!(v776.play_cb_update_health, 0x68);
+        assert_eq!(v776.play_cb_held_item_slot, 0x69);
+        assert_eq!(v776.play_cb_set_passengers, 0x6B);
+        assert_eq!(v776.play_cb_entity_teleport, 0x7D);
+        assert_eq!(v776.play_cb_update_attributes, 0x83);
+        assert_eq!(v776.play_cb_entity_effect, 0x84);
+
+        let v777 = ids(p::V26_3).unwrap();
+        assert_eq!(v777.cfg_sb_client_info, 0x00);
+        assert_eq!(v777.cfg_cb_plugin, 0x01);
+        assert_eq!(v777.cfg_sb_plugin, 0x02);
+        assert_eq!(v777.cfg_cb_finish, 0x03);
+        assert_eq!(v777.cfg_cb_registry, 0x07);
+        assert_eq!(v777.cfg_cb_transfer, Some(0x0C));
+        assert_eq!(v777.cfg_cb_feature_flags, 0x0D);
+        assert_eq!(v777.cfg_cb_tags, 0x0E);
+        assert_eq!(v777.cfg_cb_known_packs, Some(0x0F));
+        assert_eq!(v777.cfg_cb_show_dialog, Some(0x13));
+        assert_eq!(v777.cfg_cb_code_of_conduct, Some(0x14));
+        assert_eq!(v777.login_cb_cookie_request, Some(0x05));
+        assert_eq!(v777.login_sb_cookie_response, Some(0x04));
+        assert_eq!(v777.play_sb_teleport_confirm, 0x00);
+        assert_eq!(v777.play_sb_attack, Some(0x01));
+        assert_eq!(v777.play_sb_container_click, 0x12);
+        assert_eq!(v777.play_sb_container_close, 0x13);
+        assert_eq!(v777.play_sb_interact, 0x1A);
+        assert_eq!(v777.play_sb_keepalive, 0x1C);
+        assert_eq!(v777.play_sb_move_pos, 0x1E);
+        assert_eq!(v777.play_sb_move_pos_rot, 0x1F);
+        assert_eq!(v777.play_sb_move_rot, 0x20);
+        assert_eq!(v777.play_sb_move_ground, 0x21);
+        assert_eq!(v777.play_sb_player_action, 0x29);
+        assert_eq!(v777.play_sb_entity_action, 0x2A);
+        assert_eq!(v777.play_sb_player_input, Some(0x2B));
+        assert_eq!(v777.play_sb_swing, Some(0x2E));
+        assert_eq!(v777.play_sb_held_item_slot, Some(0x36));
+        assert_eq!(v777.play_cb_spawn_entity, 0x01);
+        assert_eq!(v777.play_cb_block_change, 0x08);
+        assert_eq!(v777.play_cb_container_close, 0x11);
+        assert_eq!(v777.play_cb_entity_position_sync, Some(0x23));
+        assert_eq!(v777.play_cb_explosion, Some(0x24));
+        assert_eq!(v777.play_cb_unload_chunk, 0x26);
+        assert_eq!(v777.play_cb_game_state_change, 0x27);
+        assert_eq!(v777.play_cb_open_horse_window, 0x2A);
+        assert_eq!(v777.play_cb_keepalive, 0x2D);
+        assert_eq!(v777.play_cb_map_chunk, 0x2E);
+        assert_eq!(v777.play_cb_login, 0x32);
+        assert_eq!(v777.play_cb_rel_entity_move, 0x36);
+        assert_eq!(v777.play_cb_entity_move_look, 0x37);
+        assert_eq!(v777.play_cb_open_screen, 0x3C);
+        assert_eq!(v777.play_cb_abilities, 0x41);
+        assert_eq!(v777.play_cb_position, 0x49);
+        assert_eq!(v777.play_cb_remove_entities, 0x4E);
+        assert_eq!(v777.play_cb_remove_entity_effect, 0x4F);
+        assert_eq!(v777.play_cb_respawn, 0x54);
+        assert_eq!(v777.play_cb_multi_block_change, 0x56);
+        assert_eq!(v777.play_cb_update_view_position, 0x60);
+        assert_eq!(v777.play_cb_entity_metadata, 0x65);
+        assert_eq!(v777.play_cb_entity_velocity, 0x67);
+        assert_eq!(v777.play_cb_update_health, 0x6A);
+        assert_eq!(v777.play_cb_held_item_slot, 0x6B);
+        assert_eq!(v777.play_cb_set_passengers, 0x6D);
+        assert_eq!(v777.play_cb_entity_teleport, 0x80);
+        assert_eq!(v777.play_cb_update_attributes, 0x86);
+        assert_eq!(v777.play_cb_entity_effect, 0x87);
     }
 }

@@ -8174,21 +8174,30 @@ impl Session<'_> {
             return Ok(AntiCheatAction::Allow);
         }
         if p.id == ids.play_sb_player_action {
-            if let Some(act) = anticheat::interact::parse_sb_player_action(&p.data) {
+            if let Some(mut act) = anticheat::interact::parse_sb_player_action(&p.data) {
+                // 26.3 inserted CHANGE_DESTROY_DIRECTION at ordinal 1: it continues the current
+                // dig, so it only marks digging and never restarts the fastbreak timer.
+                let change_direction = self.player.protocol >= p::V26_3 && act.status == 1;
+                act.status =
+                    anticheat::normalize_player_action_status(act.status, self.player.protocol);
                 self.anticheat.on_player_action(act.status);
-                let cfg = self.proxy.cfg();
-                let ping_ms = match self.ping.load(Ordering::Relaxed) {
-                    u32::MAX => 100,
-                    ms => ms,
-                };
-                let world = self.ac_world_tracking_active().then_some(&self.ac_world);
-                if let Some((v, drop)) =
-                    self.anticheat
-                        .check_player_action(&cfg.anticheat, act, world, ping_ms, now)
-                {
-                    return self.handle_anticheat_violation(v, drop).await;
+                if !change_direction {
+                    let cfg = self.proxy.cfg();
+                    let ping_ms = match self.ping.load(Ordering::Relaxed) {
+                        u32::MAX => 100,
+                        ms => ms,
+                    };
+                    let world = self.ac_world_tracking_active().then_some(&self.ac_world);
+                    if let Some((v, drop)) =
+                        self.anticheat
+                            .check_player_action(&cfg.anticheat, act, world, ping_ms, now)
+                    {
+                        return self.handle_anticheat_violation(v, drop).await;
+                    }
                 }
-            } else if let Some(status) = anticheat::parse_sb_player_action_status(&p.data) {
+            } else if let Some(status) =
+                anticheat::parse_sb_player_action_dig_status(&p.data, self.player.protocol)
+            {
                 self.anticheat.on_player_action(status);
             }
             return Ok(AntiCheatAction::Allow);
@@ -8418,7 +8427,9 @@ impl Session<'_> {
                     .on_entity_spawn(eid, etype, x, y, z, self.player.protocol, now);
             }
         } else if p.id == ids.play_cb_rel_entity_move || p.id == ids.play_cb_entity_move_look {
-            if let Some((eid, dx, dy, dz)) = anticheat::parse_cb_entity_rel_move(&p.data) {
+            if let Some((eid, dx, dy, dz)) =
+                anticheat::parse_cb_entity_rel_move_for_protocol(&p.data, self.player.protocol)
+            {
                 self.anticheat.on_entity_rel_move(eid, dx, dy, dz, now);
             }
         } else if p.id == ids.play_cb_entity_teleport {
@@ -8428,7 +8439,9 @@ impl Session<'_> {
                 self.anticheat.on_entity_teleport(eid, sp, now);
             }
         } else if Some(p.id) == ids.play_cb_entity_position_sync {
-            if let Some((eid, x, y, z)) = anticheat::parse_cb_entity_position_sync(&p.data) {
+            if let Some((eid, x, y, z)) =
+                anticheat::parse_cb_entity_position_sync_for_protocol(&p.data, self.player.protocol)
+            {
                 self.anticheat.on_entity_position_sync(eid, x, y, z, now);
             }
         } else if p.id == ids.play_cb_entity_metadata {

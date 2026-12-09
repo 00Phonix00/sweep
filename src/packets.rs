@@ -61,7 +61,8 @@ pub fn play_packets(protocol: i32) -> Option<&'static PlayPackets> {
         772 => Some(&P772),
         773 => Some(&P773),
         774 => Some(&P774),
-        775 | 776 => Some(&P775),
+        775 => Some(&P775),
+        776 => Some(&P776),
         777 => Some(&P777),
         _ => None,
     }
@@ -807,6 +808,40 @@ static P775: PlayPackets = PlayPackets {
     sb_teleport_confirm: Some(0x00),
 };
 
+/// Minecraft 26.2 (protocol 776)
+static P776: PlayPackets = PlayPackets {
+    cb_entity: P775.cb_entity,
+    sb_entity: &[
+        (0x01, Layout::VarInt0), // attack
+        (0x19, Layout::SecondVarInt), // query_entity_nbt
+        (0x1A, Layout::VarInt0), // use_entity
+        (0x25, Layout::VarInt0), // pick_item_from_entity
+        (0x2A, Layout::VarInt0), // entity_action
+        (0x37, Layout::VarInt0), // update_command_block_minecart
+        (0x3E, Layout::OptionalVarInt0), // spectator_action
+    ],
+    cb_login: Some(0x31),
+    cb_respawn: Some(0x52),
+    cb_map_chunk: Some(0x2D),
+    cb_unload_chunk: Some(0x25),
+    cb_game_state_change: Some(0x26),
+    cb_update_view_distance: Some(0x5F),
+    cb_simulation_distance: Some(0x6F),
+    cb_scoreboard_objective: Some(0x6A),
+    cb_teams: Some(0x6D),
+    cb_entity_sound_effect: Some(0x74),
+    cb_open_horse_window: Some(0x29),
+    cb_position: Some(0x48),
+    cb_entity_status: Some(0x22),
+    cb_entity_destroy: Some(0x4D),
+    cb_remove_entity_effect: Some(0x4E),
+    cb_entity_effect: Some(0x84),
+    cb_spawn_entity: Some(0x01),
+    cb_spawn_entity_experience_orb: None,
+    sb_player_loaded: Some(0x2C),
+    sb_teleport_confirm: Some(0x00),
+};
+
 /// Minecraft 26.3 (protocol 777)
 static P777: PlayPackets = PlayPackets {
     cb_entity: &[
@@ -849,7 +884,7 @@ static P777: PlayPackets = PlayPackets {
         (0x25, Layout::VarInt0), // pick_item_from_entity
         (0x2A, Layout::VarInt0), // entity_action
         (0x38, Layout::VarInt0), // update_command_block_minecart
-        (0x3F, Layout::OptionalVarInt0), // spectate_entity
+        (0x3F, Layout::OptionalVarInt0), // spectator_action
     ],
     cb_login: Some(0x32),
     cb_respawn: Some(0x54),

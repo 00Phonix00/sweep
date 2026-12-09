@@ -1156,6 +1156,10 @@ fn parse_chunk_body(
     let mut sections = Vec::with_capacity(expected_sections);
     for _ in 0..expected_sections {
         let _non_air_count = sr.bytes(2).ok()?;
+        if protocol >= p::V26_1 {
+            // 26.1+ (775+) LevelChunkSection.write serializes fluidCount (short) after nonEmptyBlockCount.
+            let _fluid_count = sr.bytes(2).ok()?;
+        }
         let sec = parse_block_section(&mut sr, protocol, table, hardness_table)?;
         skip_biome_container(&mut sr, protocol)?;
         sections.push(sec);
@@ -1624,6 +1628,9 @@ mod tests {
 
     fn write_single_section(buf: &mut Writer, protocol: i32, state_id: i32) {
         buf.bytes(&0i16.to_be_bytes());
+        if protocol >= p::V26_1 {
+            buf.bytes(&0i16.to_be_bytes()); // fluidCount
+        }
         // Block states: single-valued palette (bpe = 0)
         buf.bytes(&[0u8]).varint(state_id);
         if protocol < p::V1_21_5 {
@@ -1645,6 +1652,9 @@ mod tests {
     ) {
         let non_air = blocks.iter().filter(|&&i| palette[i as usize] != 0).count() as i16;
         buf.bytes(&non_air.to_be_bytes());
+        if protocol >= p::V26_1 {
+            buf.bytes(&0i16.to_be_bytes()); // fluidCount
+        }
         buf.bytes(&[bpe]).varint(palette.len() as i32);
         for &sid in palette {
             buf.varint(sid);
@@ -1724,11 +1734,30 @@ mod tests {
     #[test]
     fn generator_table_spot_checks() {
         let table = blocks::table_for_protocol(774).expect("774 table must exist");
-        for proto in 764..=775 {
+        for proto in 764..=777 {
             assert!(blocks::table_for_protocol(proto).is_some(), "{proto}");
         }
-        assert!(blocks::table_for_protocol(776).is_none());
-        assert!(blocks::table_for_protocol(777).is_none());
+        assert!(blocks::table_for_protocol(778).is_none());
+
+        // 26.2 (776) new blocks: sulfur_spike (SHORT), potent_sulfur (SOLID), cinnabar_slab, sulfur_wall (TALL).
+        let t776 = blocks::table_for_protocol(p::V26_2).unwrap();
+        assert_eq!(t776.lookup(30229), BlockClass::WATER | BlockClass::SHORT);
+        assert_eq!(t776.lookup(30248), BlockClass::SHORT);
+        assert_eq!(t776.lookup(24688), BlockClass::SOLID);
+        assert_eq!(t776.lookup(24779), BlockClass::WATER | BlockClass::TALL);
+        assert_eq!(t776.lookup(25102), BlockClass::TALL);
+
+        // 26.3 (777) new blocks: red_shrub (AIR), shelf_mushroom (BED|SHORT), straw_bed (BED|SHORT),
+        // poplar_shelf (SHORT), poplar_fence_gate (open=AIR, closed=TALL), water shifted to 89.
+        let t777 = blocks::table_for_protocol(p::V26_3).unwrap();
+        assert_eq!(t777.lookup(89), BlockClass::WATER);
+        assert_eq!(t777.lookup(2367), BlockClass::AIR);
+        assert_eq!(t777.lookup(11227), BlockClass::BED | BlockClass::SHORT);
+        assert_eq!(t777.lookup(2286), BlockClass::BED | BlockClass::SHORT);
+        assert_eq!(t777.lookup(4732), BlockClass::WATER | BlockClass::SHORT);
+        assert_eq!(t777.lookup(4795), BlockClass::SHORT);
+        assert_eq!(t777.lookup(15587), BlockClass::AIR);
+        assert_eq!(t777.lookup(15618), BlockClass::TALL);
 
         assert_eq!(table.lookup(STATE_AIR as u32), BlockClass::AIR);
         assert_eq!(table.lookup(STATE_STONE as u32), BlockClass::SOLID);
@@ -1784,7 +1813,7 @@ mod tests {
     fn chunk_parsing_layouts_764_770_774_and_updates() {
         let table = blocks::table_for_protocol(774).unwrap();
 
-        for proto in [p::V1_20_2, p::V1_21_5, 774] {
+        for proto in [p::V1_20_2, p::V1_21_5, 774, p::V26_1, p::V26_2, p::V26_3] {
             let mut world = World::with_table(proto, Some(table));
 
             // Build 24-section overworld chunk at (-1, 2):
@@ -1884,7 +1913,7 @@ mod tests {
         assert_eq!(world.solid_below(0.5, 64.0, 0.5, PLAYER_HALF_WIDTH), None);
 
         // Unsupported protocol always reports unknown.
-        let unsupported = World::new(777);
+        let unsupported = World::new(778);
         assert!(!unsupported.is_supported());
         assert_eq!(unsupported.class_at(0, 64, 0), None);
         assert!(unsupported.touching_player(0.5, 64.0, 0.5).unknown);
